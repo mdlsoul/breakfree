@@ -105,10 +105,10 @@ fetch_release_meta() {
 		url="https://api.github.com/repos/${repo}/releases/latest"
 	fi
 	if [ -n "${GITHUB_TOKEN:-}" ]; then
-		curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" -o "$out_json" "$url" ||
+		curl -fsSL --retry 4 --retry-delay 2 -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" -o "$out_json" "$url" ||
 			die "failed to fetch GitHub release metadata for $repo ($url)"
 	else
-		curl -fsSL -H "Accept: application/vnd.github+json" -o "$out_json" "$url" ||
+		curl -fsSL --retry 4 --retry-delay 2 -H "Accept: application/vnd.github+json" -o "$out_json" "$url" ||
 			die "failed to fetch GitHub release metadata for $repo ($url)"
 	fi
 }
@@ -226,7 +226,7 @@ fetch_cached() {
 	local url="$1" dst="$2"
 	[ -s "$dst" ] && return 0
 	echo "    downloading $(basename "$dst")"
-	curl -fsSL -o "${dst}.part" "$url" || die "failed to download $url"
+	curl -fsSL --retry 4 --retry-delay 2 -o "${dst}.part" "$url" || die "failed to download $url"
 	mv -f "${dst}.part" "$dst"
 }
 
@@ -249,14 +249,14 @@ LIC="$OUT_DIR/licenses"
 SRC="$OUT_DIR/sources"
 rm -rf "$LIC" "$SRC"
 mkdir -p "$LIC" "$SRC"
-curl -fsSL -o "$LIC/xray-core.txt" "https://raw.githubusercontent.com/XTLS/Xray-core/${XRAY_VER}/LICENSE" || die "cannot fetch the Xray-core licence"
-curl -fsSL -o "$LIC/sing-box.txt" "https://raw.githubusercontent.com/SagerNet/sing-box/${SINGBOX_VER}/LICENSE" || die "cannot fetch the sing-box licence"
-curl -fsSL -o "$LIC/nfqws2.txt" "https://raw.githubusercontent.com/bol-van/zapret2/${ZAPRET2_VER}/docs/LICENSE.txt" || die "cannot fetch the zapret2 licence"
+curl -fsSL --retry 4 --retry-delay 2 -o "$LIC/xray-core.txt" "https://raw.githubusercontent.com/XTLS/Xray-core/${XRAY_VER}/LICENSE" || die "cannot fetch the Xray-core licence"
+curl -fsSL --retry 4 --retry-delay 2 -o "$LIC/sing-box.txt" "https://raw.githubusercontent.com/SagerNet/sing-box/${SINGBOX_VER}/LICENSE" || die "cannot fetch the sing-box licence"
+curl -fsSL --retry 4 --retry-delay 2 -o "$LIC/nfqws2.txt" "https://raw.githubusercontent.com/bol-van/zapret2/${ZAPRET2_VER}/docs/LICENSE.txt" || die "cannot fetch the zapret2 licence"
 # sing-box refers to the GPL by URL, so ship the full text too
-curl -fsSL -o "$LIC/GPL-3.0.txt" "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/GPL-3.0-or-later.txt" || die "cannot fetch the GPL-3.0 text"
-curl -fsSL -o "$SRC/xray-core-${XRAY_NUM}.tar.gz" "https://github.com/XTLS/Xray-core/archive/refs/tags/${XRAY_VER}.tar.gz" || die "cannot fetch Xray-core sources"
-curl -fsSL -o "$SRC/sing-box-${SINGBOX_NUM}.tar.gz" "https://github.com/SagerNet/sing-box/archive/refs/tags/${SINGBOX_VER}.tar.gz" || die "cannot fetch sing-box sources"
-curl -fsSL -o "$SRC/zapret2-${ZAPRET2_NUM}.tar.gz" "https://github.com/bol-van/zapret2/archive/refs/tags/${ZAPRET2_VER}.tar.gz" || die "cannot fetch zapret2 sources"
+curl -fsSL --retry 4 --retry-delay 2 -o "$LIC/GPL-3.0.txt" "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/GPL-3.0-or-later.txt" || die "cannot fetch the GPL-3.0 text"
+curl -fsSL --retry 4 --retry-delay 2 -o "$SRC/xray-core-${XRAY_NUM}.tar.gz" "https://github.com/XTLS/Xray-core/archive/refs/tags/${XRAY_VER}.tar.gz" || die "cannot fetch Xray-core sources"
+curl -fsSL --retry 4 --retry-delay 2 -o "$SRC/sing-box-${SINGBOX_NUM}.tar.gz" "https://github.com/SagerNet/sing-box/archive/refs/tags/${SINGBOX_VER}.tar.gz" || die "cannot fetch sing-box sources"
+curl -fsSL --retry 4 --retry-delay 2 -o "$SRC/zapret2-${ZAPRET2_NUM}.tar.gz" "https://github.com/bol-van/zapret2/archive/refs/tags/${ZAPRET2_VER}.tar.gz" || die "cannot fetch zapret2 sources"
 cp -f "$ROOT/LICENSE" "$LIC/breakfree.txt"
 cp -f "$ROOT/THIRD_PARTY_NOTICES.md" "$LIC/THIRD_PARTY_NOTICES.md"
 
