@@ -1,0 +1,37 @@
+#!/bin/sh
+# Refresh WAN interface bindings (zapret2 oifname, proxy node DNS resolution, and
+# inbound server accept_lan=0 WAN IP exclusions) whenever any WAN-zone interface comes up/updates.
+# shellcheck shell=sh
+
+[ "${ACTION:-}" = "ifup" ] || [ "${ACTION:-}" = "ifupdate" ] || exit 0
+[ -n "${INTERFACE:-}" ] || exit 0
+[ -x /etc/init.d/breakfree ] || exit 0
+/etc/init.d/breakfree enabled 2>/dev/null || exit 0
+
+# Match any interface that belongs to OpenWrt's fw4 "wan" zone (covers wan, wan6, pppoe-wan, lte, etc.)
+is_wan=0
+case "$INTERFACE" in
+	wan|wan6|wan_*) is_wan=1 ;;
+esac
+if [ "$is_wan" -eq 0 ]; then
+	for z in $(uci -q show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p"); do
+		nets=$(uci -q get "firewall.${z}.network" 2>/dev/null || true)
+		for n in $nets; do
+			[ "$n" = "$INTERFACE" ] && is_wan=1 && break
+		done
+		[ "$is_wan" -eq 1 ] && break
+	done
+fi
+[ "$is_wan" -eq 1 ] || exit 0
+
+# Tunnels without an answer try again now instead of after a pause
+killall -HUP breakfree-awg 2>/dev/null
+
+need_reload=0
+[ "$(uci -q get breakfree.main.enabled 2>/dev/null || echo 1)" = "1" ] && need_reload=1
+[ "$(uci -q get breakfree.zapret.enabled 2>/dev/null || echo 0)" = "1" ] && need_reload=1
+uci -q show breakfree 2>/dev/null | grep -q "=server$" && need_reload=1
+
+if [ "$need_reload" -eq 1 ]; then
+	/etc/init.d/breakfree reload >/dev/null 2>&1 &
+fi

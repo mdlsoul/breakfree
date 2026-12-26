@@ -1,0 +1,88 @@
+#!/bin/sh /etc/rc.common
+# breakfree-zapret: independent procd service for built-in zapret2 (nfqws2).
+# Kept separate from /etc/init.d/breakfree so nfqws2 has automatic procd respawn and
+# reloads independently without disrupting active proxy core connections.
+
+START=96
+STOP=11
+USE_PROCD=1
+
+RUN="/var/run/breakfree"
+NFT_FILE="$RUN/zapret.nft"
+ARGS_FILE="$RUN/zapret.args"
+BIN_FILE="$RUN/zapret.bin"
+ERR_FILE="$RUN/zapret.err"
+HASH_FILE="$RUN/zapret.running.hash"
+
+# Defer start/stop/restart/reload while breakfree package self-update owns orchestration.
+case "${action:-}" in
+	start|stop|restart|reload)
+		if [ -f "$RUN/pkg-maintenance" ]; then
+			_bf_mpid=$(cat "$RUN/pkg-maintenance" 2>/dev/null || true)
+			case "$_bf_mpid" in
+				''|*[!0-9]*) rm -f "$RUN/pkg-maintenance" ;;
+				*)
+					if [ -d "/proc/$_bf_mpid" ] && kill -0 "$_bf_mpid" 2>/dev/null; then
+						exit 0
+					else
+						rm -f "$RUN/pkg-maintenance"
+					fi
+					;;
+			esac
+		fi
+		;;
+esac
+
+start_service() {
+	local enabled bin args cur_hash
+	enabled=$(uci -q get breakfree.zapret.enabled 2>/dev/null || echo 0)
+	if [ "$enabled" != "1" ]; then
+		rm -f "$RUN/fw4.d/30-zapret.nft"
+		nft delete table inet breakfree_zapret 2>/dev/null || true
+		rm -f "$ERR_FILE" "$HASH_FILE"
+		return 0
+	fi
+	if [ ! -f "$NFT_FILE" ] || [ ! -f "$ARGS_FILE" ] || [ ! -f "$BIN_FILE" ]; then
+		return 0
+	fi
+	bin=$(cat "$BIN_FILE")
+	[ -x "$bin" ] || {
+		logger -t breakfree -p daemon.err "nfqws2 binary not executable: $bin"
+		return 1
+	}
+	nft -c -f "$NFT_FILE" >/dev/null 2>&1 || {
+		logger -t breakfree -p daemon.err "zapret2 nftables check failed; leaving previous state untouched"
+		return 1
+	}
+
+	args=$(cat "$ARGS_FILE")
+	cur_hash=$(sha256sum "$bin" "$BIN_FILE" "$ARGS_FILE" "$NFT_FILE" 2>/dev/null | tr '\n' ' ')
+
+	procd_open_instance "nfqws2"
+	set -f
+	# shellcheck disable=SC2086
+	procd_set_param command "$bin" $args
+	set +f
+	procd_set_param file "$ARGS_FILE"
+	procd_set_param stderr 1
+	procd_set_param respawn 3600 2 0
+	procd_close_instance
+
+	if ! nft -f "$NFT_FILE"; then
+		printf '%s\n' "failed to apply inet breakfree_zapret nftables rules" > "$ERR_FILE"
+		return 1
+	fi
+	mkdir -p "$RUN/fw4.d"
+	# A copy, not a link: generate.uc may delete zapret.nft, and a missing include stops the whole firewall
+	cp "$NFT_FILE" "$RUN/fw4.d/.30-zapret.tmp" && mv -f "$RUN/fw4.d/.30-zapret.tmp" "$RUN/fw4.d/30-zapret.nft"
+	printf '%s\n' "$cur_hash" > "$HASH_FILE"
+	rm -f "$ERR_FILE"
+	logger -t breakfree -p daemon.notice "zapret2 started (nfqws2 under procd + inet breakfree_zapret)"
+	return 0
+}
+
+stop_service() {
+	rm -f "$RUN/fw4.d/30-zapret.nft"
+	nft delete table inet breakfree_zapret 2>/dev/null || true
+	rm -f "$ERR_FILE" "$HASH_FILE"
+}

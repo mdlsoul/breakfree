@@ -1,0 +1,124 @@
+{
+  "nav": [
+    {
+      "title": "Start",
+      "pages": {
+        "getting-started": "Install and set up",
+        "choose": "Choosing a path",
+        "how-it-works": "How it works"
+      }
+    },
+    {
+      "title": "Proxy",
+      "pages": {
+        "nodes": "Servers and subscriptions",
+        "amneziawg": "AmneziaWG",
+        "recipe-warp": "Cloudflare WARP",
+        "recipe-spare-server": "Balancers",
+        "servers-and-qr": "Remote access to home"
+      }
+    },
+    {
+      "title": "Routing",
+      "pages": {
+        "rules": "Rules and lists",
+        "recipe-single-sites": "Single sites",
+        "recipe-all-traffic": "All traffic",
+        "recipe-devices": "Devices",
+        "recipe-games": "Games and calls"
+      }
+    },
+    {
+      "title": "Zapret2",
+      "pages": {
+        "zapret": "Turning it on, presets",
+        "zapret-strategy": "Own strategy"
+      }
+    },
+    {
+      "title": "Protection",
+      "pages": {
+        "protection": "Leak protection",
+        "dns": "Secure DNS"
+      }
+    },
+    {
+      "title": "Help",
+      "pages": {
+        "faq": "Questions and problems",
+        "update": "Update and uninstall",
+        "migration": "From Passwall2 and others",
+        "advanced-install": "Advanced install",
+        "ARCHITECTURE": "Architecture"
+      }
+    }
+  ],
+  "ui": {
+    "site_title": "breakfree for OpenWrt",
+    "site_description": "Traffic routing on an OpenWrt router: a path of its own for every site and device, a proxy or a direct connection.",
+    "skip": "Skip to content",
+    "search": "Search the docs",
+    "search_none": "Nothing found",
+    "docs_label": "Documentation",
+    "other_label": "Русский",
+    "menu": "Documentation sections",
+    "issues": "Report a problem",
+    "packages": "Packages, keys and licences",
+    "footer": "breakfree sets up traffic routing on OpenWrt routers: proxies, rules for sites and devices, DNS and leak protection.",
+    "licence": "MIT licence. This site sets no cookies and loads nothing from other hosts.",
+    "prev": "Previous",
+    "next": "Next",
+    "edit": "Source of this page on GitHub",
+    "on_page": "On this page"
+  },
+  "landing": {
+    "h1": "breakfree for OpenWrt",
+    "lead": "Traffic routing on your router. Every site and device can have its own path: a proxy or a direct connection. Supports **xray**, **sing-box**, **AmneziaWG**, **WARP** and **Zapret2**.",
+    "install_h": "Install and set up",
+    "core_legend": "Engine",
+    "core_xray": "VLESS, XHTTP, Hysteria2, Trojan, VMess and Shadowsocks.",
+    "core_sb": "Hysteria2, NaiveProxy, VLESS, TUIC, AnyTLS, Trojan, VMess and Shadowsocks.",
+    "core_both": "Both",
+    "core_both_d": "All protocols at once. breakfree picks the engine for each server.",
+    "opt_legend": "Extras",
+    "opt_dns": "Secure DNS",
+    "opt_preset": "Preset for Russia",
+    "lang_checked": "",
+    "default_cmd": "wget -qO- https://mdlsoul.github.io/breakfree/install.sh | sh -s -- \\\n  --core xray --setup-dns --with-nfqws2",
+    "need_ram": "at least 192 MB of RAM",
+    "need_space": "about 30 MB of space",
+    "install_btn": "Install",
+    "choose": "Choosing a path",
+    "way_vpn_mode": "Through proxy",
+    "way_vpn_h": "AI services",
+    "way_vpn_p": "ChatGPT, Claude and Grok see the address of the server.",
+    "way_zap_mode": "Through Zapret2",
+    "way_zap_h": "Direct connections",
+    "way_zap_p": "Sites see your usual address, Zapret2 processes the packets.",
+    "way_direct_mode": "Direct",
+    "way_direct_h": "All other sites",
+    "way_direct_p": "Banking, shopping, streaming and games see your usual address.",
+    "rules_h": "Rules",
+    "rules_p": "Choose the path for a site, a list of sites or a device.",
+    "leak_h": "Leak protection",
+    "leak_p": "A site does not open if the proxy stops. This way it does not see your usual address. Be sure to set up",
+    "leak_dns": "secure DNS",
+    "install_more": "Guide with pictures",
+    "s1_h": "Install breakfree",
+    "s1_p": "Connect to the router over SSH as root and run the command.",
+    "s2_h": "Add a server",
+    "s2_p": "Open **Services > breakfree > Nodes** and add a server in one of these ways.",
+    "own_h": "Your own server",
+    "own_p": "A link or subscription",
+    "awg_h": "AmneziaWG",
+    "awg_p": "A .conf file from the Amnezia app",
+    "warp_h": "Cloudflare WARP",
+    "warp_p": "Cloudflare tunnel",
+    "s3_h": "Choose the sites",
+    "s3_p": "Open **Routing > Add rule**, enter the sites and pick the server. Click **Save**, then **Apply**.",
+    "s4_h": "Check the routes",
+    "s4_p": "Open **Overview > Where will this connection go?**, enter a domain and click **Check**. You will see the rule and the path.",
+    "s4_more": "How it works",
+    "core_any": "With any engine:"
+  }
+}

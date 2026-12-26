@@ -1,0 +1,65 @@
+{
+	"luci-app-breakfree": {
+		"description": "Grant access to breakfree configuration and management",
+		"read": {
+			"ubus": {
+				"luci.breakfree": [
+					"status",
+					"status_live",
+					"get_node",
+					"job_status",
+					"patterns",
+					"test_domain",
+					"leak_check",
+					"logs",
+					"probe_node",
+					"parse_link",
+					"awg_import",
+					"geodata_status",
+					"geoview_lookup",
+					"lan_devices",
+					"validate_node",
+					"validate_server",
+					"server_share_info",
+					"dns_detect",
+					"system_interfaces",
+					"inspect_rule_list",
+					"test_node",
+					"test_balancer",
+					"packages_status",
+					"sub_device_defaults"
+				]
+			},
+			"uci": [ "breakfree" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.breakfree": [
+					"action",
+					"switch_profile",
+					"rollback_config",
+					"rollback_dismiss",
+					"job_start",
+					"job_cancel",
+					"delete_sub_nodes",
+					"delete_subscription",
+					"update_subscription",
+					"sub_preview_filter",
+					"geodata_update",
+					"bundle",
+					"test_syslog",
+					"keygen",
+					"dns_setup",
+					"dns_rollback",
+					"dns_apply_resolvers",
+					"update_rule_list",
+					"packages_refresh",
+					"packages_apply",
+					"packages_apply_all"
+				],
+				"uci": [ "commit", "revert" ]
+			},
+			"uci": [ "breakfree" ]
+		}
+	}
+}

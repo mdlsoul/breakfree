@@ -1,0 +1,722 @@
+#!/bin/sh /etc/rc.common
+# breakfree: unified transparent proxy, kill-switch, zapret2, and inbound VPN server service.
+
+START=95
+STOP=10
+USE_PROCD=1
+
+EXTRA_COMMANDS="status reload_guard reload_zapret switch_profile update_sub update_list update_geodata bundle"
+EXTRA_HELP="	status          Show live JSON status
+	reload_guard    Load the kill-switch guard of the accepted config again
+	reload_zapret   Refresh zapret2 independently of proxy core
+	switch_profile  Switch active routing profile cleanly
+	update_sub      Fetch and diff-update a subscription (URI or Clash YAML)
+	update_list     Fetch and validate a remote rule list
+	update_geodata  Atomically update geosite.dat and geoip.dat with validation
+	bundle          Export redacted diagnostic bundle"
+
+LIB="/usr/share/breakfree"
+RUN="/var/run/breakfree"
+LOCK="/var/lock/breakfree.lock"
+TPROXY_TABLE=100
+# Set by prerm, see removing()
+REMOVING="/var/run/breakfree-removing"
+# Each proxied UDP session can take several sockets. With the default limit of 4096 the core stops
+# accepting anything as soon as a few clients open many connections (torrents, games).
+NOFILE="65536 65536"
+CRON_FILE="/etc/crontabs/root"
+
+# Defer start/stop/restart/reload while breakfree package self-update owns orchestration.
+# Exiting before rc.common invokes procd_open_service/procd_close_service avoids submitting
+# an empty instance set (which would stop running xray/sing-box/servers). Stale markers are pruned.
+case "${action:-}" in
+	start|stop|restart|reload)
+		if [ -f "$RUN/pkg-maintenance" ]; then
+			_bf_mpid=$(cat "$RUN/pkg-maintenance" 2>/dev/null || true)
+			case "$_bf_mpid" in
+				''|*[!0-9]*) rm -f "$RUN/pkg-maintenance" ;;
+				*)
+					if [ -d "/proc/$_bf_mpid" ] && kill -0 "$_bf_mpid" 2>/dev/null; then
+						exit 0
+					else
+						rm -f "$RUN/pkg-maintenance"
+					fi
+					;;
+			esac
+		fi
+		;;
+esac
+
+# Engage the strict gate if the accepted config has one. Returns 1 if the kernel does not have it afterwards.
+close_gate() {
+	local ks_en ks_mode
+	# shellcheck disable=SC2086
+	flock "$LOCK" ucode "$LIB/generate.uc" --guard-only --strict-engaged ${1:-} >/dev/null 2>&1
+	load_ks
+	[ "$ks_en" = 1 ] && [ "$ks_mode" = strict ] || return 0
+	nft list chain inet breakfree_guard strict 2>/dev/null | grep -q 'breakfree: strict killswitch' && return 0
+	logger -t breakfree -p daemon.warning "cannot save the closed strict gate (is /tmp full?); closing it in the kernel only"
+	"$LIB/tproxy.sh" close-gate
+}
+
+# Engines left without their wrapper (it was killed, for example when RAM ran out). procd does not know them,
+# so nobody else stops them. Running wrappers and their engines are not touched.
+kill_orphans() {
+	local f pid
+	for f in $(grep -lE '/var/run/breakfree/(servers/[A-Za-z0-9_]+|awg/[A-Za-z0-9_]+|bridge|core)\.json' /proc/[0-9]*/cmdline 2>/dev/null); do
+		grep -qF logwrap.sh "$f" 2>/dev/null && continue
+		pid=${f#/proc/}; pid=${pid%/cmdline}
+		[ "$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null)" = 1 ] || continue
+		logger -t breakfree -p daemon.warning "killing orphaned proxy process $pid"
+		kill -KILL "$pid" 2>/dev/null
+	done
+}
+
+# procd restarts a process when its config file differs from the one it registered. That misses a process
+# that procd itself started again while another config was in place, so compare with what really runs.
+kill_stale() {
+	local f run cfg
+	for f in "$RUN"/awg/*.json "$RUN"/servers/*.json "$RUN/bridge.json"; do
+		[ -f "$f" ] || continue
+		case "$f" in
+			*/awg/test-*) continue ;;
+			*/awg/*) cmp -s "$f" "${f%.json}.running" && continue ;;
+			*/bridge.json) [ "$(sha256sum "$f" | cut -d' ' -f1)" != "$(cat "$RUN/bridge.running.sha256" 2>/dev/null)" ] || continue ;;
+			*) [ "$(sha256sum "$f" | cut -d' ' -f1)" != "$(cat "${f%.json}.running" 2>/dev/null)" ] || continue ;;
+		esac
+		for run in $(grep -lF "$f" /proc/[0-9]*/cmdline 2>/dev/null); do
+			grep -qF logwrap.sh "$run" 2>/dev/null && continue
+			cfg=${run#/proc/}
+			kill -TERM "${cfg%/cmdline}" 2>/dev/null
+		done
+	done
+}
+
+kill_cores() { # $1: /proc/<pid>/cmdline files
+	local f
+	for f in $1; do
+		grep -q '/var/run/breakfree/[c]ore\.json' "$f" 2>/dev/null && ! grep -qF logwrap.sh "$f" || continue
+		f=${f#/proc/}
+		kill -KILL "${f%/cmdline}"
+	done
+}
+
+# Load the new table. Returns 3 if it has to wait for the old core to exit: logwrap.sh then loads it right
+# before it starts the new core. Returns 1 if it cannot be loaded: then no core may go on with the old
+# rules, and logwrap.sh starts it again as soon as the table is in place.
+load_tproxy() {
+	local rc=0 old
+	"$LIB/tproxy.sh" load || rc=$?
+	[ "$rc" -ne 0 ] || return 0
+	old=$(grep -l '/var/run/breakfree/[c]ore\.json' /proc/[0-9]*/cmdline 2>/dev/null)
+	if [ "$rc" -ne 3 ]; then
+		logger -t breakfree -p daemon.err "the transparent proxy table cannot be loaded; stopping the proxy core until it can"
+		TABLE_REFUSED=1
+		close_gate --no-signal
+		kill_cores "$old"
+		return 1
+	fi
+	(
+		sleep 15
+		[ -f "$RUN/tproxy-pending" ] || exit 0
+		logger -t breakfree -p daemon.warning "stopping the old proxy core if it still runs"
+		kill_cores "$old" # only processes of that time: a core started since then is not the old one
+	) </dev/null >/dev/null 2>&1 1000>&- &
+	return 3
+}
+
+# Results of the last full generate.uc run
+run_flag() {
+	jsonfilter -i "$RUN/run.json" -e "@.$1" 2>/dev/null || echo true
+}
+
+# A reload queued behind the removal of the package would start everything again without the package.
+# The marker holds the uptime of the removal; an old one belongs to a removal that was interrupted.
+removing() {
+	[ -x /etc/init.d/breakfree ] || return 0
+	[ -f "$REMOVING" ] || return 1
+	local t now
+	t=$(cat "$REMOVING"); now=$(cut -d. -f1 /proc/uptime)
+	case "$t" in
+		''|*[!0-9]*) ;;
+		*) [ $((now - t)) -ge 120 ] || return 0 ;;
+	esac
+	rm -f "$REMOVING"
+	return 1
+}
+
+# UCI prints nothing for a file it cannot parse, which would look like a disabled service
+uci_readable() {
+	uci -q get breakfree.main >/dev/null
+}
+
+unload_tproxy() {
+	"$LIB/tproxy.sh" unload
+}
+
+# Everything besides core.json that makes procd restart the core. Must match the parameters in
+# register_procd_instances: only Xray reads the geodata files itself.
+core_launch_sig() {
+	{
+		printf '%s\n' "$@"
+		[ "$(cat "$RUN/core.name" 2>/dev/null)" != "xray" ] ||
+			ls -l "$asset_dir/geosite.dat" "$asset_dir/geoip.dat" 2>/dev/null
+	} | sha256sum | cut -d' ' -f1
+}
+
+# Kill-switch settings in force: UCI may hold a rejected or not yet applied config
+load_ks() {
+	ks_mode=$(jsonfilter -i "$RUN/accepted.json" -e '@.killswitch_mode' 2>/dev/null || uci -q get breakfree.killswitch.mode || echo per_service)
+	ks_en=$(jsonfilter -i "$RUN/accepted.json" -e '@.killswitch_enabled' 2>/dev/null || uci -q get breakfree.killswitch.enabled || echo 1)
+	case "$ks_en" in 0|false) ks_en=0 ;; *) ks_en=1 ;; esac
+}
+
+setup_policy_routing() {
+	ip rule del fwmark 0x1 lookup "$TPROXY_TABLE" 2>/dev/null || true
+	ip rule add fwmark 0x1 lookup "$TPROXY_TABLE" pref 100
+	ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_TABLE"
+
+	if [ "$(uci -q get breakfree.main.ipv6 || echo 1)" = "1" ]; then
+		ip -6 rule del fwmark 0x1 lookup "$TPROXY_TABLE" 2>/dev/null || true
+		ip -6 rule add fwmark 0x1 lookup "$TPROXY_TABLE" pref 100 2>/dev/null || true
+		ip -6 route replace local ::/0 dev lo table "$TPROXY_TABLE" 2>/dev/null || true
+	fi
+}
+
+teardown_policy_routing() {
+	ip rule del fwmark 0x1 lookup "$TPROXY_TABLE" 2>/dev/null || true
+	ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
+	ip -6 rule del fwmark 0x1 lookup "$TPROXY_TABLE" 2>/dev/null || true
+	ip -6 route flush table "$TPROXY_TABLE" 2>/dev/null || true
+}
+
+tune_udp_buffers() {
+	local prof kb max_b def_b
+	prof=$(uci -q get breakfree.main.udp_buffer_profile || true)
+	if [ -z "$prof" ]; then
+		if [ "$(uci -q get breakfree.main.tune_udp_buffers || echo 1)" = "1" ]; then
+			prof="recommended"
+		else
+			prof="default"
+		fi
+	fi
+
+	case "$prof" in
+		default)
+			return 0
+			;;
+		recommended)
+			max_b=4194304
+			;;
+		high)
+			max_b=8388608
+			;;
+		custom)
+			kb=$(uci -q get breakfree.main.udp_buffer_kb || echo 4096)
+			case "$kb" in ''|*[!0-9]*) kb=4096 ;; esac
+			[ "$kb" -lt 256 ] && kb=256
+			[ "$kb" -gt 32768 ] && kb=32768
+			max_b=$((kb * 1024))
+			;;
+		*)
+			return 0
+			;;
+	esac
+
+	# Only raise socket ceiling (rmem_max/wmem_max) so QUIC/HY2 can opt in via setsockopt
+	# without inflating rmem_default/wmem_default for every ordinary socket on the router.
+	sysctl -w "net.core.rmem_max=${max_b}" >/dev/null 2>&1 || true
+	sysctl -w "net.core.wmem_max=${max_b}" >/dev/null 2>&1 || true
+}
+
+calc_go_mem_limits() {
+	local mem_kb
+	mem_kb=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 524288)
+	case "$mem_kb" in ''|*[!0-9]*) mem_kb=524288 ;; esac
+	if [ "$mem_kb" -le 196608 ]; then
+		CORE_MEM="48MiB"; AUX_MEM="32MiB"; GO_GC="25"
+	elif [ "$mem_kb" -le 393216 ]; then
+		CORE_MEM="64MiB"; AUX_MEM="40MiB"; GO_GC="35"
+	elif [ "$mem_kb" -le 655360 ]; then
+		CORE_MEM="96MiB"; AUX_MEM="48MiB"; GO_GC="50"
+	else
+		CORE_MEM="128MiB"; AUX_MEM="64MiB"; GO_GC="75"
+	fi
+}
+
+flush_conntrack_if_enabled() {
+	[ "$(uci -q get breakfree.killswitch.flush_conntrack || echo 0)" = "1" ] || return 0
+	"$LIB/tproxy.sh" flush
+}
+
+sync_cron_entry() {
+	local tag="$1" want="$2"
+	if [ -n "$want" ]; then
+		if ! grep -Fq "$want" "$CRON_FILE" 2>/dev/null; then
+			grep -v "$tag" "$CRON_FILE" > "${CRON_FILE}.breakfree-tmp" 2>/dev/null || : > "${CRON_FILE}.breakfree-tmp"
+			printf '%s\n' "$want" >> "${CRON_FILE}.breakfree-tmp"
+			mv -f "${CRON_FILE}.breakfree-tmp" "$CRON_FILE"
+			CRON_DIRTY=1
+		fi
+	elif grep -q "$tag" "$CRON_FILE" 2>/dev/null; then
+		grep -v "$tag" "$CRON_FILE" > "${CRON_FILE}.breakfree-tmp" 2>/dev/null || : > "${CRON_FILE}.breakfree-tmp"
+		mv -f "${CRON_FILE}.breakfree-tmp" "$CRON_FILE"
+		CRON_DIRTY=1
+	fi
+}
+
+ensure_cron() {
+	mkdir -p /etc/crontabs
+	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
+	CRON_DIRTY=0
+
+	sync_cron_entry '# breakfree-ttl' "*/5 * * * * ucode ${LIB}/diag.uc check-ttl >/dev/null 2>&1 # breakfree-ttl"
+
+	local geo_auto want_geo=""
+	geo_auto=$(uci -q get breakfree.main.geodata_auto_update || echo 1)
+	if [ "$geo_auto" = "1" ]; then
+		# Run daily at 04:15; geodata.uc update-due checks exact interval_days since last_update
+		want_geo="15 4 * * * flock /var/lock/breakfree-geo.lock ucode ${LIB}/geodata.uc update-due --apply >/dev/null 2>&1 # breakfree-geodata"
+	fi
+	sync_cron_entry '# breakfree-geodata' "$want_geo"
+
+	local want_subs=""
+	if uci -q show breakfree 2>/dev/null | grep -q "=subscription"; then
+		want_subs="17 * * * * flock /var/lock/breakfree-sub.lock ucode ${LIB}/subscribe.uc update-due --apply >/dev/null 2>&1 # breakfree-subs"
+	fi
+	sync_cron_entry '# breakfree-subs' "$want_subs"
+
+	local want_lists=""
+	if uci -q show breakfree 2>/dev/null | grep -q "=rule_list"; then
+		want_lists="23 * * * * flock /var/lock/breakfree-lists.lock ucode ${LIB}/rulelist.uc update-due --apply >/dev/null 2>&1 # breakfree-lists"
+	fi
+	sync_cron_entry '# breakfree-lists' "$want_lists"
+
+	[ "$CRON_DIRTY" = "1" ] && /etc/init.d/cron reload >/dev/null 2>&1 || true
+}
+
+remove_cron() {
+	[ -f "$CRON_FILE" ] || return 0
+	if grep -qE '# breakfree-(ttl|geodata|subs|lists)' "$CRON_FILE" 2>/dev/null; then
+		grep -vE '# breakfree-(ttl|geodata|subs|lists)' "$CRON_FILE" > "${CRON_FILE}.breakfree-tmp" 2>/dev/null || : > "${CRON_FILE}.breakfree-tmp"
+		mv -f "${CRON_FILE}.breakfree-tmp" "$CRON_FILE"
+		/etc/init.d/cron reload >/dev/null 2>&1 || true
+	fi
+}
+
+setup_debug_ttl() {
+	local lvl ttl now
+	lvl=$(uci -q get breakfree.main.log_level || echo none)
+	if [ "$lvl" = "debug" ] || [ "$lvl" = "info" ]; then
+		if [ ! -f "$RUN/debug-until" ]; then
+			ttl=$(uci -q get breakfree.main.log_debug_ttl_min || echo 15)
+			now=$(date +%s)
+			echo $((now + ttl * 60)) > "$RUN/debug-until"
+		fi
+	else
+		rm -f "$RUN/debug-until"
+	fi
+}
+
+# Sets the parameters procd starts the engines with, and core_sig describing them
+load_launch_params() {
+	calc_go_mem_limits
+	load_ks
+	ks_strict_watch=0
+	[ "$ks_en" = "1" ] && [ "$ks_mode" = "strict" ] && ks_strict_watch=1
+
+	log_max=$(uci -q get breakfree.main.log_max_kb || echo 256)
+	[ "$(uci -q get breakfree.main.log_level || echo none)" = "none" ] && log_max=0
+	rhost=""
+	if [ "$(uci -q get breakfree.main.remote_syslog_enabled || echo 0)" = "1" ]; then
+		rhost=$(uci -q get breakfree.main.remote_syslog_host || echo "")
+	fi
+	rport=$(uci -q get breakfree.main.remote_syslog_port || echo 514)
+	rproto=$(uci -q get breakfree.main.remote_syslog_proto || echo udp)
+	rtag=$(uci -q get breakfree.main.remote_syslog_tag || echo breakfree)
+	asset_dir=$(uci -q get breakfree.main.v2ray_asset_dir || echo /usr/share/v2ray)
+	tproxy_port=$(jsonfilter -i "$RUN/accepted.json" -e '@.tproxy_port' 2>/dev/null || uci -q get breakfree.main.tproxy_port || echo 12345)
+	core_sig=$(core_launch_sig "$ks_strict_watch" "$log_max" "$rhost" "$rport" "$rproto" "$rtag" "$CORE_MEM" "$GO_GC" "$tproxy_port")
+}
+
+register_procd_instances() {
+	local core_restarting="${CORE_RESTARTING:-1}"
+	local ks_mode ks_en ks_strict_watch log_max rhost rport rproto rtag asset_dir tproxy_port core_sig
+	local CORE_MEM="96MiB" AUX_MEM="48MiB" GO_GC="50"
+	load_launch_params
+
+	# AmneziaWG tunnels: one process each. procd restarts only those whose config changed.
+	local ajson aid
+	for ajson in "$RUN"/awg/*.json; do
+		[ -f "$ajson" ] && [ -x /usr/bin/breakfree-awg ] || continue
+		aid=$(basename "$ajson" .json)
+		case "$aid" in *[!A-Za-z0-9_]*) continue ;; esac # a test of a node, see awg.uc
+		procd_open_instance "awg_$aid"
+		procd_set_param command "$LIB/logwrap.sh" "$RUN/awg-$aid.log" 64 "${rtag}-awg" "$rhost" "$rport" "$rproto" -- /usr/bin/breakfree-awg run "$ajson"
+		procd_set_param file "$ajson"
+		procd_set_param respawn 3600 1 0
+		procd_set_param limits nofile="$NOFILE"
+		procd_close_instance
+	done
+
+	# Phase 2a: Launch authenticated loopback engine bridge (if mixed active nodes require both cores)
+	if [ -f "$RUN/bridge.json" ] && [ -f "$RUN/bridge.bin" ] && [ -f "$RUN/bridge.name" ]; then
+		local bbin bname
+		bbin=$(cat "$RUN/bridge.bin")
+		bname=$(cat "$RUN/bridge.name")
+
+		procd_open_instance "bridge"
+		if [ "$bname" = "xray" ]; then
+			procd_set_param env XRAY_LOCATION_ASSET="$asset_dir" GOMEMLIMIT="$AUX_MEM" GOGC="$GO_GC" BREAKFREE_IS_BRIDGE="1"
+			procd_set_param command "$LIB/logwrap.sh" "$RUN/bridge.log" "$log_max" "${rtag}-bridge" "$rhost" "$rport" "$rproto" -- "$bbin" run -config "$RUN/bridge.json"
+		else
+			procd_set_param env GOMEMLIMIT="$AUX_MEM" GOGC="$GO_GC" BREAKFREE_IS_BRIDGE="1"
+			procd_set_param command "$LIB/logwrap.sh" "$RUN/bridge.log" "$log_max" "${rtag}-bridge" "$rhost" "$rport" "$rproto" -- "$bbin" run -c "$RUN/bridge.json"
+		fi
+		procd_set_param file "$RUN/bridge.json"
+		[ -f "$RUN/force-core.stamp" ] && procd_append_param file "$RUN/force-core.stamp"
+		procd_set_param respawn 3600 1 0
+		procd_set_param limits nofile="$NOFILE"
+		procd_close_instance
+	fi
+
+	# Phase 2b: Launch validated proxy core under procd with bounded log wrapper
+	if [ -f "$RUN/core.json" ] && [ -f "$RUN/core.bin" ] && [ -f "$RUN/core.name" ]; then
+		local bin cname
+		bin=$(cat "$RUN/core.bin")
+		cname=$(cat "$RUN/core.name")
+		printf '%s\n' "$ks_strict_watch" > "$RUN/strict-watch.state"
+
+		rm -f "$RUN/stopping"
+		procd_open_instance "core"
+		if [ "$cname" = "xray" ]; then
+			procd_set_param env XRAY_LOCATION_ASSET="$asset_dir" GOMEMLIMIT="$CORE_MEM" GOGC="$GO_GC" BREAKFREE_IS_CORE="1" BREAKFREE_STRICT_WATCH="$ks_strict_watch" BREAKFREE_TPROXY_PORT="$tproxy_port" BREAKFREE_LAUNCH_SIG="$core_sig"
+			procd_set_param command "$LIB/logwrap.sh" "$RUN/core.log" "$log_max" "${rtag}-core" "$rhost" "$rport" "$rproto" -- "$bin" run -config "$RUN/core.json"
+		else
+			procd_set_param env GOMEMLIMIT="$CORE_MEM" GOGC="$GO_GC" BREAKFREE_IS_CORE="1" BREAKFREE_STRICT_WATCH="$ks_strict_watch" BREAKFREE_TPROXY_PORT="$tproxy_port" BREAKFREE_LAUNCH_SIG="$core_sig"
+			procd_set_param command "$LIB/logwrap.sh" "$RUN/core.log" "$log_max" "${rtag}-core" "$rhost" "$rport" "$rproto" -- "$bin" run -c "$RUN/core.json"
+		fi
+		procd_set_param file "$RUN/core.json"
+		procd_append_param file "$RUN/strict-watch.state"
+		if [ "$cname" = "xray" ]; then
+			[ -f "$asset_dir/geosite.dat" ] && procd_append_param file "$asset_dir/geosite.dat"
+			[ -f "$asset_dir/geoip.dat" ] && procd_append_param file "$asset_dir/geoip.dat"
+		fi
+		[ -f "$RUN/force-core.stamp" ] && procd_append_param file "$RUN/force-core.stamp"
+		procd_set_param respawn 3600 1 0
+		procd_set_param limits nofile="$NOFILE"
+		procd_close_instance
+
+		setup_policy_routing
+		local tproxy_ok=0
+		if [ -f "$RUN/tproxy.nft" ]; then
+			# The table drops captured traffic while no core listens, so it is safe to load it first
+			load_tproxy && tproxy_ok=1
+		fi
+		# When core is NOT restarting under logwrap's strict release watcher, release strict gate now;
+		# when core IS starting/restarting in strict mode, logwrap.sh releases it once the new core binds tproxy_port.
+		if [ "$ks_mode" = "strict" ] && [ "$tproxy_ok" = "1" ] && [ "$core_restarting" != "1" ]; then
+			flock "$LOCK" ucode "$LIB/generate.uc" --guard-only --no-signal >/dev/null 2>&1 || true
+		fi
+	fi
+
+	# Phase 3: Launch validated inbound VPN server instances with procd respawn
+	for sjson in "$RUN"/servers/*.json; do
+		[ -f "$sjson" ] || continue
+		local sid sbin sname
+		sid=$(basename "$sjson" .json)
+		sbin=$(cat "$RUN/servers/${sid}.bin" 2>/dev/null || true)
+		[ -x "$sbin" ] || continue
+		sname="server_${sid}"
+		procd_open_instance "$sname"
+		case "$sbin" in
+			*xray)
+				procd_set_param env XRAY_LOCATION_ASSET="$asset_dir" GOMEMLIMIT="$AUX_MEM" GOGC="$GO_GC"
+				procd_set_param command "$LIB/logwrap.sh" "$RUN/server-${sid}.log" 64 "${rtag}-srv-${sid}" "$rhost" "$rport" "$rproto" -- "$sbin" run -config "$sjson"
+				;;
+			*)
+				procd_set_param env GOMEMLIMIT="$AUX_MEM" GOGC="$GO_GC"
+				procd_set_param command "$LIB/logwrap.sh" "$RUN/server-${sid}.log" 64 "${rtag}-srv-${sid}" "$rhost" "$rport" "$rproto" -- "$sbin" run -c "$sjson"
+				;;
+		esac
+		procd_set_param file "$sjson"
+		[ -f "$RUN/force-core.stamp" ] && procd_append_param file "$RUN/force-core.stamp"
+		procd_set_param respawn 3600 1 0
+		procd_set_param limits nofile="$NOFILE"
+		procd_close_instance
+	done
+}
+
+start_service() {
+	! removing || return 0
+	mkdir -p "$RUN" "$RUN/servers" "$RUN/fw4.d" /var/lock
+	chmod 600 /etc/config/breakfree 2>/dev/null || true
+	ucode "$LIB/migrate.uc" >/dev/null 2>&1 || true
+
+	local enabled ks_mode ks_en readable=1 grc=0
+	uci_readable || readable=0
+	enabled=$(uci -q get breakfree.main.enabled || echo 1)
+
+	if [ "$readable" = 1 ]; then
+		tune_udp_buffers
+		setup_debug_ttl
+		ensure_cron
+	fi
+
+	# Phase 1: Stage, validate, and apply guard BEFORE touching live proxy
+	# In strict mode keep the kill-switch engaged until the TProxy table is loaded below
+	[ "${DISABLE_ACCEPTED:-0}" = 1 ] || flock "$LOCK" ucode "$LIB/generate.uc" --strict-engaged || grc=$?
+	if [ "$grc" -ne 0 ] && [ "$grc" -ne 2 ]; then
+		logger -t breakfree -p daemon.err "generate failed; keeping the accepted config and syncing independent services"
+		ucode "$LIB/rollback.uc" begin --trigger start --invalid 1 >/dev/null 2>&1 || true
+		# Keep zapret2 and validated inbound servers independent of proxy core errors
+		[ "$readable" = 0 ] || "$LIB/zapret.sh" reload >/dev/null 2>&1 || true
+		if core_is_up && { [ "$readable" = 0 ] || launch_unchanged; }; then
+			CORE_RESTARTING=0 register_procd_instances
+		else
+			register_procd_instances
+		fi
+		return 1
+	fi
+	if [ "$enabled" != "1" ]; then
+		# Proxy disabled: engage guard BEFORE dropping TProxy table so strict mode never leaks
+		local guard_ok=0
+		if close_gate; then
+			guard_ok=1
+		else
+			logger -t breakfree -p daemon.err "start_service (disabled): failed to install fw4 guard; keeping TProxy fail-closed state"
+		fi
+		load_ks
+		if [ "$guard_ok" -eq 1 ] || [ "$ks_en" != "1" ] || [ "$ks_mode" != "strict" ]; then
+			unload_tproxy
+			teardown_policy_routing
+		fi
+		rm -f "$RUN/core.json" "$RUN/core.bin" "$RUN/core.name" "$RUN/core.sha256" "$RUN/core.running.sha256" \
+			"$RUN/bridge.json" "$RUN/bridge.bin" "$RUN/bridge.name" "$RUN/bridge.sha256" "$RUN/bridge.running.sha256" "$RUN/bridge.secret" "$RUN/tproxy.nft" "$RUN/tproxy-udp.ports" "$RUN/core-down"
+		"$LIB/dnscrypt.sh" sync >/dev/null 2>&1 || true
+		register_procd_instances
+		"$LIB/zapret.sh" reload >/dev/null 2>&1 || true
+		return 0
+	fi
+
+	# Sync dnscrypt blocked-query log flag if changed
+	"$LIB/dnscrypt.sh" sync >/dev/null 2>&1 || true
+
+	local changed core_up=0 will_restart_core=1
+	changed=$(run_flag core_changed)
+	ucode -e "exit(loadfile('$LIB/status.uc')().processes().core ? 0 : 1)" 2>/dev/null && core_up=1
+	if [ "$core_up" = "1" ] && [ "$changed" != "true" ] && launch_unchanged; then
+		will_restart_core=0
+	fi
+	CORE_RESTARTING="$will_restart_core" register_procd_instances
+
+	# Phase 4: Sync zapret2 independently
+	"$LIB/zapret.sh" reload >/dev/null 2>&1 || true
+
+	local rb_gen
+	rb_gen=$(ucode "$LIB/rollback.uc" begin --trigger start --core-restarted "$will_restart_core" 2>/dev/null || echo 0)
+	case "$rb_gen" in
+		''|0|*[!0-9]*) ;;
+		*) ( ucode "$LIB/rollback.uc" watch "$rb_gen" ) </dev/null >/dev/null 2>&1 1000>&- & ;;
+	esac
+}
+
+stop_service() {
+	TPROXY_REMOVED=0
+	ucode "$LIB/rollback.uc" cancel >/dev/null 2>&1 || true
+	# Engage strict kill-switch guard BEFORE dropping TProxy table so zero packets leak!
+	local ks_en ks_mode guard_ok=0
+	# From here on nothing may open the strict gate, whatever background jobs of earlier reloads are left.
+	# generate.uc runs under the lock that close_gate waits for.
+	: > "$RUN/stopping"
+	close_gate && guard_ok=1
+	load_ks
+	if [ "$guard_ok" -eq 1 ]; then
+		:
+	else
+		logger -t breakfree -p daemon.err "stop_service: failed to install fw4 guard before stopping TProxy"
+	fi
+	if [ "$guard_ok" -eq 1 ] || [ "$ks_en" != "1" ] || [ "$ks_mode" != "strict" ]; then
+		TPROXY_REMOVED=1
+		unload_tproxy
+		teardown_policy_routing
+	fi
+	flush_conntrack_if_enabled
+	[ "$ks_mode" != "strict" ] || "$LIB/tproxy.sh" flush-offloaded
+	"$LIB/zapret.sh" stop >/dev/null 2>&1 || true
+	rm -f "$RUN/bridge.secret" "$RUN/core.running.sha256" "$RUN/bridge.running.sha256"
+}
+
+service_stopped() {
+	# logwrap.sh could still load the table between stop_service and the end of the core
+	[ "${TPROXY_REMOVED:-0}" = "1" ] && unload_tproxy
+	kill_orphans
+	return 0
+}
+
+# The default restart is stop + start, which leaves a window without the TProxy table
+restart() {
+	reload --force-core
+}
+
+core_is_up() {
+	ucode -e "exit(loadfile('$LIB/status.uc')().processes().core ? 0 : 1)" 2>/dev/null
+}
+
+launch_unchanged() { # returns 0 when procd would not restart the core on its own
+	local ks_mode ks_en ks_strict_watch log_max rhost rport rproto rtag asset_dir tproxy_port core_sig
+	local CORE_MEM="96MiB" AUX_MEM="48MiB" GO_GC="50"
+	load_launch_params
+	[ "$core_sig" = "$(cat "$RUN/core.launch" 2>/dev/null)" ]
+}
+
+reload_service() {
+	! removing || return 0
+	# Zero-leak diff-aware reload (runs inside rc.common's procd_lock; never call nested stop/start)
+	mkdir -p "$RUN" "$RUN/servers" "$RUN/fw4.d" /var/lock
+	ucode "$LIB/migrate.uc" >/dev/null 2>&1 || true
+	local enabled grc=0
+	if ! uci_readable; then
+		logger -t breakfree -p daemon.err "cannot read /etc/config/breakfree; keeping the accepted config"
+		flock "$LOCK" ucode "$LIB/generate.uc" >/dev/null 2>&1 || true
+		return 1
+	fi
+	enabled=$(uci -q get breakfree.main.enabled || echo 1)
+	if [ "$enabled" != "1" ]; then
+		# Nothing may be torn down before this config is accepted
+		flock "$LOCK" ucode "$LIB/generate.uc" || grc=$?
+		if [ "$grc" -ne 0 ] && [ "$grc" -ne 2 ]; then
+			ucode "$LIB/rollback.uc" begin --trigger reload --invalid 1 >/dev/null 2>&1 || true
+			return 1
+		fi
+		stop_service
+		DISABLE_ACCEPTED=1 rc_procd start_service
+		return 0
+	fi
+
+	tune_udp_buffers
+	setup_debug_ttl
+	ensure_cron
+
+	local force_flag=""
+	if [ "${1:-}" = "--force-core" ]; then
+		force_flag="--force-core"
+		printf '%s\n' "$(date +%s)-$$" > "$RUN/force-core.stamp"
+	fi
+	local ks_mode ks_en
+	# shellcheck disable=SC2086
+	flock "$LOCK" ucode "$LIB/generate.uc" $force_flag || grc=$?
+	load_ks
+	"$LIB/dnscrypt.sh" sync >/dev/null 2>&1 || true
+	"$LIB/zapret.sh" reload >/dev/null 2>&1 || true
+	if [ "$grc" -ne 0 ] && [ "$grc" -ne 2 ]; then
+		ucode "$LIB/rollback.uc" begin --trigger reload --invalid 1 >/dev/null 2>&1 || true
+		return 1
+	fi
+
+	local changed b_changed srv_changed awg_changed core_valid core_up=0
+	kill_orphans
+	changed=$(run_flag core_changed)
+	b_changed=$(run_flag bridge_changed)
+	srv_changed=$(run_flag servers_changed)
+	awg_changed=$(run_flag awg_changed)
+	core_valid=$(run_flag core_valid)
+	ucode -e "exit(loadfile('$LIB/status.uc')().processes().core ? 0 : 1)" 2>/dev/null && core_up=1
+	launch_unchanged || changed=true
+
+	if [ "$core_valid" != "true" ]; then
+		ucode "$LIB/rollback.uc" begin --trigger reload --invalid 1 >/dev/null 2>&1 || true
+		return 1
+	fi
+
+	local rb_restarted=0
+	if [ "$core_up" != "1" ] || [ "$changed" = "true" ] || [ "$b_changed" = "true" ] || [ "$srv_changed" = "true" ] || [ "$awg_changed" = "true" ] || [ -n "$force_flag" ]; then
+		local will_restart_core=0
+		if [ "$changed" = "true" ] || [ "$core_up" != "1" ] || [ -n "$force_flag" ]; then
+			will_restart_core=1
+		fi
+		if [ "$will_restart_core" = "1" ] || [ "$b_changed" = "true" ]; then
+			rb_restarted=1
+		fi
+		# Engage strict gate across core swap if core changed in strict mode
+		if [ "$ks_mode" = "strict" ] && [ "$will_restart_core" = "1" ]; then
+			close_gate --no-signal
+		fi
+		# Register procd instances directly without re-running generate.uc
+		# Note: NEVER pass extra positional args to rc_procd — OpenWrt's rc_procd switches
+		# method from "set" to "add" when "$2" is non-empty, which skips updating running instances!
+		CORE_RESTARTING="$will_restart_core" rc_procd register_procd_instances
+		kill_stale
+		[ "${TABLE_REFUSED:-0}" = 0 ] || return 1
+		if [ "$will_restart_core" = "1" ]; then
+			flush_conntrack_if_enabled
+			# The new core may have opened the gate before it was closed above. generate.uc opens it only if
+			# core and table match, so asking once more is safe.
+			[ "$ks_mode" != "strict" ] || (
+				sleep 6
+				flock "$LOCK" ucode "$LIB/generate.uc" --guard-only --no-signal
+			) </dev/null >/dev/null 2>&1 1000>&- &
+		fi
+	else
+		# Refresh TProxy table atomically without killing core connections (only when core is confirmed running)
+		[ ! -f "$RUN/tproxy.nft" ] || load_tproxy || [ "$?" -eq 3 ] || return 1
+		# Release a strict gate that a firewall flush or an earlier failure left closed
+		if [ "$ks_mode" = "strict" ] && nft list chain inet breakfree_guard strict 2>/dev/null | grep -q drop; then
+			flock "$LOCK" ucode "$LIB/generate.uc" --guard-only --no-signal >/dev/null 2>&1 || true
+		fi
+		logger -t breakfree -p daemon.notice "reload complete (core & servers unchanged, zero downtime)"
+	fi
+
+	local rb_gen
+	rb_gen=$(ucode "$LIB/rollback.uc" begin --trigger reload --core-restarted "$rb_restarted" 2>/dev/null || echo 0)
+	case "$rb_gen" in
+		''|0|*[!0-9]*) ;;
+		*) ( ucode "$LIB/rollback.uc" watch "$rb_gen" ) </dev/null >/dev/null 2>&1 1000>&- & ;;
+	esac
+}
+
+reload_guard() {
+	flock "$LOCK" ucode "$LIB/generate.uc" --guard-only
+}
+
+reload_zapret() {
+	# generate.uc publishes the whole config, so the core must follow it as in a normal reload
+	reload
+}
+
+switch_profile() {
+	local prof="$1"
+	[ -n "$prof" ] || { echo "usage: switch_profile <profile_id>" >&2; return 2; }
+	uci -q get "breakfree.${prof}" >/dev/null || { echo "profile not found: $prof" >&2; return 1; }
+	uci set "breakfree.main.active_profile=$prof"
+	uci commit breakfree
+	reload_service
+}
+
+status() {
+	ucode -e "printf('%.J\n', loadfile('$LIB/status.uc')().live())"
+}
+
+bundle() {
+	ucode "$LIB/diag.uc" bundle
+}
+
+update_sub() {
+	local sid="$1"
+	[ -n "$sid" ] || { echo "usage: update_sub <subscription_id>" >&2; return 2; }
+	ucode "$LIB/subscribe.uc" update "$sid" --apply
+}
+
+update_list() {
+	local lid="$1"
+	[ -n "$lid" ] || { echo "usage: update_list <list_id>" >&2; return 2; }
+	ucode "$LIB/rulelist.uc" update "$lid" --apply
+}
+
+update_geodata() {
+	ucode "$LIB/geodata.uc" update --apply
+}
+
+service_triggers() {
+	procd_add_reload_trigger "breakfree"
+}

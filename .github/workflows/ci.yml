@@ -1,0 +1,326 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Host unit & hygiene checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: awg/go.sum
+      - name: Run host unit tests
+        run: sh tests/unit/run.sh
+      - name: Lint GitHub Actions workflows
+        run: |
+          ACTIONLINT_VER="1.7.7"
+          ACTIONLINT_SHA="023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
+          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VER}/actionlint_${ACTIONLINT_VER}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA}  /tmp/actionlint.tgz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
+          /tmp/actionlint -color
+
+  build-apks:
+    name: Build OpenWrt 25.12 APK packages
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    env:
+      OPENWRT_VERSION: '25.12.5'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: awg/go.sum
+      - name: Set cache paths
+        run: echo "BREAKFREE_CACHE=${RUNNER_TEMP}/openwrt-sdk-cache" >> "$GITHUB_ENV"
+      - name: Install OpenWrt SDK prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential zstd curl file gawk gettext python3 unzip openssl fakeroot python3-markdown-it
+      - name: Cache OpenWrt SDK
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.BREAKFREE_CACHE }}
+          key: openwrt-sdk-${{ env.OPENWRT_VERSION }}-x86_64
+      - name: Build noarch .apk and .ipk packages
+        run: sh scripts/build.sh
+      - name: Generate SHA256SUMS
+        run: (cd dist && sha256sum ./*.apk ./*.ipk | sed 's| \./| |' > SHA256SUMS && cat SHA256SUMS)
+      - name: Upload built packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: breakfree-openwrt-packages
+          path: dist/
+      - name: Build a test feed signed with throwaway keys
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          USIGN=$(find "$BREAKFREE_CACHE" -path '*/staging_dir/host/bin/usign' -type f | head -n 1)
+          openssl ecparam -name prime256v1 -genkey -noout -out "${RUNNER_TEMP}/test.pem"
+          "$USIGN" -G -s "${RUNNER_TEMP}/test.sec" -p "${RUNNER_TEMP}/test.pub"
+          # Relative --out on purpose: release.yml uses it too
+          sh scripts/build-feed.sh --sign-key "${RUNNER_TEMP}/test.pem" --usign-key "${RUNNER_TEMP}/test.sec" --out feed-site --arches amd64
+          rm -rf feed-site/sources
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Check that no website page is cut off on a desktop or a phone
+        run: CHROMIUM=google-chrome node site/check-layout.mjs feed-site
+      - name: Upload test feed
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: breakfree-test-feed
+          path: feed-site/
+          retention-days: 1
+
+  qemu-integration:
+    name: QEMU OpenWrt ${{ matrix.openwrt }} integration tests (${{ matrix.source }})
+    runs-on: ubuntu-latest
+    needs: build-apks
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        openwrt: [ '25.12.5', '24.10.5', '23.05.5' ]
+        source: [ 'packages', 'signed-feed' ]
+    env:
+      OPENWRT_VERSION: ${{ matrix.openwrt }}
+      TEST_SOURCE: ${{ matrix.source }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set VM cache path
+        run: echo "BREAKFREE_VM_CACHE=${RUNNER_TEMP}/openwrt-vm-cache-${OPENWRT_VERSION}" >> "$GITHUB_ENV"
+      - name: Download built packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: breakfree-openwrt-packages
+          path: dist/
+      - name: Download test feed
+        if: matrix.source == 'signed-feed'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: breakfree-test-feed
+          path: feed-site/
+      - name: Install QEMU prerequisites and enable KVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils socat openssh-client curl fdisk acl
+          sh tests/integration/enable-kvm.sh
+      - name: Cache prepared OpenWrt ${{ matrix.openwrt }} QEMU image
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.BREAKFREE_VM_CACHE }}
+          key: openwrt-vm-${{ matrix.openwrt }}-${{ hashFiles('tests/integration/qemu-vm.sh') }}
+      - name: Run QEMU OpenWrt integration suite (incl. install.sh)
+        run: |
+          set -- --standalone --instance 0 --openwrt-version "$OPENWRT_VERSION"
+          [ "$TEST_SOURCE" = packages ] || set -- "$@" --feed-dir feed-site
+          sh tests/integration/run.sh "$@"
+
+  leak-suite:
+    name: Leak suite OpenWrt ${{ matrix.openwrt }} (${{ matrix.core }}, ${{ matrix.mode }}, ${{ matrix.part }})
+    runs-on: ubuntu-latest
+    needs: build-apks
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        openwrt: [ '25.12.5', '24.10.5', '23.05.5' ]
+        core: [ 'xray', 'sing-box' ]
+        mode: [ 'per_service', 'strict' ]
+        part: [ 'changes', 'failures' ]
+        exclude:
+          # OpenWrt 23.05 ships sing-box 1.11, older than breakfree supports
+          - openwrt: '23.05.5'
+            core: 'sing-box'
+    env:
+      OPENWRT_VERSION: ${{ matrix.openwrt }}
+      LEAK_CORE: ${{ matrix.core }}
+      LEAK_MODE: ${{ matrix.mode }}
+      LEAK_PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set VM cache path
+        run: echo "BREAKFREE_VM_CACHE=${RUNNER_TEMP}/openwrt-vm-cache-${OPENWRT_VERSION}" >> "$GITHUB_ENV"
+      - name: Download built packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: breakfree-openwrt-packages
+          path: dist/
+      - name: Install QEMU prerequisites and enable KVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils socat openssh-client curl fdisk acl
+          sh tests/integration/enable-kvm.sh
+      - name: Cache prepared OpenWrt ${{ matrix.openwrt }} QEMU image
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.BREAKFREE_VM_CACHE }}
+          key: openwrt-vm-${{ matrix.openwrt }}-${{ hashFiles('tests/integration/qemu-vm.sh') }}
+      - name: Count packets that bypass the proxy while settings change
+        run: sh tests/integration/leak.sh --instance 0 --openwrt-version "$OPENWRT_VERSION" --core "$LEAK_CORE" --mode "$LEAK_MODE" --part "$LEAK_PART"
+
+  awg-suite:
+    name: AmneziaWG OpenWrt ${{ matrix.openwrt }} (${{ matrix.core }}, ${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    needs: build-apks
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { openwrt: '25.12.5', core: 'xray', mode: 'per_service' }
+          - { openwrt: '25.12.5', core: 'sing-box', mode: 'strict' }
+          - { openwrt: '24.10.5', core: 'sing-box', mode: 'per_service' }
+          - { openwrt: '23.05.5', core: 'xray', mode: 'strict' }
+    env:
+      OPENWRT_VERSION: ${{ matrix.openwrt }}
+      LEAK_CORE: ${{ matrix.core }}
+      LEAK_MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: awg/go.sum
+      - name: Set VM cache path
+        run: echo "BREAKFREE_VM_CACHE=${RUNNER_TEMP}/openwrt-vm-cache-${OPENWRT_VERSION}" >> "$GITHUB_ENV"
+      - name: Download built packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: breakfree-openwrt-packages
+          path: dist/
+      - name: Install QEMU prerequisites and enable KVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils socat openssh-client curl fdisk acl
+          sh tests/integration/enable-kvm.sh
+      - name: Cache prepared OpenWrt ${{ matrix.openwrt }} QEMU image
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.BREAKFREE_VM_CACHE }}
+          key: openwrt-vm-${{ matrix.openwrt }}-${{ hashFiles('tests/integration/qemu-vm.sh') }}
+      - name: Test AmneziaWG nodes against a real server, and WARP setup with a fake registration
+        run: sh tests/integration/awg.sh --instance 0 --openwrt-version "$OPENWRT_VERSION" --core "$LEAK_CORE" --mode "$LEAK_MODE"
+
+  lifecycle:
+    name: Lifecycle OpenWrt ${{ matrix.openwrt }} (${{ matrix.core }})
+    runs-on: ubuntu-latest
+    needs: build-apks
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { openwrt: '25.12.5', core: 'xray' }
+          - { openwrt: '25.12.5', core: 'sing-box' }
+          - { openwrt: '24.10.5', core: 'xray' }
+    env:
+      OPENWRT_VERSION: ${{ matrix.openwrt }}
+      LEAK_CORE: ${{ matrix.core }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set VM cache path
+        run: |
+          echo "BREAKFREE_VM_CACHE=${RUNNER_TEMP}/openwrt-vm-cache-${OPENWRT_VERSION}" >> "$GITHUB_ENV"
+          echo "BREAKFREE_CACHE=${RUNNER_TEMP}/openwrt-sdk-cache" >> "$GITHUB_ENV"
+      - name: Download built packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: breakfree-openwrt-packages
+          path: dist/
+      - name: Install QEMU prerequisites and enable KVM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils socat openssh-client curl fdisk acl fakeroot zstd openssl python3 build-essential
+          sh tests/integration/enable-kvm.sh
+      - name: Cache prepared OpenWrt ${{ matrix.openwrt }} QEMU image
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.BREAKFREE_VM_CACHE }}
+          key: openwrt-vm-${{ matrix.openwrt }}-${{ hashFiles('tests/integration/qemu-vm.sh') }}
+      # The update tests sign their own packages with the SDK tools, cached by build-apks
+      - name: Restore OpenWrt SDK
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.BREAKFREE_CACHE }}
+          key: openwrt-sdk-25.12.5-x86_64
+          fail-on-cache-miss: true
+      - name: Test DNS setup, rollback, lists, updates, uninstall and restore
+        run: sh tests/integration/lifecycle.sh --instance 40 --openwrt-version "$OPENWRT_VERSION" --core "$LEAK_CORE"
+
+  ui-e2e:
+    name: Browser UI E2E smoke (OpenWrt 25.12.5)
+    runs-on: ubuntu-latest
+    needs: build-apks
+    timeout-minutes: 20
+    env:
+      OPENWRT_VERSION: '25.12.5'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set VM cache path
+        run: echo "BREAKFREE_VM_CACHE=${RUNNER_TEMP}/openwrt-vm-cache-25.12.5" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Download built packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: breakfree-openwrt-packages
+          path: dist/
+      - name: Install QEMU and browser prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils socat openssh-client curl fdisk acl
+          sh tests/integration/enable-kvm.sh
+          npm install -g agent-browser@0.45.1
+          agent-browser install --with-deps
+      - name: Cache prepared OpenWrt 25.12.5 QEMU image
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.BREAKFREE_VM_CACHE }}
+          key: openwrt-vm-25.12.5-${{ hashFiles('tests/integration/qemu-vm.sh') }}
+      - name: Boot OpenWrt VM, install breakfree, and run UI E2E smoke
+        run: |
+          set -eu
+          trap 'sh tests/integration/qemu-vm.sh --instance 1 stop >/dev/null 2>&1 || true' EXIT
+          sh tests/integration/qemu-vm.sh --instance 1 start
+          sh tests/integration/qemu-vm.sh --instance 1 ssh "mkdir -p /tmp/bf"
+          for f in scripts/install.sh dist/breakfree-*.apk dist/luci-app-breakfree-*.apk dist/luci-i18n-breakfree-ru-*.apk; do
+            sh tests/integration/qemu-vm.sh --instance 1 put "$f" "/tmp/bf/$(basename "$f")"
+          done
+          sh tests/integration/qemu-vm.sh --instance 1 ssh '
+            sh /tmp/bf/install.sh --dir /tmp/bf --setup-dns --lang ru --force >/tmp/bf/install.log 2>&1 || { cat /tmp/bf/install.log; exit 1; }
+            /etc/init.d/rpcd restart 2>/dev/null || true
+            sleep 2
+          '
+          sh tests/ui/smoke.sh --url http://127.0.0.1:18181 --password ""

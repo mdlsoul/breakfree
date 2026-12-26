@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 265" width="1000" height="265"><style>
+.bg{fill:#f3f2f1}.line{fill:none;stroke-width:12;stroke-linecap:round;stroke-linejoin:round}
+.trunk{stroke:#1b1a19}.vpn{stroke:#2a4bd0}.zap{stroke:#b54d08}.direct{stroke:#0a7d52}.stop,.leak{stroke:#cc2f26}.lock{stroke:#2a4bd0}
+.hub,.dot{fill:#fff;stroke-width:5}.hub,.start{stroke:#1b1a19}
+.cross circle{fill:#cc2f26}.pad circle{fill:#2a4bd0}.pad rect{fill:#fff}.pad path{stroke:#fff;stroke-width:3;fill:none}.cross path{stroke:#fff;stroke-width:3.5;stroke-linecap:round}
+text{fill:#1b1a19;font:16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.name{font-weight:700;font-size:20px}.sub{fill:#625f5c}.mid{text-anchor:middle}.end{text-anchor:end}
+@media(prefers-color-scheme:dark){.bg{fill:#181818}.trunk,.hub,.start{stroke:#edebe9}.vpn{stroke:#93b2f5}
+.zap{stroke:#e9a55a}.direct{stroke:#6ccb9c}.stop,.leak{stroke:#f47c6d}.lock{stroke:#93b2f5}.hub,.dot{fill:#0c0c0c}.cross circle{fill:#f47c6d}
+.cross path,.pad path{stroke:#0c0c0c}.pad circle{fill:#93b2f5}.pad rect{fill:#0c0c0c}text{fill:#edebe9}.sub{fill:#a3a09d}}
+</style><rect class="bg" width="1000" height="265" rx="20"/><path class="line vpn" d="M40 78H720"/><path class="line leak" d="M40 193H720"/><rect class="hub" x="280" y="52" width="40" height="167" rx="20"/><circle class="dot vpn" cx="40" cy="78" r="13"/><rect class="hub" x="536" y="61" width="58" height="34" rx="17"/><circle class="dot vpn" cx="720" cy="78" r="13"/><circle class="dot leak" cx="40" cy="193" r="13"/><circle class="dot leak" cx="720" cy="193" r="13"/><text class="name" x="27" y="52">Обычный браузер</text><text class="sub" x="27" y="112">спрашивает роутер</text><text class="name mid" x="565" y="46">Прокси-сервер</text><text class="name" x="752" y="85">Правила работают</text><text class="name" x="27" y="167">Браузер, свой DNS</text><text class="sub" x="27" y="227">не спрашивает роутер</text><text class="name" x="752" y="189">Обойдёт правила</text><text class="sub" x="752" y="211">и защиту от утечек</text><text class="name mid" x="300" y="35">Роутер</text><text class="sub mid" x="300" y="247">безопасный DNS</text></svg>

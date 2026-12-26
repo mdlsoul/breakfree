@@ -1,0 +1,12 @@
+dist/
+*.apk
+*.ipk
+*.tar.gz
+.DS_Store
+tests/integration/results/
+/tmp/
+*.tmp
+*.bak
+/openspec/
+feed-site/
+__pycache__/

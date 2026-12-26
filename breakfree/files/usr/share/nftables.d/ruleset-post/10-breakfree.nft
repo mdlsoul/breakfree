@@ -1,0 +1,3 @@
+# Loads breakfree's tables together with the firewall, so `firewall stop` + `start` cannot leave the
+# router without them. The files are validated before breakfree puts them here; no files, no effect.
+include "/var/run/breakfree/fw4.d/*.nft"

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{title}}</title>
+<meta name="description" content="{{description}}">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<link rel="canonical" href="{{canonical}}">
+<link rel="alternate" hreflang="en" href="{{url_en}}">
+<link rel="alternate" hreflang="ru" href="{{url_ru}}">
+<link rel="icon" href="{{base}}assets/icon.svg" type="image/svg+xml">
+<link rel="preload" href="{{base}}assets/fonts/onest-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{{base}}assets/fonts/onest-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{base}}assets/style.css">
+<script src="{{base}}assets/site.js" defer></script>
+</head>
+<body class="{{page_class}}">
+<a class="skip" href="#main">{{skip}}</a>
+<header class="top">
+  <div class="top-in">
+    <a class="brand" href="{{home}}"><img src="{{base}}assets/icon.svg" alt="" width="26" height="26">breakfree</a>
+    <div class="search" role="search" hidden>
+      <input id="q" type="search" placeholder="{{search}}" aria-label="{{search}}" autocomplete="off" data-index="{{search_index}}" data-none="{{search_none}}">
+      <ul id="hits" hidden></ul>
+    </div>
+    <nav class="links">
+      <a href="{{docs_home}}">{{docs_label}}</a>
+      <a href="{{repo}}" data-repo>GitHub</a>
+      <a href="{{other_href}}" lang="{{other}}" hreflang="{{other}}" data-lang="{{other}}">{{other_label}}</a>
+    </nav>
+  </div>
+</header>
+<div class="frame">
+  <details class="side" open>
+    <summary>{{where}}</summary>
+    <nav aria-label="{{menu}}">{{nav}}</nav>
+  </details>
+  <main id="main">{{body}}</main>
+</div>
+<footer class="foot">
+  <div>
+    <div><p>{{footer}}</p><p>{{licence}}</p></div>
+    <p><a href="{{repo}}">GitHub</a> <a href="{{repo}}/issues">{{issues}}</a> <a href="{{base}}packages.html">{{packages}}</a></p>
+  </div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Refresh MAC-based proxy Device ACLs when a matching LAN device receives or renews a DHCP lease.
+# shellcheck shell=sh
+
+[ "${ACTION:-}" = "add" ] || [ "${ACTION:-}" = "update" ] || exit 0
+[ -n "${MACADDR:-}" ] || exit 0
+[ -s /var/run/breakfree/acl-macs.txt ] || exit 0
+
+mac_lc=$(printf '%s' "$MACADDR" | tr 'A-Z' 'a-z')
+if grep -qx "$mac_lc" /var/run/breakfree/acl-macs.txt 2>/dev/null; then
+	/etc/init.d/breakfree reload >/dev/null 2>&1 &
+fi

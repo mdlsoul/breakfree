@@ -1,0 +1,73 @@
+#!/bin/sh /etc/rc.common
+# breakfree-guard: early boot fail-closed kill-switch guard.
+# Runs at START=17 (before dnscrypt-proxy at 18 and firewall at 19) so:
+# - /etc/breakfree/{blocked,allowed}-names.txt always exist before dnscrypt-proxy starts
+# - fw4 guard includes are validated and installed before WAN traffic flows
+# - zero slow geoview expansion runs during early boot
+
+START=17
+STOP=90
+USE_PROCD=1
+
+LIB="/usr/share/breakfree"
+DIR="/etc/breakfree"
+RUN="/var/run/breakfree"
+LOCK="/var/lock/breakfree.lock"
+
+# Defer start/stop/restart/reload while breakfree package self-update owns orchestration.
+case "${action:-}" in
+	start|stop|restart|reload)
+		if [ -f "$RUN/pkg-maintenance" ]; then
+			_bf_mpid=$(cat "$RUN/pkg-maintenance" 2>/dev/null || true)
+			case "$_bf_mpid" in
+				''|*[!0-9]*) rm -f "$RUN/pkg-maintenance" ;;
+				*)
+					if [ -d "/proc/$_bf_mpid" ] && kill -0 "$_bf_mpid" 2>/dev/null; then
+						exit 0
+					else
+						rm -f "$RUN/pkg-maintenance"
+					fi
+					;;
+			esac
+		fi
+		;;
+esac
+
+ensure_list_files() {
+	mkdir -p "$DIR" /var/run/breakfree/fw4.d /var/lock
+	[ -f "$DIR/blocked-names.txt" ] || : > "$DIR/blocked-names.txt"
+	[ -f "$DIR/allowed-names.txt" ] || : > "$DIR/allowed-names.txt"
+}
+
+boot() {
+	ensure_list_files
+	# Persist strict guard engaged until breakfree proxy core comes up
+	flock "$LOCK" ucode "$LIB/generate.uc" --guard-only --no-signal --boot --strict-engaged >/dev/null 2>&1 || true
+}
+
+start_service() {
+	# see removing() in /etc/init.d/breakfree
+	local t
+	t=$(cat /var/run/breakfree-removing 2>/dev/null)
+	case "$t" in
+		''|*[!0-9]*) ;;
+		*) [ $(($(cut -d. -f1 /proc/uptime) - t)) -ge 120 ] || return 0 ;;
+	esac
+	ensure_list_files
+	# generate.uc engages the strict gate itself unless the core works: nobody would release it later
+	flock "$LOCK" ucode "$LIB/generate.uc" --guard-only >/dev/null 2>&1 || true
+}
+
+stop_service() {
+	flock "$LOCK" ucode "$LIB/generate.uc" --clear >/dev/null 2>&1 || true
+}
+
+restart() {
+	# Never empty lists on restart
+	start_service
+}
+
+shutdown() {
+	# Keep blocklists and guards intact across reboot
+	:
+}

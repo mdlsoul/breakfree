@@ -1,0 +1,993 @@
+'use strict';
+
+import * as fs from 'fs';
+
+const LIB = '/usr/share/breakfree';
+const RUN = '/var/run/breakfree';
+const ANSI_RE = regexp(`${chr(27)}\\[[0-9;]*[A-Za-z]`, 'g');
+
+function write_secret_tmp(path, content) {
+	let fd = fs.open(path, 'w', 0o600);
+	if (!fd) return false;
+	let ok = (fd.write(content) == length(content));
+	ok = fd.close() && ok;
+	if (ok) fs.chmod(path, 0o600);
+	return ok;
+}
+
+function clean_core_err(out, red, secrets) {
+	let plain = trim(red.redact_text(replace(out || '', ANSI_RE, ''), secrets));
+	let lines = filter(split(plain, '\n'), (l) => {
+		let s = trim(l);
+		return s != '' && !match(s, /^(Xray [0-9]|A unified platform|Reading config:)/);
+	});
+	let compact = length(lines) ? join('\n', lines) : plain;
+	return (length(compact) > 400) ? substr(compact, length(compact) - 400) : compact;
+}
+
+let _mod_cache = {};
+
+function load_status() {
+	if (!_mod_cache.status)
+		_mod_cache.status = loadfile(`${LIB}/status.uc`)();
+	return _mod_cache.status;
+}
+
+function load_diag() {
+	if (!_mod_cache.diag) {
+		global.BREAKFREE_DIAG_LIB = true;
+		_mod_cache.diag = loadfile(`${LIB}/diag.uc`)();
+	}
+	return _mod_cache.diag;
+}
+
+function load_geo() {
+	if (!_mod_cache.geo) {
+		global.BREAKFREE_GEO_LIB = true;
+		_mod_cache.geo = loadfile(`${LIB}/geodata.uc`)();
+	}
+	return _mod_cache.geo;
+}
+
+function load_packages() {
+	if (!_mod_cache.packages)
+		_mod_cache.packages = loadfile(`${LIB}/packages.uc`)();
+	return _mod_cache.packages;
+}
+
+function load_sub() {
+	if (!_mod_cache.sub) {
+		global.BREAKFREE_SUB_LIB = true;
+		_mod_cache.sub = loadfile(`${LIB}/subscribe.uc`)();
+	}
+	return _mod_cache.sub;
+}
+
+function load_rulelist() {
+	if (!_mod_cache.rulelist) {
+		global.BREAKFREE_LIST_LIB = true;
+		_mod_cache.rulelist = loadfile(`${LIB}/rulelist.uc`)();
+	}
+	return _mod_cache.rulelist;
+}
+
+function load_redact() {
+	if (!_mod_cache.redact)
+		_mod_cache.redact = loadfile(`${LIB}/redact.uc`)();
+	return _mod_cache.redact;
+}
+
+function load_server() {
+	if (!_mod_cache.server)
+		_mod_cache.server = loadfile(`${LIB}/server.uc`)();
+	return _mod_cache.server;
+}
+
+function read_action() {
+	let st = load_status();
+	let a = st.read_json(`${RUN}/action.json`);
+	if (!a)
+		return null;
+
+	let pid = trim(fs.readfile(`${RUN}/action.pid`) || '');
+	let running = (pid != '' && fs.stat(`/proc/${pid}`) != null);
+	if (running)
+		return { name: a.name, started: a.started, running: true };
+
+	if (a.finished == null) {
+		// 2-second grace window while start-stop-daemon writes action.pid
+		if ((time() - (a.started || 0)) < 2)
+			return { name: a.name, started: a.started, running: true };
+		return { name: a.name, started: a.started, finished: time(), code: -1, running: false, output: 'action exited unexpectedly' };
+	}
+
+	return { ...a, running: false };
+}
+
+function launch_action(name, arg) {
+	let cur = read_action();
+	if (cur?.running)
+		return { name, started: false, error: `action "${cur.name}" is already running` };
+
+	fs.mkdir(RUN, 0o755);
+	let now = time();
+	let st = load_status();
+	fs.writefile(`${RUN}/action.json`, sprintf('%.J\n', { name, started: now, running: true }));
+
+	let cmd_str = `/etc/init.d/breakfree ${name}`;
+	if (name == 'switch_profile' && arg)
+		cmd_str = `/etc/init.d/breakfree switch_profile ${st.shell_quote(arg)}`;
+	else if (name == 'restart_guard')
+		cmd_str = '/etc/init.d/breakfree-guard restart';
+
+	let runner = `
+		out=$(${cmd_str} 2>&1)
+		rc=$?
+		out_tail=$(printf '%s' "$out" | tail -c 4096)
+		ucode -e '
+			import * as fs from "fs";
+			let st = loadfile("${LIB}/status.uc")();
+			let red = loadfile("${LIB}/redact.uc")();
+			let secrets = red.collect_config_secrets(st.load_config(), "${RUN}/bridge.secret");
+			let safe_out = red.redact_text(ARGV[3] || "", secrets);
+			fs.writefile("${RUN}/action.json", sprintf("%.J\\n", {
+				name: ARGV[0],
+				started: +ARGV[1],
+				finished: time(),
+				code: +ARGV[2],
+				running: false,
+				output: safe_out
+			}));
+		' -- ${st.shell_quote(name)} ${now} "$rc" "$out_tail"
+		rm -f ${RUN}/action.pid
+	`;
+
+	system(`start-stop-daemon -S -b -m -p ${RUN}/action.pid -x /bin/sh -- -c ${st.shell_quote(runner)} </dev/null >/dev/null 2>&1`);
+	return { name, started: true, time: now };
+}
+
+let _job_seq = 0;
+
+function prune_old_jobs() {
+	let now = time();
+	let active = {};
+	for (let fn in (fs.lsdir(RUN) || [])) {
+		let m = match(fn, /^(job-j_[0-9]+_[A-Za-z0-9_]+)\.pid$/);
+		if (!m) continue;
+		let pid = trim(fs.readfile(`${RUN}/${fn}`) || '');
+		if (pid != '' && fs.stat(`/proc/${pid}`) != null)
+			active[m[1]] = true;
+	}
+	for (let fn in (fs.lsdir(RUN) || [])) {
+		if (substr(fn, 0, 4) != 'job-') continue;
+		let jm = match(fn, /^(job-j_[0-9]+_[A-Za-z0-9_]+)\./);
+		if (jm && active[jm[1]]) continue;
+		let p = `${RUN}/${fn}`;
+		let pst = fs.stat(p);
+		if (pst && (now - (pst.mtime || 0)) > 600)
+			fs.unlink(p);
+	}
+}
+
+function launch_bg_job(kind, params) {
+	fs.mkdir(RUN, 0o755);
+	prune_old_jobs();
+	_job_seq++;
+	let now = time();
+	let id = `j_${now}_${_job_seq}`;
+	let req_path = `${RUN}/job-${id}.req.json`;
+	let job_path = `${RUN}/job-${id}.json`;
+	let pid_path = `${RUN}/job-${id}.pid`;
+	let st = load_status();
+	let init_total = (kind == 'batch_test' && type(params?.targets) == 'array') ? length(params.targets) : 0;
+
+	write_secret_tmp(req_path, sprintf('%.J\n', { id, kind, started: now, params: params || {} }));
+	write_secret_tmp(job_path, sprintf('%.J\n', {
+		id, kind, status: 'running', phase: null, started: now, finished: null,
+		done: 0, total: init_total, results: {}, result: null, error: null
+	}));
+	system(`start-stop-daemon -S -b -m -p ${st.shell_quote(pid_path)} -x /usr/bin/ucode -- ${st.shell_quote(`${LIB}/probe.uc`)} run-job ${st.shell_quote(id)} </dev/null >/dev/null 2>&1`);
+	return { ok: true, id, kind, status: 'running', started: now };
+}
+
+function start_bg_job(kind, params) {
+	if (!(kind in [ 'batch_test', 'update_subscription', 'preview_subscription', 'probe_node', 'geodata_update', 'update_rule_list', 'test_balancer', 'warp_add', 'dns_setup', 'dns_rollback', 'dns_apply_resolvers' ]))
+		return { ok: false, error: 'unsupported job kind' };
+	return launch_bg_job(kind, params);
+}
+
+function read_bg_job(id) {
+	if (type(id) != 'string' || !match(id, /^j_[0-9]+_[A-Za-z0-9_]+$/))
+		return { ok: false, error: 'invalid job id' };
+	let st = load_status();
+	let job_path = `${RUN}/job-${id}.json`;
+	let pid_path = `${RUN}/job-${id}.pid`;
+	let cancel_path = `${RUN}/job-${id}.cancel`;
+	let data = st.read_json(job_path);
+	if (!data)
+		return { ok: false, error: 'job not found' };
+	if (data.status == 'running') {
+		let pid = trim(fs.readfile(pid_path) || '');
+		let alive = (pid != '' && fs.stat(`/proc/${pid}`) != null);
+		if (!alive && (time() - (data.started || 0)) >= 2) {
+			let fresh = st.read_json(job_path);
+			if (fresh && fresh.status != 'running')
+				return { ok: true, ...fresh };
+			if (fs.stat(cancel_path))
+				return { ok: true, ...data, status: 'cancelled', finished: time(), error: null };
+			return { ok: true, ...data, status: 'failed', finished: time(), error: 'job exited unexpectedly' };
+		}
+	}
+	return { ok: true, ...data };
+}
+
+function cancel_bg_job(id) {
+	if (type(id) != 'string' || !match(id, /^j_[0-9]+_[A-Za-z0-9_]+$/))
+		return { ok: false, error: 'invalid job id' };
+	let st = load_status();
+	let cancel_path = `${RUN}/job-${id}.cancel`;
+	let pid_path = `${RUN}/job-${id}.pid`;
+	let child_path = `${RUN}/job-${id}.child.json`;
+	let job_path = `${RUN}/job-${id}.json`;
+	let req_path = `${RUN}/job-${id}.req.json`;
+	let existing = st.read_json(job_path);
+	if (existing?.kind == 'packages_apply' || existing?.kind == 'packages_apply_all')
+		return { ok: false, error: 'cannot cancel an active package installation' };
+	fs.writefile(cancel_path, '1\n');
+
+	// Stop all active child processes (ephemeral core and/or curl) immediately so cleanup runs promptly
+	let child = st.read_json(child_path);
+	for (let pkey in [ 'curl_pid_path', 'core_pid_path', 'pid_path' ]) {
+		let pf = child?.[pkey];
+		if (pf) {
+			let cpid = trim(fs.readfile(pf) || '');
+			if (match(cpid, /^[0-9]+$/))
+				system(`kill ${cpid} 2>/dev/null || true`);
+		}
+	}
+
+	// Safety-net detached reaper: if probe.uc has not exited cleanly within 4 s, force-clean all children & temp files
+	let reaper = `
+		sleep 4
+		if [ -f ${st.shell_quote(pid_path)} ]; then
+			jpid=$(cat ${st.shell_quote(pid_path)} 2>/dev/null)
+			[ -n "$jpid" ] && kill -9 "$jpid" 2>/dev/null || true
+		fi
+		ucode -e '
+			import * as fs from "fs";
+			let readj = (p) => { try { return json(fs.readfile(p)); } catch (e) { return null; } };
+			let c = readj(ARGV[0]);
+			if (c) {
+				for (let k in [ "curl_pid_path", "core_pid_path", "pid_path" ]) {
+					if (c[k]) {
+						let cp = trim(fs.readfile(c[k]) || "");
+						if (match(cp, /^[0-9]+$/)) system("kill -9 " + cp + " 2>/dev/null || true");
+						fs.unlink(c[k]);
+					}
+				}
+				if (c.cfg_path) fs.unlink(c.cfg_path);
+				if (c.err_path) fs.unlink(c.err_path);
+				if (c.work_dir && substr(c.work_dir, 0, 8) == "/tmp/bf-") system("rm -rf " + c.work_dir);
+			}
+			let j = readj(ARGV[1]);
+			if (j && j.status == "running") {
+				j.status = "cancelled";
+				j.finished = time();
+				j.error = null;
+				fs.writefile(ARGV[1], sprintf("%.J\\n", j));
+			}
+		' -- ${st.shell_quote(child_path)} ${st.shell_quote(job_path)}
+		rm -f ${st.shell_quote(pid_path)} ${st.shell_quote(req_path)} ${st.shell_quote(child_path)} ${st.shell_quote(cancel_path)}
+	`;
+	system(`start-stop-daemon -S -b -x /bin/sh -- -c ${st.shell_quote(reaper)} </dev/null >/dev/null 2>&1`);
+	return { ok: true, id, cancelling: true };
+}
+
+return {
+	'luci.breakfree': {
+		status_live: {
+			call: function() {
+				let st = load_status();
+				let cfg = st.load_config();
+				return {
+					status: st.read_json(`${RUN}/status.json`),
+					live: st.live({ cfg, slim: true }),
+					action: read_action(),
+					clock: st.clock()
+				};
+			}
+		},
+
+		status: {
+			call: function() {
+				let st = load_status();
+				let cfg = st.load_config();
+				// Never include credentials in profiles/nodes summary
+				let profiles = map(cfg.profiles, (p) => ({
+					id: p.id,
+					name: p.name || p.id,
+					default_action: p.default_action || 'direct',
+					default_node: p.default_node || '',
+					fakedns: p.fakedns == '1'
+				}));
+				let nodes = map(cfg.nodes, (n) => ({
+					id: n.id,
+					name: n.name || n.id,
+					enabled: n.enabled == '1',
+					protocol: n.protocol || 'vless',
+					transport: n.transport || 'tcp',
+					security: n.security || '',
+					flow: n.flow || '',
+					obfs_type: n.obfs_type || '',
+					method: n.method || '',
+					udp_over_tcp: n.udp_over_tcp == '1',
+					json_mode: n.json_mode || 'form',
+					core: n.core || 'auto',
+					required_core: st.core.node_required_core(n),
+					domain_strategy: n.domain_strategy || 'UseIPv4',
+					address: st.core.effective_node_host(n) || n.address || '',
+					port: +(n.port || 0),
+					subscription: n.subscription || '',
+					detour: n.detour || '',
+					from_sub_cache: !!n._from_sub_cache
+				}));
+				let balancers = map(cfg.balancers || [], (b) => ({
+					id: b.id,
+					name: b.name || b.id,
+					enabled: b.enabled != '0',
+					strategy: b.strategy || 'lowest_latency',
+					test_url: b.test_url || 'https://www.gstatic.com/generate_204',
+					interval: +(b.interval || 180),
+					members: (type(b.member) == 'array') ? b.member : (b.member ? [ b.member ] : []),
+					static_members: b._static_member || ((type(b.member) == 'array') ? b.member : (b.member ? [ b.member ] : [])),
+					dynamic: b._dyn || null
+				}));
+				let rule_lists = map(cfg.rule_lists || [], (l) => ({
+					id: l.id,
+					name: l.name || l.id,
+					enabled: l.enabled != '0',
+					format: l.format || 'auto',
+					auto_update: l.auto_update != '0',
+					update_interval_hours: +(l.update_interval_hours || 24),
+					last_updated: +(l.last_updated || 0),
+					entry_count: +(l.entry_count || 0),
+					last_error: l.last_error || ''
+				}));
+				return {
+					status: st.read_json(`${RUN}/status.json`),
+					live: st.live({ cfg }),
+					action: read_action(),
+					profiles,
+					nodes,
+					balancers,
+					rule_lists,
+					clock: st.clock()
+				};
+			}
+		},
+
+		get_node: {
+			args: { id: 'string' },
+			call: function(req) {
+				let st = load_status();
+				let id = req.args?.id || '';
+				if (!st.match.is_section(id))
+					return { ok: false, error: 'invalid node id' };
+				let cfg = st.load_config();
+				let n = filter(cfg.nodes, (x) => x.id == id)[0];
+				if (!n)
+					return { ok: false, error: 'node not found' };
+				let out = {};
+				for (let k, v in n)
+					if (substr(k, 0, 1) != '.' && substr(k, 0, 1) != '_')
+						out[k] = v;
+				return { ok: true, node: out };
+			}
+		},
+
+		delete_sub_nodes: {
+			args: { ids: [] },
+			call: function(req) {
+				let st = load_status();
+				let ids = (type(req.args?.ids) == 'array') ? req.args.ids : [];
+				let want = {};
+				let n_want = 0;
+				for (let id in ids) {
+					if (st.match.is_section(id)) {
+						want[id] = true;
+						n_want++;
+					}
+				}
+				if (n_want == 0)
+					return { ok: true, removed: 0 };
+				let removed = 0;
+				for (let fn in (fs.lsdir(st.SUBS_DIR) || [])) {
+					if (substr(fn, -5) != '.json') continue;
+					let p = `${st.SUBS_DIR}/${fn}`;
+					let arr = st.read_json(p);
+					if (type(arr) != 'array') continue;
+					let kept = filter(arr, (n) => !want[n.id]);
+					if (length(kept) != length(arr)) {
+						removed += (length(arr) - length(kept));
+						let tmp = `${p}.tmp`;
+						let fd = fs.open(tmp, 'w', 0o600);
+						if (fd) {
+							let body = sprintf('%.J\n', kept);
+							let ok = (fd.write(body) == length(body));
+							ok = fd.close() && ok;
+							if (ok) {
+								fs.chmod(tmp, 0o600);
+								fs.rename(tmp, p);
+							}
+							else {
+								fs.unlink(tmp);
+							}
+						}
+					}
+				}
+				return { ok: true, removed };
+			}
+		},
+
+		delete_subscription: {
+			args: { id: 'string' },
+			call: function(req) {
+				let st = load_status();
+				let sub = load_sub();
+				let id = req.args?.id || '';
+				if (!st.match.is_section(id))
+					return { ok: false, error: 'invalid subscription id' };
+				let cfg = st.load_config();
+				let used_by = [];
+				for (let b in (cfg.balancers || [])) {
+					let ss = st.subfilter.to_arr(b.source_sub);
+					if (id in ss)
+						push(used_by, b.name || b.id);
+				}
+				if (length(used_by))
+					return { ok: false, error: `Subscription is used by balancer(s): ${join(', ', used_by)}.` };
+				if (!sub.delete_subscription_cache(id))
+					return { ok: false, error: 'Subscription cache lock is busy; try again.' };
+				return { ok: true, id };
+			}
+		},
+
+		action: {
+			args: { name: 'string' },
+			call: function(req) {
+				let name = req.args?.name;
+				if (!(name in [ 'start', 'stop', 'restart', 'reload', 'reload_guard', 'reload_zapret', 'restart_guard' ]))
+					return { error: 'invalid action' };
+				return launch_action(name, null);
+			}
+		},
+
+		switch_profile: {
+			args: { profile: 'string' },
+			call: function(req) {
+				let st = load_status();
+				let p = req.args?.profile;
+				if (!st.match.is_section(p))
+					return { error: 'invalid profile id' };
+				return launch_action('switch_profile', p);
+			}
+		},
+
+		rollback_config: {
+			args: { expect_sha: 'string', confirm_strict_downgrade: true },
+			call: function(req) {
+				let st = load_status();
+				let sha = req.args?.expect_sha || '';
+				if (sha == '' || !match(sha, /^[0-9a-fA-F]{64}$/))
+					return { ok: false, error: 'invalid or missing expect_sha' };
+				return st.rollback.perform_restore({
+					auto: false,
+					expect_sha: sha,
+					confirm_strict_downgrade: req.args?.confirm_strict_downgrade === true
+				});
+			}
+		},
+
+		rollback_dismiss: {
+			args: { id: 'string' },
+			call: function(req) {
+				let st = load_status();
+				return st.rollback.dismiss_notice(req.args?.id || '');
+			}
+		},
+
+		patterns: {
+			args: { rule: 'string' },
+			call: function(req) {
+				let st = load_status();
+				let rule = req.args?.rule;
+				if (!st.match.is_section(rule))
+					return { error: 'invalid rule id' };
+				let txt = fs.readfile(`${RUN}/patterns/${rule}.txt`);
+				if (txt == null)
+					return { rule, found: false, total: 0, truncated: false, patterns: [] };
+				let lines = filter(split(txt, '\n'), (l) => l != '');
+				let max = 2000;
+				let out = [];
+				for (let i = 0; i < length(lines) && i < max; i++) {
+					let tab = index(lines[i], '\t');
+					if (tab >= 0)
+						push(out, [ substr(lines[i], 0, tab), substr(lines[i], tab + 1) ]);
+					else
+						push(out, [ lines[i], 'entry' ]);
+				}
+				return { rule, found: true, total: length(lines), truncated: length(lines) > max, patterns: out };
+			}
+		},
+
+		test_domain: {
+			args: { domain: 'string' },
+			call: function(req) {
+				return load_diag().test_domain(req.args?.domain || '');
+			}
+		},
+
+		leak_check: {
+			call: function() {
+				return load_diag().leak_check();
+			}
+		},
+
+		probe_node: {
+			args: { node: 'string', region: true },
+			call: function(req) {
+				let st = load_status();
+				let nid = req.args?.node;
+				if (nid != 'direct' && !st.match.is_section(nid))
+					return { ok: false, error: 'invalid node id' };
+				return load_diag().probe_node(nid, { region: req.args?.region === true });
+			}
+		},
+
+		parse_link: {
+			args: { uri: 'string' },
+			call: function(req) {
+				let st = load_status();
+				return st.core.parse_share_link(req.args?.uri || '');
+			}
+		},
+
+		awg_import: {
+			args: { text: 'string' },
+			call: function(req) {
+				return load_status().awg.import_text(req.args?.text || '');
+			}
+		},
+
+		update_subscription: {
+			args: { id: 'string', apply: true },
+			call: function(req) {
+				return load_sub().update_subscription(req.args?.id || '', { apply: req.args?.apply !== false });
+			}
+		},
+
+		sub_preview_filter: {
+			args: { token: 'string', id: 'string', filters: {} },
+			call: function(req) {
+				return load_sub().preview_filter(req.args?.token || '', req.args?.id || '', req.args?.filters || {});
+			}
+		},
+
+		sub_device_defaults: {
+			call: function() {
+				return load_sub().detect_device_info();
+			}
+		},
+
+		geodata_status: {
+			call: function() {
+				return load_geo().get_status();
+			}
+		},
+
+		geodata_update: {
+			args: { apply: true },
+			call: function(req) {
+				return load_geo().update_geodata({ apply: req.args?.apply !== false });
+			}
+		},
+
+		geoview_lookup: {
+			args: { query: 'string' },
+			call: function(req) {
+				return load_geo().geoview_lookup(req.args?.query || '');
+			}
+		},
+
+		logs: {
+			args: { category: 'string' },
+			call: function(req) {
+				return load_diag().read_logs(req.args?.category || 'all', 120);
+			}
+		},
+
+		bundle: {
+			call: function() {
+				return load_diag().export_bundle();
+			}
+		},
+
+		test_syslog: {
+			call: function() {
+				return load_diag().send_test_syslog();
+			}
+		},
+
+		lan_devices: {
+			call: function() {
+				let st = load_status();
+				return { devices: st.lan_devices() };
+			}
+		},
+
+		validate_node: {
+			args: { node: {} },
+			call: function(req) {
+				let st = load_status();
+				let red = load_redact();
+				let cfg = st.load_config();
+				let draft = req.args?.node;
+				if (type(draft) != 'object')
+					return { ok: false, error: 'missing node payload' };
+				let node = { ...draft, id: draft.id || 'preview', enabled: '1' };
+				let caps = st.core.detect_cores();
+				let listen = st.dns.detect().direct_dns || { host: '127.0.0.1', port: 53 };
+				let node_map = {};
+				for (let n in cfg.nodes)
+					if (n.enabled == '1')
+						node_map[n.id] = n;
+				if (st.awg.is_awg(node)) {
+					let r = st.awg.check(node);
+					return { ok: r.ok == true, missing: r.missing, error: r.error, warnings: [] };
+				}
+				let gen = st.core.generate_probe_config(node, 18990, listen, caps, node_map, cfg.globals.core || 'auto');
+				if (gen.error)
+					return { ok: false, error: gen.error, warnings: gen.warnings || [] };
+
+				let bad_json = filter(gen.warnings || [], (w) => w.code == 'invalid_custom_json');
+				if (length(bad_json))
+					return { ok: false, core: gen.core, error: bad_json[0].message, warnings: gen.warnings, effective_json: red.redact_json(gen.effective) };
+
+				let tmp = `/tmp/.breakfree-val-node-${fs.readlink('/proc/self') || time()}-${time()}.json`;
+				write_secret_tmp(tmp, sprintf('%.J\n', gen.config));
+				let asset_dir = cfg.globals.v2ray_asset_dir || '/usr/share/v2ray';
+				let cmd = (gen.core == 'xray')
+					? `XRAY_LOCATION_ASSET=${st.shell_quote(asset_dir)} ${st.shell_quote(gen.bin)} run -test -config ${st.shell_quote(tmp)} 2>&1`
+					: `${st.shell_quote(gen.bin)} check -c ${st.shell_quote(tmp)} 2>&1`;
+				let p = fs.popen(cmd, 'r');
+				let out = p ? (p.read('all') ?? '') : '';
+				let rc = p ? p.close() : -1;
+				fs.unlink(tmp);
+
+				let secrets = red.collect_item_secrets(node, []);
+				return {
+					ok: rc == 0,
+					core: gen.core,
+					warnings: gen.warnings || [],
+					error: rc == 0 ? null : clean_core_err(out, red, secrets),
+					effective_json: red.redact_json(gen.effective)
+				};
+			}
+		},
+
+		validate_server: {
+			args: { server: {} },
+			call: function(req) {
+				let st = load_status();
+				let red = load_redact();
+				let srv_mod = load_server();
+				let cfg = st.load_config();
+				let draft = req.args?.server;
+				if (type(draft) != 'object')
+					return { ok: false, error: 'missing server payload' };
+				let srv = { ...draft, id: draft.id || 'preview', enabled: '1' };
+				let caps = st.core.detect_cores();
+				let listen = st.dns.detect().direct_dns || { host: '127.0.0.1', port: 53 };
+				let node_map = {};
+				for (let n in cfg.nodes)
+					if (n.enabled == '1')
+						node_map[n.id] = n;
+				let bal_map = {};
+				for (let b in (cfg.balancers || []))
+					if (b.enabled != '0')
+						bal_map[b.id] = b;
+				let gen = srv_mod.generate_server(srv, cfg.users, caps, { core_mod: st.core, node_map, bal_map, dnscrypt_listen: listen, socks_port: +(cfg.globals.socks_port || 1080) });
+				if (gen.error)
+					return { ok: false, error: gen.error, warnings: gen.warnings || [] };
+
+				let bad_json = filter(gen.warnings || [], (w) => w.code == 'invalid_custom_json');
+				if (length(bad_json))
+					return { ok: false, core: gen.core, error: bad_json[0].message, warnings: gen.warnings, effective_json: red.redact_json(gen.effective) };
+
+				let tmp = `/tmp/.breakfree-val-srv-${fs.readlink('/proc/self') || time()}-${time()}.json`;
+				write_secret_tmp(tmp, sprintf('%.J\n', gen.config));
+				let asset_dir = cfg.globals.v2ray_asset_dir || '/usr/share/v2ray';
+				let bin = caps[gen.core]?.bin;
+				let cmd = (gen.core == 'xray')
+					? `XRAY_LOCATION_ASSET=${st.shell_quote(asset_dir)} ${st.shell_quote(bin)} run -test -config ${st.shell_quote(tmp)} 2>&1`
+					: `${st.shell_quote(bin)} check -c ${st.shell_quote(tmp)} 2>&1`;
+				let p = fs.popen(cmd, 'r');
+				let out = p ? (p.read('all') ?? '') : '';
+				let rc = p ? p.close() : -1;
+				fs.unlink(tmp);
+
+				let secrets = red.collect_item_secrets(srv, []);
+				for (let uid, u in cfg.users ?? {}) {
+					if (type(u.password) == 'string' && length(u.password) >= 4) push(secrets, u.password);
+					if (type(u.uuid) == 'string' && length(u.uuid) >= 4) push(secrets, u.uuid);
+				}
+				return {
+					ok: rc == 0,
+					core: gen.core,
+					warnings: gen.warnings || [],
+					error: rc == 0 ? null : clean_core_err(out, red, secrets),
+					effective_json: red.redact_json(gen.effective)
+				};
+			}
+		},
+
+		server_share_info: {
+			args: { server: 'string' },
+			call: function(req) {
+				let st = load_status();
+				let srv_mod = load_server();
+				let sid = req.args?.server;
+				if (!st.match.is_section(sid))
+					return { ok: false, error: 'invalid server id' };
+				let cfg = st.load_config();
+				let srv = filter(cfg.servers, (s) => s.id == sid)[0];
+				if (!srv)
+					return { ok: false, error: 'server not found' };
+				let caps = st.core.detect_cores();
+				let pub = srv.reality_public_key || null;
+				if (!pub && srv.protocol == 'vless' && (srv.security || 'reality') == 'reality' && srv.reality_private_key)
+					pub = srv_mod.derive_reality_pubkey(srv.reality_private_key, caps);
+				let pin = (srv.protocol == 'hysteria2' && srv.tls_cert) ? srv_mod.cert_pin_sha256(srv.tls_cert) : null;
+				return { ok: true, public_key: pub, cert_pin: pin };
+			}
+		},
+
+		keygen: {
+			args: { kind: 'string' },
+			call: function(req) {
+				let kind = req.args?.kind || 'uuid';
+				if (kind == 'uuid') {
+					let p = fs.popen('cat /proc/sys/kernel/random/uuid 2>/dev/null', 'r');
+					let out = p ? trim(p.read('all') ?? '') : '';
+					if (p) p.close();
+					return { kind, value: out };
+				}
+				if (kind == 'short_id') {
+					let p = fs.popen("tr -dc a-f0-9 < /dev/urandom | head -c 16", 'r');
+					let out = p ? trim(p.read('all') ?? '') : '';
+					if (p) p.close();
+					return { kind, value: out };
+				}
+				if (kind == 'password') {
+					let p = fs.popen("tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32", 'r');
+					let out = p ? trim(p.read('all') ?? '') : '';
+					if (p) p.close();
+					return { kind, value: out };
+				}
+				if (kind == 'path') {
+					let p = fs.popen("tr -dc a-f0-9 < /dev/urandom | head -c 24", 'r');
+					let out = p ? trim(p.read('all') ?? '') : '';
+					if (p) p.close();
+					return { kind, value: out ? `/api/${out}` : '' };
+				}
+				if (kind == 'vlessenc') {
+					let p = fs.popen('xray vlessenc 2>/dev/null', 'r');
+					let out = p ? (p.read('all') ?? '') : '';
+					if (p) p.close();
+					// Prefer maximum-security ML-KEM-768 Post-Quantum pair; fallback to X25519 pair
+					let pq_idx = index(out, 'ML-KEM-768');
+					let slice_out = (pq_idx >= 0) ? substr(out, pq_idx) : out;
+					let dec = match(slice_out, /"decryption":[ \t]*"([^"]+)"/);
+					let enc = match(slice_out, /"encryption":[ \t]*"([^"]+)"/);
+					if (dec && enc)
+						return { kind, decryption: dec[1], encryption: enc[1] };
+					return { kind, decryption: null, encryption: null, error: 'install xray-core 26+ to generate VLESS encryption keys' };
+				}
+				if (kind == 'mldsa65') {
+					let p = fs.popen('xray mldsa65 2>/dev/null', 'r');
+					let out = p ? (p.read('all') ?? '') : '';
+					if (p) p.close();
+					let seed = match(out, /Seed:[ \t]*([^ \t\r\n]+)/i);
+					let ver = match(out, /Verify:[ \t]*([^ \t\r\n]+)/i);
+					if (seed && ver)
+						return { kind, seed: seed[1], verify: ver[1] };
+					return { kind, seed: null, verify: null, error: 'install xray-core 26+ to generate ML-DSA-65 keys' };
+				}
+				if (kind == 'ss16' || kind == 'ss32') {
+					let n = (kind == 'ss32') ? 32 : 16;
+					let f = fs.open('/dev/urandom', 'r');
+					let raw = f ? f.read(n) : null;
+					if (f) f.close();
+					return { kind, value: raw ? b64enc(raw) : null };
+				}
+				if (kind == 'wg') {
+					let p = fs.popen('sing-box generate wg-keypair 2>/dev/null', 'r');
+					let out = p ? (p.read('all') ?? '') : '';
+					if (p) p.close();
+					let priv = match(out, /PrivateKey:[ \t]*([^ \t\r\n]+)/i);
+					let pub = match(out, /PublicKey:[ \t]*([^ \t\r\n]+)/i);
+					if (priv && pub)
+						return { kind, private_key: priv[1], public_key: pub[1] };
+					// Fallback 1: native wg tool if installed
+					let pw = fs.popen('k=$(wg genkey 2>/dev/null) && [ -n "$k" ] && printf "%s\\n%s\\n" "$k" "$(printf %s "$k" | wg pubkey 2>/dev/null)"', 'r');
+					let wout = pw ? split(trim(pw.read('all') ?? ''), '\n') : [];
+					if (pw) pw.close();
+					if (length(wout) >= 2 && wout[0] != '' && wout[1] != '')
+						return { kind, private_key: wout[0], public_key: wout[1] };
+					// Fallback 2: xray x25519 (base64url -> standard WireGuard base64 with '=' padding)
+					let px = fs.popen('xray x25519 2>/dev/null', 'r');
+					let xout = px ? (px.read('all') ?? '') : '';
+					if (px) px.close();
+					let xp = match(xout, /Private[ \t]*key:[ \t]*([^ \t\r\n]+)/i);
+					let xpub = match(xout, /(Public[ \t]*key|Password([ \t]*\(PublicKey\))?):[ \t]*([^ \t\r\n]+)/i);
+					let to_std_b64 = (s) => {
+						let b = replace(replace(s, /-/g, '+'), /_/g, '/');
+						while (length(b) % 4 != 0) b += '=';
+						return b;
+					};
+					if (xp && xpub)
+						return { kind, private_key: to_std_b64(xp[1]), public_key: to_std_b64(xpub[3]) };
+					return { kind, private_key: null, public_key: null, error: 'install sing-box, xray-core, or wireguard-tools to generate WireGuard keys' };
+				}
+				if (kind == 'x25519') {
+					let p = fs.popen('xray x25519 2>/dev/null', 'r');
+					let out = p ? (p.read('all') ?? '') : '';
+					if (p) p.close();
+					let priv = match(out, /Private[ \t]*key:[ \t]*([^ \t\r\n]+)/i);
+					let pub = match(out, /(Public[ \t]*key|Password([ \t]*\(PublicKey\))?):[ \t]*([^ \t\r\n]+)/i);
+					if (priv && pub)
+						return { kind, private_key: priv[1], public_key: pub[3] };
+					let p2 = fs.popen('sing-box generate reality-keypair 2>/dev/null', 'r');
+					let out2 = p2 ? (p2.read('all') ?? '') : '';
+					if (p2) p2.close();
+					priv = match(out2, /PrivateKey:[ \t]*([^ \t\r\n]+)/i);
+					pub = match(out2, /(PublicKey):[ \t]*([^ \t\r\n]+)/i);
+					return { kind, private_key: priv ? priv[1] : null, public_key: pub ? pub[2] : null };
+				}
+				return { error: 'unsupported keygen kind' };
+			}
+		},
+
+		dns_detect: {
+			call: function() {
+				let st = load_status();
+				return st.dns.detect();
+			}
+		},
+
+		dns_setup: {
+			args: { install_pkg: true },
+			call: function(req) {
+				let st = load_status();
+				return st.dns.setup({ install_pkg: req.args?.install_pkg === true });
+			}
+		},
+
+		dns_rollback: {
+			call: function() {
+				let st = load_status();
+				return st.dns.rollback();
+			}
+		},
+
+		dns_apply_resolvers: {
+			args: { protocol: 'string', providers: [], custom_stamps: [] },
+			call: function(req) {
+				let st = load_status();
+				return st.dns.reconfigure({
+					protocol: req.args?.protocol || 'doh',
+					providers: req.args?.providers || [],
+					custom_stamps: req.args?.custom_stamps || []
+				});
+			}
+		},
+
+		system_interfaces: {
+			call: function() {
+				let st = load_status();
+				return { interfaces: st.system_interfaces() };
+			}
+		},
+
+		update_rule_list: {
+			args: { id: 'string', apply: true },
+			call: function(req) {
+				return load_rulelist().update_list(req.args?.id || '', { apply: req.args?.apply !== false });
+			}
+		},
+
+		inspect_rule_list: {
+			args: { id: 'string' },
+			call: function(req) {
+				return load_rulelist().inspect_list(req.args?.id || '');
+			}
+		},
+
+		test_node: {
+			args: { target: 'string', method: 'string' },
+			call: function(req) {
+				let st = load_status();
+				let t = req.args?.target || '';
+				if (!st.match.is_section(t) && !st.core.parse_iface_dest(t))
+					return { ok: false, error: 'invalid target' };
+				return load_diag().test_node(t, req.args?.method || 'urltest');
+			}
+		},
+
+		test_balancer: {
+			args: { id: 'string', method: 'string' },
+			call: function(req) {
+				let st = load_status();
+				let id = req.args?.id || '';
+				if (!st.match.is_section(id))
+					return { ok: false, error: 'invalid balancer id' };
+				return load_diag().test_balancer(id, req.args?.method || 'urltest');
+			}
+		},
+
+		packages_status: {
+			call: function() {
+				return load_packages().status(load_status());
+			}
+		},
+
+		packages_refresh: {
+			call: function() {
+				return launch_bg_job('packages_refresh', {});
+			}
+		},
+
+		packages_apply: {
+			args: { component: 'string', op: 'string' },
+			call: function(req) {
+				let comp = req.args?.component || '';
+				let op = req.args?.op || '';
+				let pkg = load_packages();
+				if (!pkg.ALLOWED_COMPONENTS[comp])
+					return { ok: false, error: 'unsupported component' };
+				if (!(op in [ 'install', 'update', 'remove' ]))
+					return { ok: false, error: 'unsupported package operation' };
+				if ((comp == 'breakfree' || comp == 'dnscrypt-proxy2') && op != 'update')
+					return { ok: false, error: `${comp} can only be updated from the web interface` };
+				return launch_bg_job('packages_apply', { component: comp, op });
+			}
+		},
+
+		packages_apply_all: {
+			call: function() {
+				return launch_bg_job('packages_apply_all', {});
+			}
+		},
+
+		job_start: {
+			args: { kind: 'string', params: {} },
+			call: function(req) {
+				return start_bg_job(req.args?.kind || '', req.args?.params || {});
+			}
+		},
+
+		job_status: {
+			args: { id: 'string' },
+			call: function(req) {
+				return read_bg_job(req.args?.id || '');
+			}
+		},
+
+		job_cancel: {
+			args: { id: 'string' },
+			call: function(req) {
+				return cancel_bg_job(req.args?.id || '');
+			}
+		}
+	}
+};

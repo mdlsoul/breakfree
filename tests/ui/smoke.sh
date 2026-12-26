@@ -1,0 +1,425 @@
+#!/bin/sh
+# End-to-end LuCI UI click-through smoke test using agent-browser.
+# Visits all 6 views, switches every subtab, opens every modal (Add / Edit / Import /
+# Manage / Share QR), toggles key selects/inputs, and fails on any uncaught JS error,
+# unhandledrejection, missing modal, or unexpected log error.
+#
+# Usage:
+#   sh tests/ui/smoke.sh --url http://127.0.0.1:18189 --password demo
+
+set -eu
+
+BASE_URL="http://127.0.0.1:18189"
+PASSWORD="demo"
+SESSION="bf-ui-smoke-$$"
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--url) BASE_URL="${2%/}"; shift ;;
+		--password) PASSWORD="$2"; shift ;;
+		*) echo "Unknown arg: $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+command -v agent-browser >/dev/null 2>&1 || { echo "agent-browser not found in PATH" >&2; exit 1; }
+
+cleanup() {
+	agent-browser --session "$SESSION" close >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+PASS=0
+FAIL=0
+
+ab() {
+	agent-browser --session "$SESSION" "$@"
+}
+
+assert_eval() {
+	label="$1"
+	expr="$2"
+	out=$(ab eval "$expr" | tr -d '\r' | tail -n 1)
+	case "$out" in
+		'"OK"'|'"OK:'*)
+			printf 'PASS  %s (%s)\n' "$label" "$out"
+			PASS=$((PASS + 1))
+			;;
+		*)
+			printf 'FAIL  %s -> %s\n' "$label" "$out" >&2
+			FAIL=$((FAIL + 1))
+			;;
+	esac
+}
+
+install_err_hooks() {
+	ab eval '
+	(() => {
+		window.__bfErrs = [];
+		window.addEventListener("error", (e) => window.__bfErrs.push("ERR:" + e.message + "@" + e.filename + ":" + e.lineno));
+		window.addEventListener("unhandledrejection", (e) => window.__bfErrs.push("REJ:" + (e.reason?.message || e.reason)));
+		return "OK";
+	})()
+	' >/dev/null
+}
+
+check_no_errs() {
+	label="$1"
+	assert_eval "$label" '(window.__bfErrs || []).length === 0 ? "OK" : ("ERRORS:" + window.__bfErrs.join(" | "))'
+}
+
+close_modal() {
+	ab eval '
+	(() => {
+		const btn = Array.from(document.querySelectorAll(".modal button")).find((b) => /Cancel|Close|Отмена|Закрыть/.test(b.textContent));
+		if (btn) btn.click();
+		return "OK";
+	})()
+	' >/dev/null
+	ab wait 150 >/dev/null
+}
+
+ab set viewport 1280 860 >/dev/null
+
+# 1. Login & Overview
+ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/status" >/dev/null
+ab wait --load networkidle >/dev/null
+ab eval "
+(() => {
+	const pw = document.querySelector('input[name=luci_password]');
+	if (!pw) return 'already_in';
+	pw.focus(); pw.value = '${PASSWORD}';
+	pw.dispatchEvent(new Event('input', { bubbles: true }));
+	document.querySelector('button.cbi-button-positive, button.important, .modal button')?.click();
+	return 'clicked';
+})()
+" >/dev/null
+ab wait --load networkidle >/dev/null
+ab wait ".bf-stats" >/dev/null
+install_err_hooks
+
+assert_eval "Overview renders stats and checker" '
+(() => {
+	const stats = document.querySelectorAll(".bf-stat").length;
+	const inp = document.querySelector(".bf-checker-row input");
+	return (stats >= 3 && inp) ? "OK:stats=" + stats : "missing_overview_elements";
+})()
+'
+ab eval '
+(() => {
+	const inp = document.querySelector(".bf-checker-row input");
+	const btn = document.querySelector(".bf-checker-row button");
+	inp.value = "claude.ai";
+	inp.dispatchEvent(new Event("input", { bubbles: true }));
+	btn.click();
+	return "OK";
+})()
+' >/dev/null
+ab wait ".bf-verdict-main" >/dev/null
+assert_eval "Overview connection checker verdict renders" 'document.querySelector(".bf-verdict-main") ? "OK" : "no_verdict"'
+check_no_errs "Overview zero JS errors"
+
+# 2. Routing: Rules, Add Rule, Edit Rule, Manage Profiles, Lists (Add list), Devices (Add device)
+ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/rules" >/dev/null
+ab wait --load networkidle >/dev/null
+ab wait ".bf-subtabs" >/dev/null
+install_err_hooks
+
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add rule|Добавить правило/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Routing: Add rule modal opens with Route via proxy and searchable combobox" '
+(() => {
+	const m = document.querySelector(".modal.bf-dialog");
+	const hasProxy = m && Array.from(m.querySelectorAll("option")).some((o) => /Route via proxy|Через прокси/.test(o.textContent));
+	const hasCombo = Boolean(m && m.querySelector(".bf-combo .bf-combo-btn"));
+	return (m && hasProxy && hasCombo) ? "OK" : ("missing:proxy=" + hasProxy + ",combo=" + hasCombo);
+})()
+'
+close_modal
+
+if [ "$(ab eval 'document.querySelectorAll(".bf-item input[type=checkbox]").length >= 3' | tr -d '\r' | tail -n 1)" = "true" ]; then
+	ab eval '
+	(() => {
+		const getCbs = () => Array.from(document.querySelectorAll(".bf-item input[type=checkbox]")).slice(0, 3);
+		const cbs = getCbs();
+		window.__bfBefore = cbs.map((c) => c.checked);
+		cbs[0].click();
+		setTimeout(() => getCbs()[1]?.click(), 30);
+		setTimeout(() => getCbs()[2]?.click(), 60);
+		return "OK";
+	})()
+	' >/dev/null
+	ab wait 900 >/dev/null
+	assert_eval "Routing: rapid sequential toggles stage all 3 edits without dropping any" '
+	(() => {
+		const bar = document.querySelector(".bf-pending-bar");
+		const cbs = Array.from(document.querySelectorAll(".bf-item input[type=checkbox]")).slice(0, 3);
+		const after = cbs.map((c) => c.checked);
+		const allFlipped = window.__bfBefore.every((v, i) => after[i] === !v);
+		return (bar && !bar.hidden && allFlipped && /\(3\)/.test(bar.textContent)) ? "OK" : ("drop:before=" + JSON.stringify(window.__bfBefore) + ",after=" + JSON.stringify(after) + ",bar=" + (bar?.textContent || ""));
+	})()
+	'
+	ab eval 'Array.from(document.querySelectorAll(".bf-pending-bar button")).find((b) => /Discard|Сбросить/.test(b.textContent))?.click(); "OK"' >/dev/null
+	ab wait 600 >/dev/null
+	assert_eval "Routing: Discard clears pending bar cleanly" '
+	(() => {
+		const bar = document.querySelector(".bf-pending-bar");
+		return (bar && bar.hidden) ? "OK" : "pending_bar_still_visible";
+	})()
+	'
+fi
+
+if [ "$(ab eval 'Boolean(Array.from(document.querySelectorAll(".bf-item button")).find((b) => /^Edit$|^Редактировать$/.test(b.textContent.trim())))' | tr -d '\r' | tail -n 1)" = "true" ]; then
+	ab eval 'Array.from(document.querySelectorAll(".bf-item button")).find((b) => /^Edit$|^Редактировать$/.test(b.textContent.trim()))?.click(); "OK"' >/dev/null
+	ab wait ".modal.bf-dialog" >/dev/null
+	assert_eval "Routing: Edit rule modal opens" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_edit_rule_modal"'
+	close_modal
+fi
+
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Manage profiles|Управление профилями/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Routing: Manage profiles modal opens" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_profiles_modal"'
+close_modal
+
+ab eval 'Array.from(document.querySelectorAll(".bf-subtab")).find((b) => /Lists|Списки/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait 200 >/dev/null
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add list|Добавить список/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Routing: Add list modal opens" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_add_list_modal"'
+close_modal
+
+ab eval 'Array.from(document.querySelectorAll(".bf-subtab")).find((b) => /Devices|Устройства/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait 200 >/dev/null
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add device|Добавить устройство/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Routing: Add device modal opens" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_add_device_modal"'
+close_modal
+check_no_errs "Routing zero JS errors"
+
+# 3. Nodes: Add node, Edit node, Import a link or config, Balancers (Add / Edit with URL presets), Subscriptions (Add)
+ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/nodes" >/dev/null
+ab wait --load networkidle >/dev/null
+ab wait ".bf-subtabs" >/dev/null
+install_err_hooks
+
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add node|Добавить ноду/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Nodes: Add node modal opens cleanly and Hysteria2 hides security/REALITY (B10 regression)" '
+(() => {
+	const m = document.querySelector(".modal.bf-dialog");
+	if (!m) return "no_modal";
+	const proto = m.querySelector("select");
+	if (proto) {
+		proto.value = "hysteria2";
+		proto.dispatchEvent(new Event("change", { bubbles: true }));
+		const secSel = Array.from(m.querySelectorAll("select")).find((s) => Array.from(s.options).some((o) => o.value === "reality"));
+		const secHidden = secSel && getComputedStyle(secSel.closest(".bf-field")).display === "none";
+		if (!secHidden) return "hy2_sec_not_hidden";
+		proto.value = "vless";
+		proto.dispatchEvent(new Event("change", { bubbles: true }));
+	}
+	return window.__bfErrs.length === 0 ? "OK" : ("ERR:" + window.__bfErrs.join("|"));
+})()
+'
+close_modal
+
+if [ "$(ab eval 'Boolean(document.querySelector(".bf-nodes-table tbody .bf-icon-btn:not(.bf-star-btn)"))' | tr -d '\r' | tail -n 1)" = "true" ]; then
+	assert_eval "Nodes: row has default star button and bulk selection bar toggles" '
+	(() => {
+		const hasStar = Boolean(document.querySelector(".bf-nodes-table tbody .bf-star-btn"));
+		const cb = document.querySelector(".bf-nodes-table tbody input[type=checkbox]");
+		if (!hasStar || !cb) return "missing_star_or_cb";
+		cb.click();
+		const hasBulk = Boolean(document.querySelector(".bf-bulk-bar"));
+		cb.click();
+		return hasBulk ? "OK" : "missing_bulk_bar";
+	})()
+	'
+	ab eval 'document.querySelector(".bf-nodes-table tbody .bf-icon-btn:not(.bf-star-btn)")?.click(); "OK"' >/dev/null
+	ab wait ".modal.bf-dialog" >/dev/null
+	assert_eval "Nodes: Edit node icon button opens modal" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_edit_node_modal"'
+	close_modal
+fi
+
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Import a link or config|Импорт ссылки или конфига/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Nodes: Import a link or config modal opens" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_import_modal"'
+close_modal
+
+ab eval 'Array.from(document.querySelectorAll(".bf-subtab")).find((b) => /Balancers|Балансировщики/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait 200 >/dev/null
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add balancer|Добавить балансировщик/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Nodes: Add balancer modal hides custom URL until Custom is picked" '
+(() => {
+	const m = document.querySelector(".modal.bf-dialog");
+	if (!m) return "no_modal";
+	const sel = Array.from(m.querySelectorAll("select")).find((s) => Array.from(s.options).some((o) => o.value === "cloudflare"));
+	const urlInp = m.querySelector("input[type=url]");
+	if (!sel || !urlInp) return "bad_balancer_ui";
+	const initiallyHidden = (getComputedStyle(urlInp.closest(".bf-field")).display === "none");
+	if (!initiallyHidden) return "custom_url_should_be_hidden_initially";
+	sel.value = "custom";
+	sel.dispatchEvent(new Event("change", { bubbles: true }));
+	const revealed = (getComputedStyle(urlInp.closest(".bf-field")).display !== "none");
+	return revealed ? "OK" : "custom_url_not_revealed";
+})()
+'
+close_modal
+
+ab eval 'Array.from(document.querySelectorAll(".bf-subtab")).find((b) => /Subscriptions|Подписки/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait 200 >/dev/null
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add subscription|Добавить подписку/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Nodes: Add subscription modal shows core fields and collapsible advanced blocks" '
+(() => {
+	const m = document.querySelector(".modal.bf-dialog");
+	if (!m) return "sub_modal_missing";
+	const uaVisible = Array.from(m.querySelectorAll("select")).some((s) => !s.closest("details") && Array.from(s.options).some((o) => o.value === "auto"));
+	const detCount = m.querySelectorAll("details").length;
+	return (uaVisible && detCount >= 3) ? "OK" : ("bad_sub_modal:ua=" + uaVisible + ",det=" + detCount);
+})()
+'
+close_modal
+check_no_errs "Nodes zero JS errors"
+
+# 4. Servers: Add server, Edit server, Add client, Edit client, Share / QR
+ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/servers" >/dev/null
+ab wait --load networkidle >/dev/null
+ab wait ".bf-page-head" >/dev/null
+install_err_hooks
+
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add server|Добавить сервер/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Servers: Add server modal opens cleanly" '
+(() => {
+	const m = document.querySelector(".modal.bf-dialog");
+	if (!m) return "no_modal";
+	const proto = m.querySelector("select");
+	if (proto) {
+		proto.value = "vless";
+		proto.dispatchEvent(new Event("change", { bubbles: true }));
+		proto.value = "hysteria2";
+		proto.dispatchEvent(new Event("change", { bubbles: true }));
+	}
+	return window.__bfErrs.length === 0 ? "OK" : ("ERR:" + window.__bfErrs.join("|"));
+})()
+'
+close_modal
+
+if [ "$(ab eval 'Boolean(document.querySelector(".bf-item .bf-icon-btn"))' | tr -d '\r' | tail -n 1)" = "true" ]; then
+	ab eval 'document.querySelector(".bf-item .bf-icon-btn")?.click(); "OK"' >/dev/null
+	ab wait ".modal.bf-dialog" >/dev/null
+	assert_eval "Servers: Edit server icon button opens modal" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_edit_server_modal"'
+	close_modal
+fi
+
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add client|Добавить клиента/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Servers: Add client modal opens" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_add_client_modal"'
+close_modal
+
+if [ "$(ab eval 'Boolean(Array.from(document.querySelectorAll(".bf-item-actions button")).find((b) => /QR/.test(b.textContent)))' | tr -d '\r' | tail -n 1)" = "true" ]; then
+	ab eval 'Array.from(document.querySelectorAll(".bf-item-actions button")).find((b) => /QR/.test(b.textContent))?.click(); "OK"' >/dev/null
+	ab wait ".modal.bf-dialog" >/dev/null
+	assert_eval "Servers: Share / QR modal opens" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_qr_modal"'
+	close_modal
+fi
+check_no_errs "Servers zero JS errors"
+
+# 5. Diagnostics: no spoilers, core log clean (no tail: can't open error)
+ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/diagnostics" >/dev/null
+ab wait --load networkidle >/dev/null
+ab wait ".bf-log" >/dev/null
+install_err_hooks
+
+assert_eval "Diagnostics has no hidden <details> spoilers and no global Save & Apply footer" '
+(() => {
+	const sp = document.querySelectorAll("details.bf-details").length;
+	const footer = document.querySelector(".cbi-page-actions .cbi-button-apply");
+	return (sp === 0 && !footer) ? "OK" : ("spoilers=" + sp + ",footer=" + Boolean(footer));
+})()
+'
+ab eval '
+(() => {
+	const sel = Array.from(document.querySelectorAll("select")).find((s) => Array.from(s.options).some((o) => o.value === "core"));
+	if (sel) {
+		sel.value = "core";
+		sel.dispatchEvent(new Event("change", { bubbles: true }));
+	}
+	return "OK";
+})()
+' >/dev/null
+ab wait 600 >/dev/null
+assert_eval "Diagnostics core log shows no tail error" '
+(() => {
+	const txt = document.querySelector(".bf-log")?.textContent || "";
+	return /tail:.*can'\''t open/i.test(txt) ? ("TAIL_ERR:" + txt) : "OK";
+})()
+'
+check_no_errs "Diagnostics zero JS errors"
+
+# 6. Settings: walk all 7 subtabs cleanly
+ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/settings#protection" >/dev/null
+ab wait --load networkidle >/dev/null
+ab wait ".bf-subtabs" >/dev/null
+install_err_hooks
+
+assert_eval "Settings all 7 subtabs switch cleanly with no spoilers" '
+(() => {
+	const ids = ["bf-tab-protection", "bf-tab-proxy", "bf-tab-dns", "bf-tab-network", "bf-tab-geodata", "bf-tab-dpi", "bf-tab-updates"];
+	for (const id of ids) {
+		const tab = document.getElementById(id);
+		if (!tab) return "missing_tab:" + id;
+		tab.click();
+	}
+	return document.querySelectorAll("details.bf-details").length === 0 ? "OK" : "has_spoilers";
+})()
+'
+
+# Regression test for B1: clicking Save & Apply in Settings must NEVER unset main.enabled / killswitch.enabled
+ab eval 'document.getElementById("bf-tab-protection")?.click(); "OK"' >/dev/null
+ab wait 150 >/dev/null
+ab eval '
+(() => {
+	const cb = document.querySelector("[data-section-id=\"killswitch\"] .cbi-value[data-name=\"flush_conntrack\"] input[type=\"checkbox\"]");
+	if (cb) { cb.click(); cb.dispatchEvent(new Event("change", { bubbles: true })); }
+	return "OK";
+})()
+' >/dev/null
+ab wait 200 >/dev/null
+ab eval 'document.querySelector(".cbi-page-actions .cbi-button-apply")?.click(); "OK"' >/dev/null
+ab wait 2500 >/dev/null
+assert_eval "Settings Save & Apply keeps proxy and IP leak protection enabled (B1 regression)" '
+(() => {
+	const ks = document.querySelector("[data-section-id=\"killswitch\"] .cbi-value[data-name=\"enabled\"] input[type=\"checkbox\"]");
+	const pr = document.querySelector("[data-section-id=\"main\"] .cbi-value[data-name=\"enabled\"] input[type=\"checkbox\"]");
+	const fd = document.querySelector("[data-section-id=\"main\"] .cbi-value[data-name=\"fakedns_enabled\"] input[type=\"checkbox\"]");
+	if (!ks || !pr || !fd) return "missing_checkboxes";
+	return (ks.checked && pr.checked && fd.checked) ? "OK" : ("disabled:ks=" + ks.checked + ",pr=" + pr.checked + ",fd=" + fd.checked);
+})()
+'
+# Wait for LuCI's "Applying configuration changes" modal to close, then restore flush_conntrack
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+	[ "$(ab eval 'Boolean(document.querySelector(".modal"))' | tr -d '\r' | tail -n 1)" = "false" ] && break
+	ab wait 1000 >/dev/null
+done
+ab eval '
+(() => {
+	const cb = document.querySelector("[data-section-id=\"killswitch\"] .cbi-value[data-name=\"flush_conntrack\"] input[type=\"checkbox\"]");
+	if (cb) { cb.click(); cb.dispatchEvent(new Event("change", { bubbles: true })); }
+	return "OK";
+})()
+' >/dev/null
+ab wait 200 >/dev/null
+ab eval 'document.querySelector(".cbi-page-actions .cbi-button-apply")?.click(); "OK"' >/dev/null
+ab wait 2000 >/dev/null
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+	[ "$(ab eval 'Boolean(document.querySelector(".modal"))' | tr -d '\r' | tail -n 1)" = "false" ] && break
+	ab wait 1000 >/dev/null
+done
+check_no_errs "Settings zero JS errors"
+
+echo ""
+echo "UI E2E Summary: ${PASS} passed, ${FAIL} failed"
+[ "$FAIL" -eq 0 ]

@@ -1,0 +1,251 @@
+#!/bin/sh
+# Host-side unit tests for breakfree (syntax, JS validation, redaction, security checks).
+#
+# shellcheck shell=sh
+
+set -eu
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+PASS=0
+FAIL=0
+
+ok() {
+	PASS=$((PASS + 1))
+	printf 'PASS  %s\n' "$1"
+}
+
+fail() {
+	FAIL=$((FAIL + 1))
+	printf 'FAIL  %s\n' "$1" >&2
+}
+
+# 1. POSIX sh syntax check for all shell scripts
+# Router files run in busybox ash. It takes `1000>&-` (the procd lock), dash (sh on Ubuntu) does not.
+if busybox ash -c : 2>/dev/null; then router_sh="busybox ash"; else router_sh=bash; fi
+sh_ok=1
+for f in \
+	"$ROOT/scripts/build.sh" \
+	"$ROOT/scripts/build-ipk.sh" \
+	"$ROOT/scripts/sdk-build.sh" \
+	"$ROOT/scripts/build-feed.sh" \
+	"$ROOT/scripts/install.sh" \
+	"$ROOT/tests/integration/run.sh" \
+	"$ROOT/tests/integration/lifecycle.sh" \
+	"$ROOT/tests/integration/awg.sh" \
+	"$ROOT/tests/integration/awg-guest.sh" \
+	"$ROOT/tests/integration/lifecycle-guest.sh" \
+	"$ROOT/tests/integration/lifecycle-feed.sh" \
+	"$ROOT/tests/integration/qemu-vm.sh" \
+	"$ROOT/breakfree/files/usr/share/breakfree/dnscrypt.sh" \
+	"$ROOT/breakfree/files/usr/share/breakfree/zapret.sh" \
+	"$ROOT/breakfree/files/usr/share/breakfree/tproxy.sh" \
+	"$ROOT/breakfree/files/usr/share/breakfree/logwrap.sh" \
+	"$ROOT/breakfree/files/etc/hotplug.d/iface/90-breakfree-wan" \
+	"$ROOT/breakfree/files/etc/hotplug.d/dhcp/90-breakfree-acl" \
+	"$ROOT/breakfree/files/etc/init.d/breakfree-guard" \
+	"$ROOT/breakfree/files/etc/init.d/breakfree-zapret" \
+	"$ROOT/breakfree/files/etc/init.d/breakfree"; do
+	case "$f" in
+		"$ROOT/breakfree/files/"*) check_sh=$router_sh ;;
+		*) check_sh=sh ;;
+	esac
+	if ! $check_sh -n "$f"; then
+		fail "$check_sh -n $f"
+		sh_ok=0
+	fi
+done
+[ "$sh_ok" -eq 1 ] && ok "shell scripts have valid syntax"
+
+# 2. JSON syntax validation for LuCI menu & ACL
+if node -e '
+const fs = require("fs");
+for (const p of process.argv.slice(1)) {
+  JSON.parse(fs.readFileSync(p, "utf8"));
+}
+' "$ROOT/luci-app-breakfree/root/usr/share/luci/menu.d/luci-app-breakfree.json" \
+  "$ROOT/luci-app-breakfree/root/usr/share/rpcd/acl.d/luci-app-breakfree.json"; then
+	ok "LuCI menu and ACL JSON parse cleanly"
+else
+	fail "LuCI menu or ACL JSON invalid"
+fi
+
+# Links from LuCI to the guides point to existing headings
+if node -e '
+const fs = require("fs"), root = process.argv[1];
+const js = fs.readFileSync(root + "/luci-app-breakfree/htdocs/luci-static/resources/breakfree/common.js", "utf8");
+const links = [...js.matchAll(/blob\/main\/(docs\/[^\x27#]+)#([^\x27]+)/g)];
+const slug = (t) => t.toLowerCase().replace(/[^\p{L}\p{N}_\- ]/gu, "").replace(/ /g, "-");
+const bad = links.filter(([, file, anchor]) => !fs.readFileSync(root + "/" + file, "utf8").split("\n")
+	.some((l) => /^#+ /.test(l) && slug(l.replace(/^#+ /, "")) === decodeURIComponent(anchor)));
+bad.forEach(([, file, anchor]) => console.error(file + "#" + decodeURIComponent(anchor)));
+process.exit(links.length && !bad.length ? 0 : 1);
+' "$ROOT"; then
+	ok "links from LuCI to the guides point to existing headings"
+else
+	fail "a link from LuCI to the guides is broken"
+fi
+
+# 3. JS syntax validation for LuCI views & helpers (when present)
+js_files=$(find "$ROOT/luci-app-breakfree/htdocs" -name '*.js' 2>/dev/null || true)
+if [ -n "$js_files" ]; then
+	js_ok=1
+	for f in $js_files; do
+		if ! node --check "$f"; then
+			fail "node --check $f"
+			js_ok=0
+		fi
+	done
+	[ "$js_ok" -eq 1 ] && ok "all LuCI JS files pass node --check"
+fi
+
+# 4. Entry validator & QR encoder unit tests
+if [ -f "$ROOT/luci-app-breakfree/htdocs/luci-static/resources/breakfree/entry.js" ]; then
+	if node "$ROOT/tests/unit/test_entry.js"; then
+		ok "entry.js classification & match-all canary guard"
+	else
+		fail "entry.js tests failed"
+	fi
+fi
+if [ -f "$ROOT/luci-app-breakfree/htdocs/luci-static/resources/breakfree/qr.js" ]; then
+	if node "$ROOT/tests/unit/test_qr.js"; then
+		ok "qr.js ISO-18004 SVG QR encoder"
+	else
+		fail "qr.js tests failed"
+	fi
+fi
+if [ -f "$ROOT/tests/unit/test_sub_ui.js" ]; then
+	if node "$ROOT/tests/unit/test_sub_ui.js"; then
+		ok "common.js subscription userinfo quota & expiry formatter"
+	else
+		fail "test_sub_ui.js failed"
+	fi
+fi
+
+# 5. ucode POSIX-ERE regex check (ucode does not support /m, (?:, \s, \d, \w)
+if grep -rnE '\(\?:|\\s|\\d|\\w|/[a-z]*m[a-z]*\)' \
+	"$ROOT/breakfree/files/usr/share/breakfree" "$ROOT/luci-app-breakfree/root/usr/share/rpcd/ucode" 2>/dev/null; then
+	fail "PCRE-only regex syntax found in ucode files"
+else
+	ok "ucode regexes are clean POSIX ERE"
+fi
+
+# ucode of OpenWrt 23.05 fails on a?.b() when a is null
+if grep -rnE '\?\.[A-Za-z_]*\(' "$ROOT/breakfree/files/usr/share/breakfree" "$ROOT/luci-app-breakfree/root/usr/share/rpcd/ucode" --include='*.uc' --include='luci.breakfree'; then
+	fail "optional calls do not work in ucode of OpenWrt 23.05"
+else
+	ok "no optional calls in ucode files"
+fi
+
+# 6. Public-repo hygiene check: ensure zero local user home paths in repo files
+if grep -rnE '/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/' \
+	"$ROOT/breakfree" "$ROOT/luci-app-breakfree" "$ROOT/scripts" "$ROOT/docs" "$ROOT/tests" "$ROOT/README.md" "$ROOT/README.ru.md" 2>/dev/null; then
+	fail "local home directory path leaked into public repo files"
+else
+	ok "zero local home paths in public package files"
+fi
+
+# 7. Static ucode top-level forward-reference check (ucode does NOT hoist const/function across declarations)
+if node -e '
+const fs = require("fs");
+const path = require("path");
+const files = [
+  ...fs.readdirSync(path.join(process.argv[1], "breakfree/files/usr/share/breakfree"))
+    .filter(f => f.endsWith(".uc"))
+    .map(f => path.join(process.argv[1], "breakfree/files/usr/share/breakfree", f)),
+  path.join(process.argv[1], "luci-app-breakfree/root/usr/share/rpcd/ucode/luci.breakfree")
+];
+let bad = 0;
+for (const file of files) {
+  const src = fs.readFileSync(file, "utf8");
+  const lines = src.split("\n");
+  // Track top-level const and function declaration lines (at brace depth 0)
+  const decls = new Map();
+  let depth = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const clean = line.replace(/\/\/.*$/, "").replace(/"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27|`(?:\\.|[^`\\])*`/g, "\"\"");
+    if (depth === 0) {
+      let m = clean.match(/^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+      if (m) decls.set(m[1], { line: i + 1, kind: "const" });
+      m = clean.match(/^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      if (m) decls.set(m[1], { line: i + 1, kind: "function" });
+    }
+    for (const ch of clean) {
+      if (ch === "{") depth++;
+      else if (ch === "}") depth = Math.max(0, depth - 1);
+    }
+  }
+  // Check top-level const references before declaration, and top-level function calls before declaration
+  // Note: calling a function from inside another function body only fails if called at load time,
+  // OR in ucode where ALL lexical bindings must be declared earlier in the file!
+  for (const [name, info] of decls.entries()) {
+    const re = info.kind === "function"
+      ? new RegExp(`(?<![.\\w])${name}\\s*\\(`)
+      : new RegExp(`(?<![.\\w])${name}(?![\\w:])`);
+    for (let i = 0; i < info.line - 1; i++) {
+      const line = lines[i];
+      const stripped = line
+        .replace(/\/\/.*$/, "")
+        .replace(/"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27|`(?:\\.|[^`\\])*`/g, "\"\"");
+      if (/^\s*(let|const|function)\b/.test(stripped) && new RegExp(`\\b${name}\\b`).test(stripped.split("=")[0])) continue;
+      if (re.test(stripped)) {
+        // Ignore object property keys like `{ REDACTED: ... }` or parameter names
+        if (new RegExp(`[{,]\\s*${name}\\s*:`).test(stripped)) continue;
+        console.error(`${path.basename(file)}:${i + 1}: forward reference to ${info.kind} ${name} (declared at line ${info.line})`);
+        bad++;
+      }
+    }
+  }
+}
+process.exit(bad > 0 ? 1 : 0);
+' "$ROOT"; then
+	ok "ucode files have zero forward references to top-level const/function"
+else
+	fail "ucode forward-reference detected"
+fi
+
+# LuCI trims a string before it looks up the translation: with a space at the edge or a line break it stays English
+if node -e '
+const fs = require("fs"), path = require("path");
+const root = process.argv[1] + "/luci-app-breakfree";
+const res = root + "/htdocs/luci-static/resources";
+const po = fs.readFileSync(root + "/po/ru/breakfree.po", "utf8");
+const ids = new Set([...po.matchAll(/^msgid (".*")$/gm)].map((m) => JSON.parse(m[1])));
+let bad = 0;
+for (const dir of ["breakfree", "view/breakfree"])
+	for (const f of fs.readdirSync(path.join(res, dir)).filter((x) => x.endsWith(".js")))
+		for (const m of fs.readFileSync(path.join(res, dir, f), "utf8").matchAll(/\b_\(\x27((?:\\.|[^\x27\\])*)\x27/g)) {
+			const id = m[1].replace(/\\n/g, "\n").replace(/\\(.)/g, "$1");
+			if (id === id.trim().replace(/\s+/g, " ") && ids.has(id)) continue;
+			console.error(`${f}: ${ids.has(id) ? "edge space or line break in" : "no Russian translation for"} ${JSON.stringify(id)}`);
+			bad++;
+		}
+process.exit(bad ? 1 : 0);
+' "$ROOT"; then
+	ok "every UI string can be found in the Russian translation"
+else
+	fail "UI strings without a working Russian translation"
+fi
+
+if ! command -v go >/dev/null 2>&1; then
+	echo "SKIP  breakfree-awg tests: Go is not installed"
+elif [ -z "$(cd "$ROOT/awg" && gofmt -l .)" ] && (cd "$ROOT/awg" && go vet ./... && go test ./...) >/tmp/bf-awg-test.$$ 2>&1; then
+	ok "breakfree-awg: import, reconnecting, SOCKS and a real tunnel"
+else
+	cat "/tmp/bf-awg-test.$$" 2>/dev/null
+	fail "breakfree-awg tests failed"
+fi
+rm -f "/tmp/bf-awg-test.$$"
+
+# 8. Critical config/packaging invariants (rmempty=false in settings.js, keep.d preserves server cert/key)
+if grep -q "o.rmempty = false" "$ROOT/luci-app-breakfree/htdocs/luci-static/resources/view/breakfree/settings.js" \
+	&& grep -q "/etc/breakfree/server.pem" "$ROOT/breakfree/files/lib/upgrade/keep.d/breakfree" \
+	&& grep -q "/etc/breakfree/server.key" "$ROOT/breakfree/files/lib/upgrade/keep.d/breakfree" \
+	&& grep -q "domain:xn--p1ai" "$ROOT/scripts/install.sh"; then
+	ok "settings rmempty, keep.d server TLS cert/key, and RU xn--p1ai invariants"
+else
+	fail "missing settings rmempty, keep.d server cert/key, or xn--p1ai invariant"
+fi
+
+printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

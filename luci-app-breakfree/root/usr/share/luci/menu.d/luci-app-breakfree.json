@@ -1,0 +1,67 @@
+{
+	"admin/services/breakfree": {
+		"title": "breakfree",
+		"order": 55,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-breakfree" ],
+			"uci": { "breakfree": true }
+		}
+	},
+
+	"admin/services/breakfree/status": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "breakfree/status"
+		}
+	},
+
+	"admin/services/breakfree/rules": {
+		"title": "Routing",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "breakfree/rules"
+		}
+	},
+
+	"admin/services/breakfree/nodes": {
+		"title": "Nodes",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "breakfree/nodes"
+		}
+	},
+
+	"admin/services/breakfree/servers": {
+		"title": "Servers",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "breakfree/servers"
+		}
+	},
+
+	"admin/services/breakfree/diagnostics": {
+		"title": "Diagnostics",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "breakfree/diagnostics"
+		}
+	},
+
+	"admin/services/breakfree/settings": {
+		"title": "Settings",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "breakfree/settings"
+		}
+	}
+}
