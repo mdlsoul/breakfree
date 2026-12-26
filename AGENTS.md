@@ -26,12 +26,13 @@ Local planning specs live in `openspec/` (gitignored; kept locally, not tracked 
   - `0x000000fe` (254): Direct outbound mark (`direct` freedom/outbound mark, bypasses proxy loops while remaining eligible for `zapret2`).
   - `0x000000ff` (255): Proxy core outbound bypass mark (`so_mark = 255`).
   - Connection mark bit `0x02000000`: UDP captured by TProxy; ICMP errors of such connections are dropped.
-  - `0x40000000` / `0x20000000`: Reserved exclusively for `zapret2` (`nfqws2`) pre/post-NAT marks.
+  - `0x40000000` / `0x20000000`: Reserved exclusively for `zapret2`: sent by `nfqws2` / queued after source NAT. Packets with both skip conntrack, otherwise fw4 drops them as invalid.
 - **Public product rule**: Never commit personal domains, IPs, ISP assumptions, or credentials. All secrets must stay redacted in logs, rpcd responses, and diagnostic bundles.
 
 ## Directory Map
 
 - `breakfree/`: Core OpenWrt package (`Makefile`, `/etc/config/breakfree`, `/etc/init.d/breakfree`, `/etc/init.d/breakfree-guard`, `/usr/share/breakfree/*.uc`, `/usr/share/breakfree/dnscrypt.sh`, `/usr/share/breakfree/zapret.sh`, `/usr/share/breakfree/logwrap.sh`, `/lib/upgrade/keep.d/breakfree`).
+  Load modules only through `load.uc` (one copy per process). Waits in `ucode` use `sleep(ms)`: BusyBox `sleep` has no fractions.
 - `awg/`: Go program `breakfree-awg` (own feed package): one AmneziaWG tunnel per process, offered to the core as SOCKS5 on 127.0.0.1. No network interface, no routes. `testpeer/` is the server for tests. `awg.uc` in the core package writes its configs.
 - `luci-app-breakfree/`: LuCI web UI package (`Makefile`, JS views under `htdocs/luci-static/resources/view/breakfree/`, shared helpers + CSS under `htdocs/luci-static/resources/breakfree/`, `rpcd` ucode backend `root/usr/share/rpcd/ucode/luci.breakfree`, ACL and menu JSON).
 - `scripts/`: Packaging (`build.sh`, `sdk-build.sh`), installer/updater (`install.sh`).
@@ -58,6 +59,9 @@ sh tests/integration/run.sh --standalone --instance 8
 
 # Count real packets that bypass the proxy while settings change (kill-switch, routing or lifecycle changes)
 sh tests/integration/leak.sh --instance 20 --core xray --mode per_service
+
+# Real nfqws2 packets through fw4 (IPv4, IPv6, LAN and router), IP lists in its arguments, UDP bursts
+sh tests/integration/packets.sh --instance 80
 
 # AmneziaWG nodes, WARP setup with a fake registration, and what happens when a tunnel dies
 sh tests/integration/awg.sh --instance 60 --core xray --mode per_service

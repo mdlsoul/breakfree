@@ -716,8 +716,26 @@ msgid "Sent test syslog message to local and remote server."
 msgstr "Тестовое сообщение Syslog отправлено в локальный журнал и на удалённый сервер."
 
 #: htdocs/luci-static/resources/view/breakfree/diagnostics.js
-msgid "Logged locally (remote forwarding is disabled or unreachable)."
-msgstr "Записано локально (удалённая отправка отключена или недоступна)."
+msgid "Logged locally only. Remote syslog needs the ucode-mod-socket package (OpenWrt 24.10 or newer)."
+msgstr "Записано только локально. Для удалённого Syslog нужен пакет ucode-mod-socket (OpenWrt 24.10 или новее)."
+
+msgid "Logged locally only. The remote syslog server did not accept the message."
+msgstr "Записано только локально. Удалённый сервер Syslog не принял сообщение."
+
+msgid "Logged locally only. Remote forwarding is off in the saved settings."
+msgstr "Записано только локально. В сохранённых настройках удалённая отправка выключена."
+
+msgid "Logs are not sent to the remote syslog server: install the ucode-mod-socket package (OpenWrt 24.10 or newer)."
+msgstr "Журнал не отправляется на удалённый Syslog: установите пакет ucode-mod-socket (OpenWrt 24.10 или новее)."
+
+msgid "xray-core checks all balancers with one URL. The health check URL of balancer \"%s\" is used for all of them."
+msgstr "xray-core проверяет все балансировщики по одному адресу. Для всех используется адрес проверки балансировщика «%s»."
+
+msgid "IP list \"%s\" in the nfqws2 arguments has no addresses or is off and matches nothing."
+msgstr "IP-список «%s» в аргументах nfqws2 пуст или выключен и ни с чем не совпадает."
+
+msgid "To use a profile only for an IP list from Routing > Lists, add --ipset=list:ID to it. IDs: %s."
+msgstr "Чтобы профиль работал только для IP-списка из раздела «Маршрутизация > Списки», добавьте в него --ipset=list:ID. ID: %s."
 
 #: htdocs/luci-static/resources/view/breakfree/diagnostics.js
 msgid "Send test syslog"
@@ -2042,6 +2060,9 @@ msgid "Select LAN device"
 msgstr "Выбрать устройство LAN"
 
 #: htdocs/luci-static/resources/view/breakfree/rules.js
+msgid "Loading..."
+msgstr "Загрузка..."
+
 msgid "Loading LAN devices..."
 msgstr "Загрузка устройств LAN..."
 
@@ -3194,8 +3215,8 @@ msgid "Custom (KB)"
 msgstr "Свой размер (КБ)"
 
 #: htdocs/luci-static/resources/view/breakfree/settings.js
-msgid "Raises kernel socket buffers to prevent drops under Hysteria2/QUIC load. 4 MB fits 256 MB+ RAM routers; 8 MB needs 512 MB+ RAM."
-msgstr "Увеличивает буферы сокетов ядра для предотвращения потерь пакетов под нагрузкой Hysteria2/QUIC. 4 МБ подходят для маршрутизаторов с 256 МБ+ ОЗУ; 8 МБ требуют 512 МБ+ ОЗУ."
+msgid "Maximum socket buffer programs may ask for. Prevents packet loss under Hysteria2/QUIC load, and xray-core uses up to 2 MB of it for UDP from your devices. 4 MB fits 256 MB+ RAM routers; 8 MB needs 512 MB+ RAM."
+msgstr "Наибольший буфер сокета, который могут запросить программы. Защищает от потерь пакетов под нагрузкой Hysteria2/QUIC, а xray-core берёт из него до 2 МБ для UDP от ваших устройств. 4 МБ подходят для маршрутизаторов с 256 МБ+ ОЗУ; 8 МБ требуют 512 МБ+ ОЗУ."
 
 #: htdocs/luci-static/resources/view/breakfree/settings.js
 msgid "Custom UDP buffer size (KB)"
@@ -3450,6 +3471,18 @@ msgid "Current rate"
 msgstr "Текущая скорость"
 
 #: htdocs/luci-static/resources/view/breakfree/status.js
+msgid "Active devices"
+msgstr "Активные устройства"
+
+msgid "in the last 5 minutes"
+msgstr "за последние 5 минут"
+
+msgid "Memory"
+msgstr "Память"
+
+msgid "%s of %s available"
+msgstr "доступно %s из %s"
+
 msgid "Active connections"
 msgstr "Активные соединения"
 
@@ -3460,10 +3493,6 @@ msgstr "Zapret2 (nfqws2)"
 #: htdocs/luci-static/resources/view/breakfree/diagnostics.js
 msgid "Zapret2 (nfqws2) packets"
 msgstr "Пакеты Zapret2 (nfqws2)"
-
-#: htdocs/luci-static/resources/view/breakfree/status.js
-msgid "%s pkts"
-msgstr "%s пак."
 
 #: htdocs/luci-static/resources/view/breakfree/status.js
 msgid "TCP %s · UDP %s"
@@ -3686,6 +3715,9 @@ msgid "Edit rule"
 msgstr "Редактировать правило"
 
 #: htdocs/luci-static/resources/view/breakfree/status.js
+msgid "Rules"
+msgstr "Правила"
+
 msgid "Routing rules"
 msgstr "Правила маршрутизации"
 
@@ -4187,10 +4219,6 @@ msgstr "Высокий (8 МБ для скоростей от 1 Гбит/с)"
 #: htdocs/luci-static/resources/view/breakfree/status.js
 msgid "Blocked (%s)"
 msgstr "Запрос заблокирован (%s)"
-
-#: htdocs/luci-static/resources/view/breakfree/status.js
-msgid "Rules: %d"
-msgstr "Правила: %d"
 
 #: htdocs/luci-static/resources/view/breakfree/status.js
 msgid "Devices: %d"

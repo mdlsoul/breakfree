@@ -74,8 +74,8 @@ def fill(template, values):
 
 
 class Page:
-    def __init__(self, lang, path):
-        self.lang, self.path = lang, path
+    def __init__(self, lang, path, on_site=True):
+        self.lang, self.path, self.on_site = lang, path, on_site
         self.name = path.stem.lower()
         self.url = f"{LANGS[lang]['prefix']}docs/{self.name}.html"
         md = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
@@ -103,7 +103,7 @@ class Page:
                 self.sections[-1][2] += " " + inline_text(tok)
             elif tok.type == "fence" and self.sections:
                 self.sections[-1][2] += " " + tok.content
-        if not self.title:
+        if on_site and not self.title:
             errors.append(f"{path}: no H1")
 
     def rel(self, target):
@@ -134,6 +134,8 @@ class Page:
                 if t.type == "link_open":
                     t.attrSet("href", self.link(t.attrGet("href"), pages))
                 elif t.type == "image":
+                    if not self.on_site and re.match(r"https?:", t.attrGet("src")):
+                        continue  # a badge
                     file = (self.path.parent / t.attrGet("src")).resolve()
                     if not file.exists():
                         errors.append(f"{self.path}: missing image {t.attrGet('src')}")
@@ -192,7 +194,11 @@ def main():
             pages[path.resolve()] = Page(lang, path)
     by_url = {p.url: p for p in pages.values()}
     for name, lang in (("README.md", "en"), ("README.ru.md", "ru")):
-        Page(lang, ROOT / name).render(pages, {})  # not on the website, but its links are checked
+        # Not on the website, but its links and images are checked
+        Page(lang, ROOT / name, on_site=False).render(pages, {})
+        for src in re.findall(r'\bsrc(?:set)?="([^"]+)"', (ROOT / name).read_text(encoding="utf-8")):
+            if not (ROOT / src).exists():
+                errors.append(f"{name}: missing image {src}")
     images = {}
     layout = (SITE / "layout.html").read_text(encoding="utf-8")
     landing = (SITE / "landing.html").read_text(encoding="utf-8")

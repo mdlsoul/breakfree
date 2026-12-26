@@ -6,6 +6,8 @@
 
 import * as fs from 'fs';
 
+const DEFAULT_CERT = '/etc/breakfree/server.pem';
+
 const PRIVATE_CIDRS = [
 	'0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
 	'169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16',
@@ -113,7 +115,7 @@ function xray_stream_for(srv, default_sec) {
 	else if (sec == 'tls') {
 		stream.tlsSettings = {
 			certificates: [ {
-				certificateFile: srv.tls_cert || '/etc/breakfree/server.pem',
+				certificateFile: srv.tls_cert || DEFAULT_CERT,
 				keyFile: srv.tls_key || '/etc/breakfree/server.key'
 			} ]
 		};
@@ -194,7 +196,7 @@ function singbox_tls_for(srv, default_sec) {
 	}
 	let tls = {
 		enabled: true,
-		certificate_path: srv.tls_cert || '/etc/breakfree/server.pem',
+		certificate_path: srv.tls_cert || DEFAULT_CERT,
 		key_path: srv.tls_key || '/etc/breakfree/server.key'
 	};
 	if (length(alpn)) tls.alpn = alpn;
@@ -222,7 +224,7 @@ function generate_xray_server(srv, users, opts) {
 			security: 'tls',
 			tlsSettings: {
 				certificates: [ {
-					certificateFile: srv.tls_cert || '/etc/breakfree/server.pem',
+					certificateFile: srv.tls_cert || DEFAULT_CERT,
 					keyFile: srv.tls_key || '/etc/breakfree/server.key'
 				} ]
 			},
@@ -544,7 +546,7 @@ function generate_singbox_server(srv, users, opts) {
 		let alpn = split_csv(srv.alpn);
 		let tls = {
 			enabled: true,
-			certificate_path: srv.tls_cert || '/etc/breakfree/server.pem',
+			certificate_path: srv.tls_cert || DEFAULT_CERT,
 			key_path: srv.tls_key || '/etc/breakfree/server.key'
 		};
 		if (length(alpn)) tls.alpn = alpn;
@@ -625,7 +627,7 @@ function generate_singbox_server(srv, users, opts) {
 			tls: {
 				enabled: true,
 				alpn: length(alpn) ? alpn : [ 'h3' ],
-				certificate_path: srv.tls_cert || '/etc/breakfree/server.pem',
+				certificate_path: srv.tls_cert || DEFAULT_CERT,
 				key_path: srv.tls_key || '/etc/breakfree/server.key'
 			}
 		};
@@ -834,13 +836,16 @@ function generate_server(srv, users_map, caps, opts) {
 	return res;
 }
 
+// Pin of the first certificate in the file: in a chain file this is the server's own one.
 function cert_pin_sha256(cert_path) {
-	if (!cert_path || !fs.stat(cert_path))
-		return null;
-	let pem = fs.readfile(cert_path) || '';
-	let m = match(pem, /-----BEGIN CERTIFICATE-----([^-]+)-----END CERTIFICATE-----/);
-	if (!m) return null;
-	let b64 = replace(m[1], /[ \t\r\n]/g, '');
+	let pem = fs.readfile(cert_path || DEFAULT_CERT) || '';
+	let head = '-----BEGIN CERTIFICATE-----';
+	let from = index(pem, head);
+	if (from < 0) return null;
+	let body = substr(pem, from + length(head));
+	let to = index(body, '-----END CERTIFICATE-----');
+	if (to < 0) return null;
+	let b64 = replace(substr(body, 0, to), /[ \t\r\n]/g, '');
 	let der = b64dec(b64);
 	if (!der) return null;
 	let tmp = `/tmp/.breakfree-pin-${fs.readlink('/proc/self') || time()}.der`;

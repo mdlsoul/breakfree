@@ -17,7 +17,8 @@ const LISTS_DIR = `${DIR}/lists`;
 const PID = fs.readlink('/proc/self') || `${time()}`;
 const MAX_ENTRIES = 50000;
 
-const st_mod = loadfile(`${LIB}/status.uc`)();
+const load = loadfile(`${LIB}/load.uc`)();
+const st_mod = load('status');
 const match_mod = st_mod.match;
 
 function mkdir_p(path) {

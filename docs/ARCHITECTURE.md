@@ -56,11 +56,21 @@ This example uses the Selective profile, enabled protection and router DNS throu
 | `0x00000001` | `breakfree` TProxy | Policy route (`ip rule fwmark 0x1 lookup 100` -> `lo`) |
 | `0x000000fe` (254) | `breakfree` Direct outbound | Direct outbound sockets from `xray`/`sing-box` bypass TProxy loop while staying eligible for `zapret2` |
 | `0x000000ff` (255) | Proxy core and `breakfree-awg` | Proxy and tunnel sockets bypass TProxy and `zapret2` (the core enforces `so_mark` / `routing_mark` even on `Extra`/`Custom JSON`) |
-| `0x40000000` | `zapret2` (`nfqws2`) | Pre-NAT mark of `nfqws2` |
-| `0x20000000` | `zapret2` (`nfqws2`) | Post-NAT mark of `nfqws2` |
+| `0x40000000` | `zapret2` (`nfqws2`) | Set by `nfqws2` on every packet it sends itself |
+| `0x20000000` | `zapret2` (`nfqws2`) | Packets queued to `nfqws2` after source NAT. Its own packets keep this mark and skip conntrack, otherwise fw4 drops them as invalid |
 | `0x02000000` in the connection mark | `breakfree` TProxy | UDP handed to the core. ICMP errors of such a connection are dropped, so a late answer cannot make a device contact the server directly |
 
 The bitmasks are disjoint by design so `breakfree` and `zapret2` never collide.
+
+## Traffic Counters
+
+The numbers of the Overview page come from `inet breakfree`: packets from devices are counted in `prerouting`, answers of the core in `output`, where its sockets are recognized by `socket transparent 1`. The set `active_devices` holds the MAC addresses that sent traffic to the core in the last 5 minutes. It is updated in rules of its own, so a full set cannot affect traffic, and the support archive hides the addresses. A new table starts at zero.
+
+## UDP Receive Buffers
+
+`xray` leaves its transparent UDP listeners at the kernel default buffer (208 KB), and a short burst overflows it. breakfree asks for 1 MB per listener (512 KB with up to 192 MB RAM) through `customSockopt`; the kernel limits the value to `rmem_max` and then doubles it. This needs xray 26.9.9 or newer, older versions apply the option only to TCP. The memory is used only while packets wait. `rmem_default` stays unchanged. `sing-box` 1.14.11 has no such option, so its listeners keep the default.
+
+`xray` has one observatory, so all its balancers are checked with one URL, the first one set. `sing-box` checks each balancer with its own URL.
 
 ## UDP Session Separation
 
@@ -84,7 +94,7 @@ Not covered, because the decision needs packet contents or data nftables does no
    If any check fails, remove temp files, record error in `/var/run/breakfree/status.json`, and change nothing else: core, servers, TProxy table, guard and name lists stay as they were in the last accepted config. This also holds after a reboot: `/etc/breakfree/accepted-guard.json` describes the last accepted guard, and it is loaded instead of the guard for a config that was never accepted. Two parts work on their own: an inbound server with an error (for example a port in use) is skipped while the rest of the config is accepted, and `zapret2` follows the current settings.
 4. Apply Guard First:
    - Check the new guard (`nft -c`) and apply the `fw4` includes, then look at the rules in the kernel, because `fw4 reload` reports success even if `nft` refused them. Only then replace `inet breakfree_guard` in one nftables transaction. If any step fails, the guard in force has not been touched, the previous includes are restored and the config is rejected.
-   - Runs that only refresh the guard (core crash, service stop, opening the strict gate) never adopt settings. They use the accepted config until a full run accepts another one. A config file with a syntax error is a rejected config too, not a disabled service, and switching breakfree off tears nothing down until that change is accepted.
+   - Runs that only refresh the guard (core crash, service stop, opening the strict gate) never adopt settings. They use the accepted config until a full run accepts another one. A config file with a syntax error is a rejected config too, not a disabled service, and switching breakfree off tears nothing down until that change is accepted. Such a run (`base.uc`) changes only the strict gate and does not load the configuration, lists or geodata. If an earlier run was interrupted, or the LAN interfaces changed in strict mode, the full generator decides.
    - Everything a config consists of is written next to its final place before the guard is replaced. If the flash or `/var/run` is full, the whole config is rejected. The renames that publish it are listed in a journal first, so a run that was killed, or a power cut, is finished by the next run or at boot.
    - Then atomically rename block/allow lists, send `SIGHUP` to `dnscrypt-proxy`, poll a newly blocked probe domain (up to 5 s) until `0.0.0.0` is returned, then `SIGHUP` `dnsmasq`. Only the host of a new node may be exempted earlier, if the current blocklist covers it: its address is needed for the check.
    - `/usr/share/nftables.d/ruleset-post/10-breakfree.nft` includes `/var/run/breakfree/fw4.d/*.nft`, so every firewall start loads the guard, TProxy and zapret2 tables in the same transaction. These files are copies of the tables in use, so a firewall reload during a core swap cannot load rules that the running core does not have yet. `firewall stop` still removes every table on the router, including these.
@@ -111,7 +121,7 @@ Not covered, because the decision needs packet contents or data nftables does no
 | `/etc/config/breakfree` | Package conffile (`chmod 600`, secrets never world-readable) |
 | `/etc/init.d/breakfree-guard` | Early boot guard (`START=17`) |
 | `/etc/init.d/breakfree` | Main `procd` service (proxy core, AmneziaWG tunnels, inbound servers, UDP buffer profiles, cron, zapret2) |
-| `/usr/share/breakfree/*.uc` | Native `ucode` modules (`match`, `toml`, `dns`, `core`, `awg`, `server`, `nft`, `zapret`, `subscribe`, `rulelist`, `geodata`, `probe`, `generate`, `status`, `subfilter`, `rollback`, `packages`, `redact`, `diag`, `migrate`) |
+| `/usr/share/breakfree/*.uc` | Native `ucode` modules (`load`, `base`, `match`, `toml`, `dns`, `core`, `awg`, `server`, `nft`, `zapret`, `subscribe`, `rulelist`, `geodata`, `probe`, `generate`, `status`, `subfilter`, `rollback`, `packages`, `redact`, `diag`, `migrate`) |
 | `/etc/breakfree/awg/<id>.json` | Last working port and set of packet options |
 | `/var/run/breakfree/awg/<id>.json` | Tunnel settings, keys and local SOCKS5 credentials (`chmod 600`) |
 | `/usr/share/breakfree/*.sh` | `dnscrypt.sh`, `logwrap.sh`, `tproxy.sh`, `zapret.sh` |
@@ -126,6 +136,7 @@ Not covered, because the decision needs packet contents or data nftables does no
 | `/var/run/breakfree/status.json` | Atomic status & capability report read by CLI and LuCI |
 | `/var/run/breakfree/core.json` | Active validated xray/sing-box JSON config (`chmod 600`) |
 | `/var/run/breakfree/bridge.json` | Optional validated authenticated loopback bridge config (`127.0.0.1:18100+`, `chmod 600`) |
+| `/var/run/breakfree/cores.json` | Versions of the installed engines, asked again when their files change |
 | `/var/run/breakfree/bridge.secret` | Ephemeral per-run random SOCKS5 bridge credentials (`chmod 600`, scrubbed by `redact.uc`) |
 | `/var/run/breakfree/servers/*.json` | Validated per-server inbound configs (`chmod 600`) |
 | `/usr/share/rpcd/ucode/luci.breakfree` | LuCI `rpcd` backend (`ubus call luci.breakfree ...`) |

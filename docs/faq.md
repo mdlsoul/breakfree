@@ -48,6 +48,10 @@ Check storage with `df -h / /tmp` and memory with `free` over SSH. You need at l
 | sing-box | 47 MB | 31 MB |
 | Both | 61 MB | 45 MB |
 
+## Why does my syslog server receive nothing?
+
+Forwarding needs the `ucode-mod-socket` package. OpenWrt 24.10 and newer have it, but do not install it by default: `apk add ucode-mod-socket`, or `opkg install ucode-mod-socket` on 24.10. Then run `/etc/init.d/breakfree restart`, so that forwarding starts, and click **Diagnostics > Send test syslog**. OpenWrt 23.05 has no such package.
+
 ## Can I run Passwall2 alongside breakfree?
 
 Avoid running both. [Back up your settings](migration.md), stop Passwall2 and remove `luci-app-passwall2` before installing. The installer checks for the package even when the service is stopped.

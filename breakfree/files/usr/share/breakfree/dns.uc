@@ -67,8 +67,7 @@ const FOREIGN_PROBES = [
 	{ id: 'stubby',          name: 'Stubby',          proc: /(^|\/)stubby$/,          init: 'stubby',          uci: 'stubby' }
 ];
 
-global.BREAKFREE_TOML_LIB = true;
-const toml_mod = loadfile(`${LIB}/toml.uc`)();
+const toml_mod = loadfile(`${LIB}/load.uc`)()('toml');
 
 function shell_quote(s) {
 	return "'" + replace(sprintf('%s', s ?? ''), "'", "'\\''") + "'";
@@ -118,19 +117,16 @@ function find_dnscrypt_bin() {
 	return null;
 }
 
-function scan_processes() {
+// names: first words of all command lines, if the caller has just read them
+function scan_processes(names) {
 	let running = { dnscrypt: false };
 	for (let fp in FOREIGN_PROBES)
 		running[fp.id] = false;
 
-	let entries = fs.lsdir('/proc') || [];
-	for (let e in entries) {
-		if (!match(e, /^[0-9]+$/))
-			continue;
-		let raw = fs.readfile(`/proc/${e}/cmdline`);
-		if (!raw)
-			continue;
-		let cmd0 = split(raw, '\0')[0] || '';
+	names ??= map(filter(fs.lsdir('/proc') || [], (e) => match(e, /^[0-9]/)),
+		(e) => split(fs.readfile(`/proc/${e}/cmdline`) || '', '\0', 2)[0]);
+	for (let cmd0 in uniq(names)) {
+		if (!cmd0) continue;
 		if (match(cmd0, /(^|\/)dnscrypt-proxy$/))
 			running.dnscrypt = true;
 		for (let fp in FOREIGN_PROBES) {
@@ -399,8 +395,8 @@ function resolve_selected_servers(prefs) {
 	};
 }
 
-function detect() {
-	let procs = scan_processes();
+function detect(names) {
+	let procs = scan_processes(names);
 	let rc_enabled = enabled_rc_services();
 	let dm = load_dnsmasq_uci();
 	let bin = find_dnscrypt_bin();
@@ -484,7 +480,7 @@ function dns_probe(domain, host, port, attempts) {
 		if (length(addrs) > 0)
 			return { ok: true, addresses: addrs };
 		if (i + 1 < tries)
-			system('sleep 1');
+			sleep(1000);
 	}
 	return { ok: false, error: `DNS probe for ${d} via ${host}:${port} failed`, output: substr(last_out, 0, 300) };
 }

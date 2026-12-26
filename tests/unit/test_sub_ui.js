@@ -20,13 +20,14 @@ String.prototype.format = function(...args) {
 };
 
 let exported = null;
+let stored = 0;
 const sandbox = {
 	console,
 	setTimeout,
 	clearTimeout,
 	E: () => ({}),
 	L: { url: (...p) => '/' + p.join('/'), resource: (p) => '/res/' + p },
-	window: {},
+	window: { sessionStorage: { getItem: () => null, setItem: () => { stored++; } } },
 	document: { head: null, querySelector: () => null },
 	rpc: { declare: () => () => Promise.resolve({}) },
 	dom: { content: () => {} },
@@ -79,5 +80,39 @@ const r4 = fmt({ upload: 2 * (1024 ** 3), download: 10 * (1024 ** 3), total: 0, 
 assert.strictEqual(r4.pct, null);
 assert.strictEqual(r4.expiryText, null);
 assert.ok(r4.quotaText.includes('unlimited'), r4.quotaText);
+
+// computeUsedNodes: rule names of a destination in the order the router checks them, only of the active profile
+{
+	const rules = [
+		{ '.name': 'r1', name: 'Late', order: '200', node: 'n1' },
+		{ '.name': 'r2', name: 'First', order: '10', node: 'n1' },
+		{ '.name': 'r3', name: 'No order', node: 'n1' },
+		{ '.name': 'r4', order: '100', profile: 'p' },
+		{ '.name': 'r5', name: 'Off', enabled: '0', node: 'n1' },
+		{ '.name': 'r6', name: 'Other profile', profile: 'q', node: 'n1' },
+		{ '.name': 'r7', name: 'Direct', action: 'direct', node: 'n1' },
+		{ '.name': 'r8', name: 'Balanced', node: 'bal:b' }
+	];
+	const uci = {
+		get: (_c, s) => ({ p: { default_node: 'n1' }, b: { member: [ 'n2' ] } })[s],
+		sections: (_c, t) => t === 'rule' ? rules : []
+	};
+	for (const r of rules) { r.enabled ??= '1'; r.action ??= 'proxy'; }
+	// The core skips rules without these options
+	rules.push({ '.name': 'r9', name: 'No enabled', action: 'proxy', node: 'n1' }, { '.name': 'r10', name: 'No action', enabled: '1', node: 'n1' });
+	const u = exported.computeUsedNodes(uci, 'p');
+	assert.strictEqual(u.n1.ruleNames.join('|'), 'First|No order|r4|Late');
+	assert.strictEqual(u.n1.rules, 4);
+	assert.strictEqual(u.n1.isDefault, true);
+	assert.strictEqual(u['bal:b'].ruleNames.join('|'), 'Balanced');
+	assert.strictEqual(u.n2.ruleNames.length, 0);
+}
+
+// The whole latency cache is written at once, so only when there is something new
+exported.setNodeLatencies({}, 'tcp');
+assert.strictEqual(stored, 0);
+exported.setNodeLatencies({ a: { ok: true, rtt_ms: 5 }, b: { ok: false } }, 'tcp');
+assert.strictEqual(stored, 1);
+assert.strictEqual(exported.getNodeLatency('a').rtt_ms, 5);
 
 console.log('test_sub_ui.js: all assertions passed');

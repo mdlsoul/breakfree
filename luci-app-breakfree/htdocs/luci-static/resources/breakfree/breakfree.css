@@ -861,6 +861,20 @@
 	width: auto;
 }
 
+.bf .bf-used-table .bf-col-rules {
+	width: 22%;
+	min-width: 120px;
+}
+
+.bf .bf-rule-names {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	min-width: 0;
+	font-size: 0.92em;
+	line-height: 1.35;
+}
+
 .bf .bf-bal-members {
 	display: flex;
 	flex-direction: column;
@@ -1745,6 +1759,7 @@
 	}
 
 	.bf .bf-nodes-table .bf-col-proto,
+	.bf .bf-nodes-table .bf-col-rules,
 	.bf .bf-nodes-table .bf-col-lat,
 	.bf .bf-nodes-table .bf-col-reg,
 	.bf .bf-nodes-table .bf-col-act {
@@ -1761,11 +1776,16 @@
 		gap: 0 6px;
 	}
 
+	.bf .bf-nodes-table .bf-col-rules,
 	.bf .bf-nodes-table .bf-col-lat,
 	.bf .bf-nodes-table .bf-col-reg {
 		display: flex;
 		align-items: baseline;
 		gap: 6px;
+	}
+
+	.bf .bf-nodes-table .bf-col-rules::before {
+		flex: none;
 	}
 
 	.bf .bf-nodes-table .bf-cell-center {

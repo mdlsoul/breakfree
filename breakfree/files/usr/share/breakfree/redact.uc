@@ -166,7 +166,8 @@ function redact_text(text, literals) {
 	out = replace(out, /("(password|passwd|pass|username|user|auth|auth_str|uuid|id|privateKey|private_key|secretKey|preSharedKey|pre_shared_key|publicKey|public_key|shortId|short_id|shortIds|obfs_password|ws_path|xhttp_path|token|secret|decryption|encryption|mldsa65Seed|mldsa65Verify|echConfigList|spiderX|plugin_opts|hwid|x-hwid|x_hwid)"[ \t]*:[ \t]*")([^"]+)(")/gi, `$1${REDACTED}$4`);
 
 	// Exact literal scrub for every configured secret value (longest first so shorter tokens never break longer matches)
-	let lits = filter(literals ?? [], (s) => type(s) == 'string' && length(s) >= 4);
+	// Only those in the text: a subscription brings thousands, and sorting and replacing them all is slow
+	let lits = filter(literals ?? [], (s) => type(s) == 'string' && length(s) >= 4 && index(out, s) >= 0);
 	sort(lits, (a, b) => length(b) - length(a));
 	for (let s in lits)
 		out = replace(out, s, REDACTED);

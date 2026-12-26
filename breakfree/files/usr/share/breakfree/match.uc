@@ -251,6 +251,22 @@ function classify(raw) {
 	return { kind: 'substr', value: low, dnscrypt: pat };
 }
 
+// For lines of downloaded lists: rulelist.uc has checked them and wrote them with these prefixes. There can be
+// tens of thousands, so they are not checked again.
+function classify_list_line(line) {
+	if (substr(line, 0, 7) == 'domain:') {
+		let v = substr(line, 7);
+		return { kind: 'domain', value: v, dnscrypt: v };
+	}
+	if (substr(line, 0, 3) == 'ip:')
+		return { kind: 'cidr', value: substr(line, 3) };
+	if (substr(line, 0, 5) == 'full:') {
+		let v = substr(line, 5);
+		return { kind: 'full', value: v, dnscrypt: `=${v}` };
+	}
+	return classify(line);
+}
+
 function pattern_index(list) {
 	let idx = { exact: {}, suffix: {}, globs: [] };
 
@@ -395,6 +411,6 @@ function first_rules(names, input) {
 
 return {
 	is_domain, is_section, is_ip_or_cidr, section_re: SECTION_RE,
-	classify, too_broad, glob_re, matcher, pattern_index, index_hits,
+	classify, classify_list_line, too_broad, glob_re, matcher, pattern_index, index_hits,
 	prepare, match_prepared, match_rules, first_rules
 };

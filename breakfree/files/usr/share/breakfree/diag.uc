@@ -12,13 +12,12 @@ const DIR = getenv('BREAKFREE_DIR') || '/etc/breakfree';
 const RUN = getenv('BREAKFREE_RUN') || '/var/run/breakfree';
 const PID = fs.readlink('/proc/self') || `${time()}`;
 
-const st_mod = loadfile(`${LIB}/status.uc`)();
+const load = loadfile(`${LIB}/load.uc`)();
+const st_mod = load('status');
 const match_mod = st_mod.match;
-const redact_mod = loadfile(`${LIB}/redact.uc`)();
-global.BREAKFREE_PROBE_LIB = true;
-const probe_mod = loadfile(`${LIB}/probe.uc`)();
-global.BREAKFREE_GEO_LIB = true;
-const geo_mod = loadfile(`${LIB}/geodata.uc`)();
+const redact_mod = load('redact');
+const probe_mod = load('probe');
+const geo_mod = load('geodata');
 const ANSI_RE = regexp(`${chr(27)}\\[[0-9;]*[A-Za-z]`, 'g');
 
 function strip_ansi(s) {
@@ -323,6 +322,12 @@ function test_balancer(bal_id, method) {
 	return probe_mod.test_balancer(bal_id, method, st_mod);
 }
 
+let _config_secrets = {};
+
+function forget_secrets() {
+	_config_secrets = {};
+}
+
 function collect_secret_literals(cfg) {
 	let extra = collect_wan_ips();
 	let node_ex = fs.readfile('/etc/breakfree/zapret-nodes-exclude.txt') || '';
@@ -333,7 +338,11 @@ function collect_secret_literals(cfg) {
 			!match(ip, /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|198\.51\.100\.|203\.0\.113\.|192\.0\.2\.)/))
 			push(extra, ip);
 	}
-	return redact_mod.collect_config_secrets(cfg, `${st_mod.RUN}/bridge.secret`, extra);
+	// The log view asks every 5 seconds, and with hundreds of nodes this takes longer than the rest
+	let stamp = st_mod.files_stamp([ '/etc/config/breakfree', '/tmp/.uci/breakfree', '/etc/breakfree/hwid', `${st_mod.RUN}/bridge.secret`, `${st_mod.SUBS_DIR}/` ]);
+	if (!stamp || _config_secrets.stamp != stamp)
+		_config_secrets = { stamp, list: redact_mod.collect_config_secrets(cfg, `${st_mod.RUN}/bridge.secret`) };
+	return [ ...extra, ..._config_secrets.list ];
 }
 
 function export_bundle() {
@@ -379,7 +388,7 @@ function export_bundle() {
 		if (rb_notice) write_file('rollback-notice.json', rb_notice);
 
 		// 5. Network, nftables, sockets, memory, conntrack
-		write_file('nft-breakfree.txt', run_sh('nft list table inet breakfree').out);
+		write_file('nft-breakfree.txt', replace(run_sh('nft list table inet breakfree').out, /([0-9a-f]{2}:){5}[0-9a-f]{2}/gi, '[MAC]'));
 		write_file('nft-breakfree-zapret.txt', run_sh('nft list table inet breakfree_zapret').out);
 		write_file('nft-fw4-guard.txt', run_sh('for c in forward acl protected strict; do nft list chain inet breakfree_guard $c; done; echo "---"; nft list chain inet fw4 dstnat').out);
 		write_file('system-metrics.txt', run_sh('free -h; echo "---"; cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null; echo "---"; ss -uanpm 2>/dev/null | head -n 60').out);
@@ -460,26 +469,24 @@ function read_logs(category, max_lines) {
 	return { category: category || 'all', lines };
 }
 
+// Returns null when sent, or the reason: 'no_module' (same condition as in logwrap.sh, which forwards the
+// real log) or 'unreachable'.
 function send_remote_syslog_line(host, port, proto, tag, msg) {
-	let pkt = `<29>${tag}: ${msg}\n`;
-	// Try native ucode socket module first (supports both UDP and TCP reliably on BusyBox)
+	let sock_mod = null;
+	try { sock_mod = require('socket'); } catch (e) {}
+	if (!sock_mod)
+		return 'no_module';
 	try {
-		let sock_mod = require('socket');
 		let stype = (proto == 'tcp') ? sock_mod.SOCK_STREAM : sock_mod.SOCK_DGRAM;
 		let s = sock_mod.connect(host, port, { socktype: stype }, 1000);
 		if (s) {
-			let n = s.send(pkt);
+			let n = s.send(`<29>${tag}: ${msg}\n`);
 			s.close();
-			return n > 0;
+			return n > 0 ? null : 'unreachable';
 		}
 	}
 	catch (e) {}
-	// BusyBox nc fallback for TCP
-	if (proto == 'tcp') {
-		let r = run_sh(`printf '%s' ${st_mod.shell_quote(pkt)} | nc ${st_mod.shell_quote(host)} ${port}`);
-		return r.code == 0;
-	}
-	return false;
+	return 'unreachable';
 }
 
 function send_test_syslog() {
@@ -488,18 +495,18 @@ function send_test_syslog() {
 	let msg = `breakfree diagnostic syslog test (ts=${time()})`;
 	run_sh(`logger -t ${st_mod.shell_quote(tag)} -p daemon.notice ${st_mod.shell_quote(msg)}`);
 
-	let remote_sent = false;
+	let remote_error = 'disabled';
 	if (cfg.globals.remote_syslog_enabled == '1' && trim(cfg.globals.remote_syslog_host || '') != '') {
 		let host = trim(cfg.globals.remote_syslog_host);
 		let port = +(cfg.globals.remote_syslog_port || 514);
 		let proto = (cfg.globals.remote_syslog_proto == 'tcp') ? 'tcp' : 'udp';
-		remote_sent = send_remote_syslog_line(host, port, proto, tag, msg);
+		remote_error = send_remote_syslog_line(host, port, proto, tag, msg);
 	}
-	return { ok: true, tag, message: msg, remote_sent };
+	return { ok: true, tag, message: msg, remote_sent: remote_error == null, remote_error };
 }
 
 if (global.BREAKFREE_DIAG_LIB)
-	return { test_domain, leak_check, probe_node, test_node, test_balancer, export_bundle, check_debug_ttl, read_logs, send_test_syslog };
+	return { test_domain, leak_check, probe_node, test_node, test_balancer, export_bundle, check_debug_ttl, read_logs, send_test_syslog, forget_secrets };
 
 let cmd = ARGV[0];
 if (cmd == 'test' && ARGV[1])

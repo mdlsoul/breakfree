@@ -81,7 +81,10 @@ vm_put "$ROOT/scripts/install.sh" "/tmp/bf/install.sh"
 for pkgf in "$CORE_APK" "$LUCI_APK" "$I18N_APK" "$CORE_IPK" "$LUCI_IPK" "$I18N_IPK"; do
 	[ -n "$pkgf" ] && [ -f "$pkgf" ] && vm_put "$pkgf" "/tmp/bf/$(basename "$pkgf")"
 done
-(cd "$ROOT/dist" && sha256sum ./*.apk ./*.ipk 2>/dev/null | sed 's| \./| |') > /tmp/bf-ci-sha256sums.$$
+# Only what is tested: dist/ can also hold packages of an older version
+(cd "$ROOT/dist" && for pkgf in "$CORE_APK" "$LUCI_APK" "$I18N_APK" "$CORE_IPK" "$LUCI_IPK" "$I18N_IPK"; do
+	[ ! -f "$pkgf" ] || sha256sum "$(basename "$pkgf")"
+done) > /tmp/bf-ci-sha256sums.$$
 vm_put "/tmp/bf-ci-sha256sums.$$" "/tmp/bf/SHA256SUMS"
 rm -f "/tmp/bf-ci-sha256sums.$$"
 
@@ -1506,11 +1509,14 @@ uci set breakfree.t14_ips=rule_list
 uci set breakfree.t14_ips.name='T14 IPs'
 uci set breakfree.t14_ips.enabled='1'
 uci set breakfree.t14_ips.format='ips'
+# Lists are published only with a strategy that can run
+fake_nfqws=0; [ -e /usr/bin/nfqws2 ] || { fake_nfqws=1; printf '#!/bin/sh\nsleep 60\n' > /usr/bin/nfqws2; chmod +x /usr/bin/nfqws2; }
 uci set breakfree.zapret.enabled='1'
 uci add_list breakfree.zapret.exclude_list='t14_ips'
 uci commit breakfree
 flock /var/lock/breakfree.lock ucode /usr/share/breakfree/generate.uc >/dev/null 2>&1 || true
 check "T14.8 zapret2 exclude_list writes plain CIDRs, bypasses mark 0xff only (proxy), while direct uses mark 0xfe" sh -c 'test -f /var/run/breakfree/zapret-list-t14_ips.txt && ! grep -q "^ip:" /var/run/breakfree/zapret-list-t14_ips.txt && grep -q "198.51.100.0/24" /var/run/breakfree/zapret-list-t14_ips.txt && { ! test -f /var/run/breakfree/zapret.args || grep -q -- "--ipset-exclude=/var/run/breakfree/zapret-list-t14_ips.txt" /var/run/breakfree/zapret.args; } && { ! test -f /var/run/breakfree/zapret.nft || grep -q "meta mark 0x000000ff return" /var/run/breakfree/zapret.nft; } && grep -q "\"routing_mark\": 254" /var/run/breakfree/core.json && grep -q "0x000000fe, 0x000000ff" /var/run/breakfree/tproxy.nft'
+[ $fake_nfqws = 0 ] || rm -f /usr/bin/nfqws2
 uci set breakfree.zapret.enabled='0'
 uci del_list breakfree.zapret.exclude_list='t14_ips' 2>/dev/null || true
 uci delete breakfree.t14_ips
@@ -2269,6 +2275,375 @@ for (let core in [ \"xray\", \"sing-box\" ]) {
 	if (index(t, \"core not listening\") < 0) exit(7);
 }
 "'
+
+# T15: bugs found on real hardware in 1.0.0
+cp /etc/apk/arch /tmp/bf/apk-arch 2>/dev/null || rm -f /tmp/bf/apk-arch
+mkdir -p /etc/apk
+printf '\naarch64_cortex-a53\nnoarch\n' > /etc/apk/arch
+sed -n '/^pkg_arch() {$/,/^}$/p' /tmp/bf/install.sh > /tmp/bf/pkg_arch.sh
+sed -n '/^	case "$arch" in$/,/^	esac$/p' /tmp/bf/install.sh > /tmp/bf/arch_case.sh
+check "T15.1 installer and packages.uc read /etc/apk/arch and agree on full and bare architecture names" sh -c '
+	[ "$(PKG_MGR=apk; . /tmp/bf/pkg_arch.sh; pkg_arch)" = aarch64_cortex-a53 ] || exit 1
+	[ "$(ucode -e "print(loadfile(\"/usr/share/breakfree/packages.uc\")().detect_arch(\"apk\"))")" = aarch64_cortex-a53 ] || exit 2
+	for t in aarch64=arm64 aarch64_cortex-a53=arm64 aarch64_generic=arm64 aarch64_be= aarch64_be_generic= x86_64=amd64 \
+		armv7=armv7 arm_cortex-a7_neon-vfpv4=armv7 arm_cortex-a9_vfpv3-d16=armv7 arm_cortex-a7= arm= armhf= \
+		mipsel_24kc=mipsle mipsel= mips_24kc= riscv64=riscv64 riscv64_generic=riscv64 riscv64_riscv64=riscv64 i386_pentium4=; do
+		arch=${t%%=*}; feed_isa=
+		. /tmp/bf/arch_case.sh
+		uc=$(ucode -e "print(loadfile(\"/usr/share/breakfree/packages.uc\")().map_arch_to_isa(\"$arch\") ?? \"\")")
+		[ "$feed_isa" = "${t#*=}" ] && [ "$uc" = "${t#*=}" ] || { echo "$arch: installer=$feed_isa packages.uc=$uc"; exit 3; }
+	done
+'
+if [ -f /tmp/bf/apk-arch ]; then cp /tmp/bf/apk-arch /etc/apk/arch; else rm -f /etc/apk/arch; fi
+
+cat > /tmp/bf/cert.pem <<'PEM'
+-----BEGIN CERTIFICATE-----
+MIIBaTCCARCgAwIBAgIUH9r6Azbkvr9fHYDQSC5nCIOTXwgwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLm9yZzAeFw0yNjEyMjYxNDEyNTNaFw0z
+NjEyMjMxNDEyNTNaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5vcmcwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAATEjoM4/TjWuLAseWXTVY4wKMYfmO+rmQkauS5j
+nuzAO3bnI0K/GcoUHlhcHF6UDwWVRj0qjqs+d1uEzKcQ1b4zozIwMDAdBgNVHQ4E
+FgQUn+AEpN0m1DR6ukNTkI02yt5d1GkwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjO
+PQQDAgNHADBEAiB3tEkYwsNrJinwG24GJBEh9pEvfs6yEbdrHuFIjunV6AIgDNtR
+APWnKO3tLozliM0VBsbS/5E3rVe4AHP7CeMC/MI=
+-----END CERTIFICATE-----
+PEM
+{ printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'AAAA' '-----END PRIVATE KEY-----'; cat /tmp/bf/cert.pem; printf '%s\n' '-----BEGIN CERTIFICATE-----' 'QUJD' '-----END CERTIFICATE-----'; } > /tmp/bf/chain.pem
+sed 's/$/\r/' /tmp/bf/cert.pem > /tmp/bf/crlf.pem
+sed '$d' /tmp/bf/cert.pem > /tmp/bf/cut.pem
+check "T15.2 certificate pin: multi-line PEM, chain, CRLF, a cut file, and the default certificate when no path is set" sh -c '
+	cp /etc/breakfree/server.pem /tmp/bf/server.pem.old 2>/dev/null
+	cp /tmp/bf/cert.pem /etc/breakfree/server.pem
+	ucode -e "
+		let st = loadfile(\"/usr/share/breakfree/status.uc\")();
+		let pin = loadfile(\"/usr/share/breakfree/server.uc\")().cert_pin_sha256, want = \"c4c3f6750c7c2802c681f94c4dc8629be8881f86276707997e24a8c2a1c101ea\";
+		for (let f in [ \"/tmp/bf/cert.pem\", \"/tmp/bf/chain.pem\", \"/tmp/bf/crlf.pem\", \"\", null ])
+			if (pin(f) != want) { print(f, \": \", pin(f), \"\\n\"); exit(1); }
+		if (pin(\"/tmp/bf/cut.pem\") != null || pin(\"/tmp/bf/none.pem\") != null) exit(2);
+	"; rc=$?
+	rm -f /etc/breakfree/server.pem; [ ! -f /tmp/bf/server.pem.old ] || mv /tmp/bf/server.pem.old /etc/breakfree/server.pem
+	exit $rc
+'
+check "T15.3 Xray TProxy listeners ask for a larger UDP buffer with the constants of the CPU family, or not at all" sh -c 'ucode -e "
+	let st = loadfile(\"/usr/share/breakfree/status.uc\")(), f = st.core.udp_rcvbuf_sockopt;
+	for (let m in [ \"x86_64\", \"aarch64\", \"armv7l\", \"riscv64\" ])
+		if (f(m, 500000)?.level !== \"1\" || f(m, 500000)?.opt !== \"8\" || f(m, 500000)?.value !== \"1048576\") exit(1);
+	for (let m in [ \"mips\", \"mips64\" ])
+		if (f(m, 120000)?.level !== \"65535\" || f(m, 120000)?.opt !== \"4098\" || f(m, 120000)?.value !== \"524288\") exit(2);
+	for (let m in [ \"\", null, \"sparc64\" ]) if (f(m, 500000) != null) exit(3);
+	let cfg = st.load_config();
+	let get = (udp, ver) => {
+		cfg.globals.udp_tproxy = udp;
+		let caps = { xray: { installed: true, bin: \"/usr/bin/xray\", version: ver || \"26.12.22\" } };
+		return filter(st.core.generate_xray(cfg, st.match, { host: \"127.0.0.1\", port: 5353 }, {}, { caps }).config.inbounds, (i) => index(i.tag, \"tproxy-\") == 0);
+	};
+	let on = get(\"1\");
+	if (length(on) < 4) exit(4);
+	for (let i in on) if (i.streamSettings.sockopt.tproxy != \"tproxy\" || i.streamSettings.sockopt.customSockopt?.[0]?.network != \"udp\") exit(5);
+	for (let i in [ ...get(\"0\"), ...get(\"1\", \"26.7.28\"), ...get(\"1\", \"unknown\") ]) if (i.streamSettings.sockopt.customSockopt) exit(6);
+"'
+check "T15.4 Xray balancers with different health check URLs give one warning, equal and default ones none" sh -c 'ucode -e "
+	let st = loadfile(\"/usr/share/breakfree/status.uc\")(), cfg = st.load_config(), d = \"https://www.gstatic.com/generate_204\";
+	cfg.nodes = [ { id: \"n\", name: \"n\", enabled: \"1\", protocol: \"socks\", address: \"198.51.100.2\", port: \"1080\" } ];
+	cfg.profile = { id: \"p\", default_action: \"direct\" };
+	let bal = (id, u) => ({ id, name: id, enabled: \"1\", strategy: \"url_test\", member: [ \"n\" ], test_url: u });
+	let rule = (id) => ({ id, name: id, enabled: \"1\", action: \"proxy\", node: \"bal:\" + id, entry: [ \"domain:\" + id + \".example.org\" ] });
+	cfg.rules = [ rule(\"a\"), rule(\"b\") ];
+	let run = (u, v) => {
+		cfg.balancers = [ bal(\"a\", u), bal(\"b\", v) ];
+		let r = st.core.generate_xray(cfg, st.match, { host: \"127.0.0.1\", port: 5353 }, {}, {});
+		if (length(r.config.routing.balancers) != 2) exit(9);
+		return filter(r.warnings, (w) => w.code == \"balancer_test_url_shared\");
+	};
+	if (length(run(\"\", d)) || length(run(\"http://x.test/\", \"http://x.test/\"))) exit(1);
+	let w = run(\"\", \"http://x.test/\");
+	if (length(w) != 1 || w[0].params.balancer != \"b\") exit(2);
+"'
+uci set breakfree.main.remote_syslog_enabled=1; uci set breakfree.main.remote_syslog_host=127.0.0.1; uci commit breakfree
+mv /usr/lib/ucode/socket.so /tmp/bf/socket.so 2>/dev/null || true
+flock /var/lock/breakfree.lock ucode /usr/share/breakfree/generate.uc >/dev/null 2>&1 || true
+check "T15.5 remote syslog without ucode-mod-socket is reported by the test button and as a warning" sh -c 'ubus call luci.breakfree test_syslog | grep -q "\"remote_error\": \"no_module\"" && grep -q syslog_no_module /var/run/breakfree/status.json'
+[ ! -f /tmp/bf/socket.so ] || mv /tmp/bf/socket.so /usr/lib/ucode/socket.so
+if [ "$PKG_MGR" = apk ]; then
+	for _i in 1 2 3; do apk add ucode-mod-socket >/tmp/bf/sock.log 2>&1 && break; sleep 5; apk update >/dev/null 2>&1 || true; done
+	flock /var/lock/breakfree.lock ucode /usr/share/breakfree/generate.uc >/dev/null 2>&1 || true
+	check "T15.6 remote syslog with ucode-mod-socket sends" sh -c 'ubus call luci.breakfree test_syslog | grep -q "\"remote_sent\": true" && ! grep -q syslog_no_module /var/run/breakfree/status.json'
+fi
+uci set breakfree.main.remote_syslog_enabled=0; uci commit breakfree
+
+check "T15.7 results kept in memory change with their files: subscription nodes, filter, package versions and redaction" sh -c '
+	mkdir -p /etc/breakfree/subs
+	uci set breakfree.t15sub=subscription; uci set breakfree.t15sub.name=t15; uci set breakfree.t15sub.enabled=1; uci commit breakfree
+	ucode -e "
+		let fs = require(\"fs\"), st = loadfile(\"/usr/share/breakfree/status.uc\")(), p = \"/etc/breakfree/subs/t15sub.json\";
+		global.BREAKFREE_DIAG_LIB = true;
+		let diag = loadfile(\"/usr/share/breakfree/diag.uc\")();
+		let put = (list) => { fs.writefile(p + \".tmp\", sprintf(\"%J\", list)); fs.rename(p + \".tmp\", p); };
+		let node = (i, pw) => ({ id: \"t15n\" + i, name: \"Узел \" + i, protocol: \"trojan\", address: \"n\" + i + \".t15.example\", port: \"443\", password: pw });
+		let names = () => join(\",\", map(filter(st.load_config().nodes, (n) => n.subscription == \"t15sub\"), (n) => n.id));
+		let logged = (s) => { system([ \"logger\", \"-t\", \"breakfree\", \"t15 \" + s ]); sleep(300); return index(join(\" \", diag.read_logs(\"all\", 20).lines), s) >= 0; };
+		if (!logged(\"visible-marker\")) exit(8);
+		put([ node(1, \"firstsecret1\") ]);
+		if (names() != \"t15n1\" || logged(\"firstsecret1\")) exit(1);
+		put([ node(1, \"othersecret2\"), node(2, \"othersecret3\") ]);
+		if (names() != \"t15n1,t15n2\" || logged(\"othersecret2\") || logged(\"othersecret3\")) exit(2);
+		sleep(3100);
+		if (names() != \"t15n1,t15n2\" || names() != \"t15n1,t15n2\" || logged(\"othersecret3\")) exit(3);
+		filter(st.load_config().nodes, (n) => n.id == \"t15n1\")[0].name = \"changed by a caller\";
+		if (length(filter(st.load_config().nodes, (n) => n.name == \"changed by a caller\"))) exit(4);
+		system(\"uci set breakfree.t15sub.exclude=\\\"УЗЕЛ 1\\\"; uci commit breakfree\");
+		if (names() != \"t15n2\") exit(5);
+		sleep(3100); logged(\"warm the cache\");
+		system(\"uci set breakfree.t15node=node; uci set breakfree.t15node.password=stagedsecret5\");
+		if (logged(\"stagedsecret5\")) exit(9);
+		system(\"uci revert breakfree.t15node\");
+		put([ node(2, \"latesecret4\") ]);
+		if (names() != \"t15n2\" || logged(\"latesecret4\")) exit(6);
+		let pk = loadfile(\"/usr/share/breakfree/packages.uc\")();
+		let a = pk.status(st), b = pk.status(st);
+		if (!a?.ok || sprintf(\"%J\", a.components) != sprintf(\"%J\", b.components)) exit(7);
+	"; rc=$?
+	rm -f /etc/breakfree/subs/t15sub.json; uci delete breakfree.t15sub; uci commit breakfree
+	[ $rc = 0 ] || echo "code $rc"
+	exit $rc
+'
+check "T15.9 the support archive hides MAC addresses of active devices" sh -c '
+	/etc/init.d/breakfree reload >/dev/null 2>&1
+	nft add element inet breakfree active_devices "{ 02:00:5e:10:20:30 }" || exit 1
+	f=$(ucode /usr/share/breakfree/diag.uc bundle | jsonfilter -e "@.path"); [ -f "$f" ] || exit 2
+	tar -xzOf "$f" ./nft-breakfree.txt | grep -q "set active_devices" || exit 3
+	tar -xzOf "$f" | grep -qi "02:00:5e:10:20:30" && exit 4
+	rm -f "$f"
+'
+check "T15.8 status without nodes for pages that do not show them" sh -c 'ubus call luci.breakfree status "{\"skip_nodes\":true}" | jsonfilter -e "@.nodes[0].id" | grep -q . && exit 1; ubus call luci.breakfree status | jsonfilter -e "@.nodes[0].id" | grep -q .'
+
+# T16: short paths and caches must not change results
+rm -rf /tmp/bf/lib; mkdir -p /tmp/bf/lib
+for f in load base generate; do cp /usr/share/breakfree/$f.uc /tmp/bf/lib/; done
+cp /usr/share/breakfree/tproxy.sh /tmp/bf/lib/
+uci set breakfree.main.enabled=1; uci commit breakfree
+/etc/init.d/breakfree reload >/dev/null 2>&1; sleep 3
+check "T16.1 a guard-only run needs no other module, keeps the guard and the status, and leaves unfinished work to a full run" sh -c '
+	R=/var/run/breakfree
+	go() { BREAKFREE_LIB=/tmp/bf/lib flock /var/lock/breakfree.lock ucode /tmp/bf/lib/generate.uc --guard-only --no-signal 2>/dev/null; }
+	field() { jsonfilter -i $R/status.json -e "@.$1"; }
+	id=$(field run_id); rules=$(field rules | md5sum); guard=$(md5sum < $R/fw4.d/10-guard.nft); res=$(field result)
+	sleep 1; go; rc=$?
+	[ $rc = 0 ] || [ $rc = 2 ] || { echo "rc $rc"; exit 1; }
+	[ "$(field run_id)" != "$id" ] && [ "$(field rules | md5sum)" = "$rules" ] && [ "$(field result)" = "$res" ] || { echo "status changed"; exit 2; }
+	[ "$(md5sum < $R/fw4.d/10-guard.nft)" = "$guard" ] || { echo "guard changed"; exit 3; }
+	nft delete table inet breakfree_guard; go; nft list table inet breakfree_guard >/dev/null || { echo "guard is not restored"; exit 4; }
+	# Only the copies of three modules are there, so the full run fails, which shows that it was chosen
+	id=$(field run_id)
+	for f in $R/guard-changing $R/dns-pending; do
+		: > $f; go; rc=$?; rm -f $f
+		[ "$(field run_id)" = "$id" ] && [ $rc != 0 ] && [ $rc != 2 ] || { echo "$f ignored: $rc"; exit 5; }
+	done
+	# Strict mode, and the closed gate would name other LAN interfaces than there are now
+	S=/etc/breakfree/accepted-guard.json; D=$R/strict-drop.nft; cp $S /tmp/bf/sav; cp $R/accepted.json /tmp/bf/acc; cp $D /tmp/bf/drop
+	ucode -e "let fs = require(\"fs\"); for (let f in ARGV) { let d = json(fs.readfile(f)); d.killswitch_mode = \"strict\"; fs.writefile(f, sprintf(\"%J\", d)); }" $S $R/accepted.json
+	go; [ "$(field run_id)" != "$id" ]; same=$?; id=$(field run_id)
+	sed -i "s/{ \"[^}]* }/{ \"br-other\" }/g" $D; go; [ "$(field run_id)" = "$id" ]; rc=$?
+	cp /tmp/bf/sav $S; cp /tmp/bf/acc $R/accepted.json; cp /tmp/bf/drop $D; go; id=$(field run_id)
+	[ $same = 0 ] || { echo "strict mode always takes the full run"; exit 8; }
+	[ $rc = 0 ] || { echo "another LAN interface ignored"; exit 6; }
+	mv $R/accepted.json /tmp/bf/acc; go; mv /tmp/bf/acc $R/accepted.json; [ "$(field run_id)" = "$id" ] || { echo "missing accepted.json ignored"; exit 7; }
+'
+check "T16.1b the strict gate is opened only while the core process is still there" sh -c 'ucode -e "
+	let base = loadfile(\"/usr/share/breakfree/load.uc\")()(\"base\"), fs = require(\"fs\"), errs = [];
+	let text = fs.readfile(base.NFT_GUARD), other = replace(text, \"chain strict {\\n\", \"chain strict {\\ncounter comment \\\"t16\\\"\\n\");
+	let shown = () => system(\"nft list chain inet breakfree_guard strict | grep -q t16\") == 0;
+	if (other == text || base.apply_guard_table(other, errs, 4000000) !== null || length(errs) || shown() || fs.readfile(base.NFT_GUARD) != text) exit(1);
+	if (base.apply_guard_table(other, errs, +fs.readlink(\"/proc/self\")) !== true || !shown()) exit(2);
+	if (!base.apply_guard_table(text, errs) || shown()) exit(3);
+"'
+check "T16.2 action_status returns the run ID of the status, and reading it needs no write access" sh -c '
+	[ "$(ubus call luci.breakfree action_status | jsonfilter -e "@.status.run_id")" = "$(jsonfilter -i /var/run/breakfree/status.json -e "@.run_id")" ] || exit 1
+	jsonfilter -i /usr/share/rpcd/acl.d/luci-app-breakfree.json -e "@[\"luci-app-breakfree\"].read.ubus[\"luci.breakfree\"][*]" | grep -qx action_status
+'
+check "T16.3 engine versions kept on disk are used only for exactly these files" sh -c 'ucode -e "
+	let fs = require(\"fs\"), p = \"/var/run/breakfree/cores.json\", L = \"/usr/share/breakfree/core.uc\";
+	let real = loadfile(L)().detect_cores(), saved = json(fs.readfile(p));
+	if (sprintf(\"%J\", saved.res) != sprintf(\"%J\", real)) exit(1);
+	let fake = { stamp: saved.stamp, res: { ...saved.res, marker: 1 } };
+	fs.writefile(p, sprintf(\"%J\", fake));
+	if (!loadfile(L)().detect_cores().marker) exit(2);
+	fake.stamp += \"0\"; fs.writefile(p, sprintf(\"%J\", fake));
+	if (loadfile(L)().detect_cores().marker) exit(3);
+	fs.writefile(p, \"{broken\");
+	if (sprintf(\"%J\", loadfile(L)().detect_cores()) != sprintf(\"%J\", real)) exit(4);
+"'
+check "T16.4 node addresses survive a DNS outage, and eight names are asked at once" sh -c '
+	F=/etc/breakfree/zapret-nodes-exclude.txt; cp $F /tmp/bf/excl
+	printf "# node: a\n# host: n1.example.net\n198.51.100.9\n2001:db8:9::1\n# node: b (literal)\n198.51.100.10\n" > $F
+	ucode -e "
+		let z = loadfile(\"/usr/share/breakfree/zapret.uc\")(), m = loadfile(\"/usr/share/breakfree/match.uc\")();
+		let nodes = []; for (let i = 1; i <= 8; i++) push(nodes, { id: \"n\" + i, name: \"n\" + i, address: \"n\" + i + \".example.net\" });
+		let a = clock(true)[0], r = z.collect_node_ips(nodes, m, { host: \"127.0.0.1\", port: 5999 });
+		if (clock(true)[0] - a > 8) exit(1);
+		if (length(r.v4) || length(r.v6)) exit(4); // these bypass the proxy: no old addresses
+		if (join(\",\", r.for_zapret.v4) != \"198.51.100.9\" || join(\",\", r.for_zapret.v6) != \"2001:db8:9::1\") exit(2);
+		if (index(r.file_content, \"# host: n1.example.net\\n198.51.100.9\") < 0) exit(3);
+	"; rc=$?; mv /tmp/bf/excl $F; exit $rc
+'
+check "T16.5 the debug timer costs nothing while debug logging is off, and still ends it" sh -c '
+	grep -q "\[ ! -f /var/run/breakfree/debug-until \] || ucode /usr/share/breakfree/diag.uc check-ttl" /etc/crontabs/root || exit 1
+	uci set breakfree.main.log_level=debug; uci commit breakfree; echo 1 > /var/run/breakfree/debug-until
+	sh -c "$(sed -n "s/^[^ ]* [^ ]* [^ ]* [^ ]* [^ ]* \(.*\) # breakfree-ttl$/\1/p" /etc/crontabs/root)"
+	[ "$(uci get breakfree.main.log_level)" = none ] && [ ! -e /var/run/breakfree/debug-until ]
+'
+check "T16.6 a subscription update keeps IDs by name, then by address and password, then by address" sh -c '
+	mkdir -p /etc/breakfree/subs
+	uci set breakfree.t16sub=subscription; uci set breakfree.t16sub.name=t16; uci commit breakfree
+	n() { printf "{\"id\":\"%s\",\"name\":\"%s\",\"protocol\":\"trojan\",\"address\":\"%s\",\"port\":\"443\",\"password\":\"%s\",\"enabled\":\"1\"}" "$@"; }
+	echo "[$(n i1 Same a.test p),$(n i2 Same b.test p),$(n i3 Old c.test p1),$(n i4 Other c.test p2),$(n i5 Gone d.test p)]" > /etc/breakfree/subs/t16sub.json
+	printf "trojan://p2@c.test:443#New\ntrojan://p@x.test:443#Same\ntrojan://p9@c.test:443#Third\ntrojan://p@y.test:443#Same\ntrojan://p@z.test:443#Same\n" > /tmp/bf/sub.txt
+	ids=$(ucode /usr/share/breakfree/subscribe.uc update t16sub --file /tmp/bf/sub.txt | jsonfilter -e "@.nodes[*].id" | tr "\n" " ")
+	i=$(ls -i /etc/breakfree/subs/t16sub.json); ucode /usr/share/breakfree/subscribe.uc update t16sub --file /tmp/bf/sub.txt >/dev/null
+	j=$(ls -i /etc/breakfree/subs/t16sub.json)
+	uci delete breakfree.t16sub; uci commit breakfree; rm -f /etc/breakfree/subs/t16sub.*
+	case "$ids" in "i4 i1 i3 i2 "*" i5 ") ;; *) echo "ids: $ids"; exit 1 ;; esac
+	[ "$i" = "$j" ] || { echo "an unchanged file was written again"; exit 2; }
+'
+
+# T17: found by the final review
+mkdir -p /tmp/bf/fake; REAL_FW4=$(command -v fw4); REAL_NFT=$(command -v nft)
+check "T17.1 strict recovery keeps the LAN interfaces of the accepted config while fw4 finds none" sh -c '
+	R=/var/run/breakfree S=/etc/breakfree/accepted-guard.json
+	printf "#!/bin/sh\n[ \"\$2\" = zone ] && exit 0\nexec '"$REAL_FW4"' \"\$@\"\n" > /tmp/bf/fake/fw4; chmod +x /tmp/bf/fake/fw4
+	for f in $S $R/accepted.json $R/strict-drop.nft $R/fw4.d/10-guard.nft; do cp $f /tmp/bf/sav.$(basename $f); done
+	ucode -e "let fs = require(\"fs\"); for (let f in ARGV) { let d = json(fs.readfile(f)); d.killswitch_mode = \"strict\"; d.killswitch_enabled = true; if (d.cfg) { d.cfg.killswitch.mode = \"strict\"; d.cfg.killswitch.enabled = \"1\"; d.lan_ifaces = [ \"br-home\" ]; } fs.writefile(f, sprintf(\"%J\", d)); }" $S $R/accepted.json
+	rc=0
+	for unsure in 1 0; do
+		[ $unsure = 0 ] || : > $R/guard-changing
+		PATH=/tmp/bf/fake:$PATH flock /var/lock/breakfree.lock ucode /usr/share/breakfree/generate.uc --guard-only --strict-engaged --no-signal >/dev/null 2>&1
+		gate=$(nft list chain inet breakfree_guard strict)
+		case "$gate" in *br-home*killswitch*) ;; *) echo "unsure=$unsure kernel: $gate"; rc=1 ;; esac
+		case "$gate" in *br-lan*) echo "br-lan in the gate"; rc=1 ;; esac
+		grep -q br-home $R/strict-drop.nft && ! grep -q br-lan $R/strict-drop.nft || { echo "file: $(cat $R/strict-drop.nft)"; rc=1; }
+	done
+	cp /tmp/bf/sav.accepted-guard.json $S; cp /tmp/bf/sav.accepted.json $R/; cp /tmp/bf/sav.strict-drop.nft $R/; cp /tmp/bf/sav.10-guard.nft $R/fw4.d/10-guard.nft
+	rm -f $R/guard-changing /tmp/bf/fake/fw4; nft -f $R/fw4.d/10-guard.nft
+	exit $rc
+'
+check "T17.2 a zapret2 strategy that nftables refuses, or that cannot be saved completely, changes no list of the running one" sh -c '
+	R=/var/run/breakfree L=/etc/breakfree/lists; mkdir -p $L; rc=0
+	[ -e /usr/bin/nfqws2 ] || { : > /tmp/bf/fake/nf; printf "#!/bin/sh\nsleep 60\n" > /usr/bin/nfqws2; chmod +x /usr/bin/nfqws2; }
+	uci -q batch <<U
+set breakfree.t17l=rule_list
+set breakfree.t17l.name=t17
+set breakfree.t17l.enabled=1
+set breakfree.zapret.enabled=1
+set breakfree.zapret.strategy_preset=tls_multisplit
+add_list breakfree.zapret.exclude_list=t17l
+add_list breakfree.zapret.exclude_ips=198.51.100.1
+U
+	uci commit breakfree; echo ip:198.51.100.0/28 > $L/t17l.txt
+	gen() { PATH=$1$PATH flock /var/lock/breakfree.lock ucode /usr/share/breakfree/generate.uc --no-signal >/dev/null 2>&1; }
+	files() { cat $R/zapret-list-t17l.txt /etc/breakfree/zapret-hosts-exclude.txt /etc/breakfree/zapret-ips-exclude.txt /etc/breakfree/zapret-nodes-exclude.txt $R/zapret.nft | md5sum; }
+	gen ""; grep -q 198.51.100.0/28 $R/zapret-list-t17l.txt || { echo "not published"; rc=1; }
+	was=$(files)
+	echo ip:203.0.113.0/28 > $L/t17l.txt; uci add_list breakfree.zapret.exclude_ips=203.0.113.1; uci add_list breakfree.zapret.exclude_hosts=t17.example; uci set breakfree.zapret.ports_tcp=80,443,8443; uci commit breakfree
+	printf "#!/bin/sh\ncase \"\$*\" in *zapret-check*) echo refused; exit 1 ;; esac\nexec '"$REAL_NFT"' \"\$@\"\n" > /tmp/bf/fake/nft; chmod +x /tmp/bf/fake/nft
+	gen /tmp/bf/fake:; rm -f /tmp/bf/fake/nft
+	[ "$(files)" = "$was" ] && grep -q "nftables check failed: refused" $R/status.json || { echo "changed by a refused strategy"; rc=1; }
+	mv $R/zapret.args /tmp/bf/zargs; mkdir $R/zapret.args
+	gen ""; [ "$(files)" = "$was" ] && grep -q "zapret2 keeps its last strategy" $R/status.json || { echo "changed although not everything could be written"; rc=1; }
+	rmdir $R/zapret.args; mv /tmp/bf/zargs $R/zapret.args
+	[ -z "$(ls -A $R /etc/breakfree | grep "zapret.*\.tmp")" ] || { echo "temporary files left"; rc=1; }
+	gen ""; grep -q 203.0.113.0/28 $R/zapret-list-t17l.txt && grep -q 203.0.113.1 /etc/breakfree/zapret-ips-exclude.txt && grep -q 8443 $R/zapret.nft || { echo "valid strategy not published"; rc=1; }
+	uci -q delete breakfree.t17l; uci set breakfree.zapret.enabled=0; uci -q del_list breakfree.zapret.exclude_list=t17l; uci -q delete breakfree.zapret.exclude_ips; uci -q delete breakfree.zapret.exclude_hosts; uci set breakfree.zapret.ports_tcp=80,443; uci commit breakfree
+	[ ! -e /tmp/bf/fake/nf ] || rm -f /usr/bin/nfqws2 /tmp/bf/fake/nf
+	rm -f $L/t17l.txt; gen ""; exit $rc
+'
+check "T17.3 cancelling a node, balancer or region test ends its engine and removes its files, also when the worker hangs" sh -c '
+	R=/var/run/breakfree; rc=0
+	uci -q batch <<U
+set breakfree.t17n=node
+set breakfree.t17n.name=t17n
+set breakfree.t17n.enabled=1
+set breakfree.t17n.protocol=socks
+set breakfree.t17n.address=198.51.100.77
+set breakfree.t17n.port=1080
+set breakfree.t17n.password=t17secret
+set breakfree.t17b=balancer
+set breakfree.t17b.name=t17b
+set breakfree.t17b.enabled=1
+add_list breakfree.t17b.member=t17n
+U
+	uci commit breakfree
+	nft -f - <<N
+table inet t17 { chain output { type filter hook output priority -500; policy accept; ip daddr 198.51.100.77 drop; }
+}
+N
+	left() { ls -A $R | grep "^\.probe-"; for p in $(pidof xray sing-box); do grep -q "/\.probe-" /proc/$p/cmdline && echo "engine $p"; done; ls -d /tmp/bf-probe-* 2>/dev/null; ls $R | grep "job-$id\." | grep -vE "job-$id\.(json|reaper.pid)$"; }
+	one() { # kind params hang
+		id=$(ubus call luci.breakfree job_start "{\"kind\":\"$1\",\"params\":$2}" | jsonfilter -e "@.id")
+		i=0; while [ $i -lt 1000 ] && ! { [ -s $R/job-$id.child.json ] && { [ "$3" = 2 ] || ls -A $R | grep -q "^\.probe-.*json$"; }; }; do ucode -e "sleep(10)"; i=$((i + 1)); done
+		[ $i -lt 1000 ] || { echo "$1: no engine started"; return 1; }
+		[ "$3" = 2 ] || ucode -e "sleep(700)"
+		[ "$3" = 0 ] || kill -STOP "$(cat $R/job-$id.pid)"
+		ubus call luci.breakfree job_cancel "{\"id\":\"$id\"}" >/dev/null
+		if [ "$3" = 0 ]; then sleep 3; else sleep 8; fi
+		st=$(ubus call luci.breakfree job_status "{\"id\":\"$id\"}" | jsonfilter -e "@.status")
+		l=$(left); [ "$st" = cancelled ] && [ -z "$l" ] || { echo "$1 hang=$3: status $st, left: $l"; return 1; }
+	}
+	for hang in 0 1 2; do # 2: the worker hangs as soon as it has told what it is going to write
+		one test_node "{\"target\":\"t17n\",\"method\":\"urltest\"}" $hang || rc=1
+		one test_balancer "{\"id\":\"t17b\",\"method\":\"urltest\"}" $hang || rc=1
+		one probe_node "{\"node\":\"t17n\",\"region\":true}" $hang || rc=1
+	done
+	nft delete table inet t17; uci delete breakfree.t17n; uci delete breakfree.t17b; uci commit breakfree
+	exit $rc
+'
+check "T17.3b a cancel ends no process that only got an old PID, and no subscription update that is saving" sh -c '
+	R=/var/run/breakfree; rc=0; pids=""
+	job() { # id kind status arguments of a process that has the PID of this job
+		printf "{\"id\":\"%s\",\"kind\":\"%s\",\"status\":\"%s\",\"started\":%s}" $1 $2 $3 $(date +%s) > $R/job-$1.json
+		sh -c "sleep 30; :" $4 & echo $! > $R/job-$1.pid; pids="$pids $!"
+	}
+	job j_1_done test_node done j_1_done
+	job j_1_reused test_node running other
+	job j_1_sub update_subscription running j_1_sub
+	job j_1_child test_node running other
+	cp $R/job-j_1_child.pid $R/.probe-t17.pid
+	echo "{\"pid_path\":\"$R/.probe-t17.pid\",\"cfg_path\":\"$R/.probe-t17.json\"}" > $R/job-j_1_child.child.json
+	for id in j_1_done j_1_reused j_1_sub j_1_child; do ubus call luci.breakfree job_cancel "{\"id\":\"$id\"}" >/dev/null || rc=1; done
+	sleep 8
+	for p in $pids; do kill -0 $p 2>/dev/null || { echo "ended: $p of$pids"; rc=1; }; done
+	[ ! -e $R/.probe-t17.pid ] || { echo "file left"; rc=1; }
+	kill $pids 2>/dev/null; rm -f $R/job-j_1_* $R/.probe-t17.*; exit $rc
+'
+check "T17.4 nodes of a deleted subscription leave the memory" sh -c '
+	mkdir -p /etc/breakfree/subs; for s in t17a t17c; do uci set breakfree.$s=subscription; echo "[{\"id\":\"n_$s\",\"name\":\"x\",\"protocol\":\"trojan\",\"address\":\"x.test\",\"port\":\"443\",\"password\":\"p\"}]" > /etc/breakfree/subs/$s.json; done; uci commit breakfree
+	ucode -e "
+		let st = loadfile(\"/usr/share/breakfree/load.uc\")()(\"status\"), has = (id) => id in st.cached_subscriptions();
+		st.load_config(); if (!has(\"t17a\") || !has(\"t17c\")) exit(1);
+		st.forget_subscription(\"t17a\"); if (has(\"t17a\") || !has(\"t17c\")) exit(2);
+		system(\"uci delete breakfree.t17c; uci commit breakfree\");
+		st.load_config(); if (has(\"t17c\") || !has(\"t17a\")) exit(3);
+	"; rc=$?
+	ubus call luci.breakfree status >/dev/null; ubus call luci.breakfree logs "{\"category\":\"all\"}" >/dev/null
+	[ "$(ubus call luci.breakfree delete_subscription "{\"id\":\"t17a\"}" | jsonfilter -e "@.ok")" = true ] || rc=4
+	uci -q delete breakfree.t17a; uci -q delete breakfree.t17c; uci commit breakfree; rm -f /etc/breakfree/subs/t17*; [ $rc = 0 ] || echo "code $rc"; exit $rc
+'
+check "T17.5 a guard run that fails again and again reports its error once" sh -c '
+	R=/var/run/breakfree; cp $R/status.json /tmp/bf/st17
+	printf "#!/bin/sh\ncase \"\$*\" in \"-f \"*.guard.nft.*) echo busy; exit 1 ;; esac\nexec '"$REAL_NFT"' \"\$@\"\n" > /tmp/bf/fake/nft; chmod +x /tmp/bf/fake/nft
+	for i in 1 2 3 4 5; do PATH=/tmp/bf/fake:$PATH flock /var/lock/breakfree.lock ucode /usr/share/breakfree/generate.uc --guard-only --no-signal >/dev/null 2>&1; done
+	n=$(jsonfilter -i $R/status.json -e "@.errors[*]" | grep -c "kill-switch guard was not applied: busy"); rm -f /tmp/bf/fake/nft; cp /tmp/bf/st17 $R/status.json
+	[ "$n" = 1 ] || { echo "$n times"; exit 1; }
+'
+if [ -f /usr/lib/ucode/socket.so ]; then
+	check "T17.6 syslog forwarding starts when ucode-mod-socket is installed later" sh -c '
+		ucode -e "let s = require(\"socket\"), l = s.listen(\"127.0.0.1\", \"5599\", { socktype: s.SOCK_DGRAM }), fs = require(\"fs\"); let m = l.recv(200); fs.writefile(\"/tmp/bf/syslog17\", m);" &
+		rm -f /tmp/bf/syslog17; sleep 1; mv /usr/lib/ucode/socket.so /tmp/bf/socket.so
+		/usr/share/breakfree/logwrap.sh /tmp/bf/lw17.log 64 t17 127.0.0.1 5599 udp -- sh -c "for i in \$(seq 1 18); do echo line \$i; sleep 1; done" >/dev/null 2>&1 &
+		sleep 3; [ ! -s /tmp/bf/syslog17 ]; early=$?; mv /tmp/bf/socket.so /usr/lib/ucode/socket.so
+		i=0; while [ $i -lt 14 ] && [ ! -s /tmp/bf/syslog17 ]; do sleep 1; i=$((i + 1)); done
+		kill %1 2>/dev/null; [ $early = 0 ] && grep -q "t17: line" /tmp/bf/syslog17
+	'
+fi
 
 ip link del awg0 2>/dev/null || true
 

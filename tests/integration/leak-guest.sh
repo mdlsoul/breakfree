@@ -870,6 +870,20 @@ part_changes() {
 	EXPECT_PROXY=1
 	node_up 1080; ms 1000
 
+	if [ "$MODE" = strict ]; then
+		# The new table is loaded right between the decision to close the gate and closing it
+		for unsure in '' ' after an interrupted change'; do
+			wait_core; wait_gate; ms 1000; ok=0
+			cp /usr/share/breakfree/base.uc /tmp/base.real; cp -p $RUN/fw4.d/20-tproxy.nft /tmp/active.nft
+			sed -i 's|^\tif (!apply_guard_table(closed, errors)) return false;|\tsystem("touch /tmp/was-closed; cp /tmp/active.nft /var/run/breakfree/fw4.d/20-tproxy.nft");\n&|' /usr/share/breakfree/base.uc
+			rm -f /tmp/was-closed; [ -z "$unsure" ] || : > $RUN/guard-changing; echo "# old" >> $RUN/fw4.d/20-tproxy.nft
+			flock /var/lock/breakfree.lock ucode /usr/share/breakfree/generate.uc --guard-only --no-signal >/dev/null 2>&1
+			cp /tmp/base.real /usr/share/breakfree/base.uc; cp /tmp/active.nft $RUN/fw4.d/20-tproxy.nft
+			[ -e /tmp/was-closed ] && ! nft list chain inet breakfree_guard strict | grep -q drop && [ ! -e $RUN/guard-changing ] || ok=1
+			report "strict: the gate does not stay closed when a table is loaded during a guard run$unsure" $ok "$(ls /tmp/was-closed 2>&1)"
+		done
+	fi
+
 	# DNS: a proxied name must not reach the plain upstream, also while the core restarts
 	: > /tmp/wandns.log
 	(
@@ -1010,12 +1024,12 @@ part_failures() {
 	normal_run
 
 	# A run that is killed between two files of a config: the next run finishes it, files are never mixed
-	cp /usr/share/breakfree/generate.uc /tmp/generate.real
-	sed -i 's|^\tfor (let s in steps) {$|&\n\t\tif (++global.killed == 3) { system("touch /tmp/was-killed"); exit(9); }|; s|^function run_steps|global.killed = 0;\n&|' /usr/share/breakfree/generate.uc
+	cp /usr/share/breakfree/base.uc /tmp/base.real
+	sed -i 's|^\tfor (let s in steps) {$|&\n\t\tif (++global.killed == 3) { system("touch /tmp/was-killed"); exit(9); }|; s|^function run_steps|global.killed = 0;\n&|' /usr/share/breakfree/base.uc
 	rm -f /tmp/was-killed; ok=0
 	uci add_list breakfree.r_prot.entry=domain:journal.test; uci add_list breakfree.r_prot.entry=198.18.77.0/24; commit
 	/etc/init.d/breakfree reload >/dev/null 2>&1
-	cp /tmp/generate.real /usr/share/breakfree/generate.uc
+	cp /tmp/base.real /usr/share/breakfree/base.uc
 	[ -e /tmp/was-killed ] && [ -e /etc/breakfree/.journal.json ] || { ok=1; echo "the run was not interrupted" >> /tmp/bf.err; }
 	ucode /usr/share/breakfree/generate.uc --guard-only --no-signal --boot --strict-engaged >/dev/null 2>&1
 	grep -qx journal.test /etc/breakfree/blocked-names.txt && grep -q 198.18.77.0 /etc/breakfree/protected-cidrs.json &&
@@ -1035,6 +1049,7 @@ part_failures() {
 	bf start; wait_core; wait_gate; ms 500
 
 	# A run killed after it has loaded a weaker guard, then a refused config and a stop
+	cp /usr/share/breakfree/generate.uc /tmp/generate.real
 	sed -i 's|^function commit_files() {$|&\n\tsystem("touch /tmp/was-killed"); exit(9);|' /usr/share/breakfree/generate.uc
 	rm -f /tmp/was-killed; ok=0
 	uci del_list breakfree.r_prot.entry=192.0.2.0/24; commit; /etc/init.d/breakfree reload >/dev/null 2>&1

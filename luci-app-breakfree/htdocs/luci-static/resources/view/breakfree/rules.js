@@ -139,6 +139,7 @@ return view.extend({
 		};
 
 		const pendingBar = bf.createPendingBar(uci, {
+			status: stData,
 			feedbackEl,
 			onApplied: (st) => {
 				if (st) stData = st;

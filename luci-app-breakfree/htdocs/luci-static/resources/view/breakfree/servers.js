@@ -274,6 +274,7 @@ return view.extend({
 		const clientsListEl = E('div', { 'class': 'bf-list' });
 
 		const pendingBar = bf.createPendingBar(uci, {
+			status: stData,
 			feedbackEl,
 			onApplied: (st) => {
 				if (st) refreshLiveMaps(st);

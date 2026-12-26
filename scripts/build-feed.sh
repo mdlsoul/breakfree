@@ -556,27 +556,41 @@ cat > "$OUT_DIR/packages.html" <<HTML
 <p>Signed APK (OpenWrt 25.12+) and opkg (OpenWrt 23.05 / 24.10) repositories for <strong>breakfree</strong>, <code>xray-core</code> ${XRAY_NUM}, <code>sing-box</code> ${SINGBOX_NUM} with <code>with_naive_outbound</code>, <code>nfqws2</code> (<code>zapret2</code>) ${ZAPRET2_NUM}, and <code>breakfree-awg</code> ${AWG_VER} (AmneziaWG). The <a href="index.html#install">installer</a> sets everything up by itself, the commands below are for manual setup.</p>
 <p>Public keys: <a href="breakfree.pem">breakfree.pem</a> (apk), <a href="breakfree.usign.pub">breakfree.usign.pub</a> (opkg).</p>
 <h2>Manual setup: OpenWrt 25.12+ (apk)</h2>
-<pre><code>case "\$(apk --print-arch)" in
-  aarch64_*) ISA=arm64 ;; x86_64) ISA=amd64 ;; arm_cortex-a7_*|arm_cortex-a9_*|arm_cortex-a15_*) ISA=armv7 ;;
-  mipsel_24kc) ISA=mipsle ;; riscv64_*) ISA=riscv64 ;;
+<pre><code>(
+set -e
+ARCH=\$(sed -n '/^[a-z0-9]/{p;q;}' /etc/apk/arch 2&gt;/dev/null || true)
+[ -n "\$ARCH" ] || ARCH=\$(apk --print-arch)
+ISA=
+case "\$ARCH" in
+  aarch64_be*) ;; aarch64|aarch64_*) ISA=arm64 ;; x86_64) ISA=amd64 ;;
+  armv7|arm_cortex-a7_*|arm_cortex-a9_*|arm_cortex-a15_*) ISA=armv7 ;;
+  mipsel_24kc) ISA=mipsle ;; riscv64|riscv64_*) ISA=riscv64 ;;
 esac
+[ -n "\${ISA:-}" ] || { echo "unsupported architecture: \$ARCH"; exit 1; }
 wget -qO /etc/apk/keys/breakfree.pem "${DISP_URL}/breakfree.pem"
 echo "${DISP_URL}/packages/\${ISA}/packages.adb" &gt; /etc/apk/repositories.d/breakfree.list
 apk update
-apk add breakfree luci-app-breakfree xray-core</code></pre>
+apk add breakfree luci-app-breakfree xray-core
+)</code></pre>
 <h2>Manual setup: OpenWrt 23.05 / 24.10 (opkg)</h2>
-<pre><code>ARCH=\$(opkg print-architecture | awk '\$1=="arch" &amp;&amp; \$2!="all" &amp;&amp; \$2!="noarch" {if(\$3+0&gt;=p){p=\$3+0;a=\$2}} END{print a}')
+<pre><code>(
+set -e
+ARCH=\$(opkg print-architecture | awk '\$1=="arch" &amp;&amp; \$2!="all" &amp;&amp; \$2!="noarch" {if(\$3+0&gt;=p){p=\$3+0;a=\$2}} END{print a}')
+ISA=
 case "\$ARCH" in
-  aarch64_*) ISA=arm64 ;; x86_64) ISA=amd64 ;; arm_cortex-a7_*|arm_cortex-a9_*|arm_cortex-a15_*) ISA=armv7 ;;
-  mipsel_24kc) ISA=mipsle ;; riscv64_*) ISA=riscv64 ;;
+  aarch64_be*) ;; aarch64|aarch64_*) ISA=arm64 ;; x86_64) ISA=amd64 ;;
+  armv7|arm_cortex-a7_*|arm_cortex-a9_*|arm_cortex-a15_*) ISA=armv7 ;;
+  mipsel_24kc) ISA=mipsle ;; riscv64|riscv64_*) ISA=riscv64 ;;
 esac
+[ -n "\${ISA:-}" ] || { echo "unsupported architecture: \$ARCH"; exit 1; }
 wget -qO /tmp/breakfree.pub "${DISP_URL}/breakfree.usign.pub"
 mkdir -p /etc/breakfree
 usign -F -p /tmp/breakfree.pub &gt; /etc/breakfree/feed-keyid
 mv /tmp/breakfree.pub "/etc/opkg/keys/\$(usign -F -p /tmp/breakfree.pub)"
 echo "src/gz breakfree ${DISP_URL}/opkg/\${ISA}" &gt;&gt; /etc/opkg/customfeeds.conf
 opkg update
-opkg install breakfree luci-app-breakfree xray-core</code></pre>
+opkg install breakfree luci-app-breakfree xray-core
+)</code></pre>
 <h2>Upgrade later</h2>
 <pre><code># OpenWrt 25.12+ (apk)
 apk update &amp;&amp; apk upgrade breakfree luci-app-breakfree

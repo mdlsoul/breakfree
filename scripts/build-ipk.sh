@@ -73,7 +73,8 @@ pack_ipk() {
 	echo "build-ipk.sh: $out_ipk"
 }
 
-BF_STAGE=$(find "$SDK_DIR/build_dir" -path '*/breakfree*/.pkgdir/breakfree' -type d | head -n 1)
+# With the version: a cached SDK still has the tree of the release before
+BF_STAGE=$(find "$SDK_DIR/build_dir" -path "*/breakfree-$PKG_VER/.pkgdir/breakfree" -type d | head -n 1)
 [ -d "$BF_STAGE" ] || die "breakfree .pkgdir not found under $SDK_DIR/build_dir"
 
 cat > "$WORK/bf.postinst" <<'EOF'

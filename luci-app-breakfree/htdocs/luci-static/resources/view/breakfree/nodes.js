@@ -233,6 +233,7 @@ return view.extend({
 		const bodySlot = E('div');
 
 		const pendingBar = bf.createPendingBar(uci, {
+			status: stData,
 			feedbackEl,
 			onApplied: (st) => {
 				if (st) stData = st;
@@ -2459,13 +2460,12 @@ return view.extend({
 							if (run.cancel || batchState !== run) return;
 							if (!st || !st.ok)
 								throw new Error(st?.error || _('Batch test failed.'));
-							const resMap = st.results || {};
-							for (const [ tid, res ] of Object.entries(resMap)) {
-								if (applied.has(tid)) continue;
+							const fresh = Object.fromEntries(Object.entries(st.results || {}).filter(([ tid ]) => !applied.has(tid)));
+							bf.setNodeLatencies(fresh, testMethod);
+							for (const [ tid, res ] of Object.entries(fresh)) {
 								applied.add(tid);
 								if (!latencyCache[tid]) latencyCache[tid] = {};
 								latencyCache[tid][testMethod] = { loading: false, res, ts: Date.now() };
-								bf.setNodeLatency(tid, res, testMethod);
 								updateLatencySlot(tid);
 							}
 							run.done = st.done || applied.size;

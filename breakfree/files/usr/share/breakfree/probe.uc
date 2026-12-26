@@ -9,6 +9,7 @@ import * as fs from 'fs';
 const LIB = getenv('BREAKFREE_LIB') || '/usr/share/breakfree';
 const RUN = getenv('BREAKFREE_RUN') || '/var/run/breakfree';
 const PID = fs.readlink('/proc/self') || `${time()}`;
+const load = loadfile(`${LIB}/load.uc`)();
 
 function run_sh(cmd) {
 	let p = fs.popen(`${cmd} 2>&1`, 'r');
@@ -26,6 +27,19 @@ function write_secret_file(path, content) {
 	ok = fd.close() && ok;
 	if (ok) fs.chmod(path, 0o600);
 	return ok;
+}
+
+// What cancel_bg_job() stops and removes if the worker does not get to it: { pid_path, cfg_path, err_path, work_dir, awg }.
+// Called before the first of these files is written, because the worker can be killed at any moment.
+function track_child(child_path, info) {
+	if (!child_path) return;
+	if (!info) {
+		fs.unlink(child_path);
+		return;
+	}
+	let tmp = `${child_path}.tmp`;
+	if (write_secret_file(tmp, sprintf('%.J\n', info))) fs.rename(tmp, child_path);
+	else fs.unlink(tmp);
 }
 
 // TCP connect timing without ucode-mod-socket. Prints "OK <ms>" or "ERR <reason>".
@@ -334,9 +348,10 @@ function build_geo_curl_script(socks_port, qdir, want_v6) {
 	}`;
 }
 
-function run_parallel_geo_curls(socks_port, st_mod, want_v6) {
-	let dir = `/tmp/breakfree-probe-${PID}-${time()}`;
+function run_parallel_geo_curls(socks_port, st_mod, want_v6, on_dir) {
+	let dir = `/tmp/bf-probe-${PID}-${time()}`;
 	fs.mkdir(dir, 0o700);
+	if (on_dir) on_dir(dir);
 	let qdir = st_mod.shell_quote(dir);
 	let script = build_geo_curl_script(socks_port, qdir, want_v6);
 
@@ -416,7 +431,8 @@ function probe_egress(target, opts, st_mod) {
 		else {
 			if (run_sh('command -v curl').code != 0)
 				return { ok: false, target: 'direct', error: 'curl is not installed' };
-			raw = run_parallel_geo_curls(null, st_mod, want_v6);
+			raw = run_parallel_geo_curls(null, st_mod, want_v6, (work_dir) => track_child(opts.child_path, { work_dir }));
+			track_child(opts.child_path, null);
 		}
 		let cf = filter_ip_family(parse_cloudflare(raw.cf_txt), false);
 		let mm = filter_ip_family(parse_maxmind(raw.geo_txt, raw.geo_src), false);
@@ -503,7 +519,12 @@ function probe_egress(target, opts, st_mod) {
 	for (let n in (cfg.nodes || []))
 		if (n.enabled == '1')
 			node_map[n.id] = n;
-	let tunnels = st_mod.awg.open_for(mock_dir ? [] : [ node ], node_map, listen, st_mod.processes());
+	let awg = null;
+	let cancelled = () => opts.cancel_path != null && fs.stat(opts.cancel_path) != null;
+	let tunnels = st_mod.awg.open_for(mock_dir ? [] : [ node ], node_map, listen, st_mod.processes(), {
+		cancelled,
+		on_start: (base) => { awg = base; track_child(opts.child_path, { awg }); }
+	});
 	let tunnel_error = tunnels.error(node);
 	if (tunnel_error) {
 		tunnels.stop();
@@ -526,6 +547,8 @@ function probe_egress(target, opts, st_mod) {
 	fs.mkdir(RUN, 0o755);
 	let cfg_path = `${RUN}/.probe-${PID}-${time()}.json`;
 	let err_path = `${RUN}/.probe-${PID}-${time()}.err`;
+	let child = { pid_path: replace(cfg_path, /json$/, 'pid'), cfg_path, err_path, awg };
+	track_child(opts.child_path, child);
 	write_secret_file(cfg_path, sprintf('%.J\n', pg.config));
 
 	// Offline mock mode: validate generated ephemeral config with core check, then parse mock_dir
@@ -583,32 +606,36 @@ function probe_egress(target, opts, st_mod) {
 
 	// Launch temporary single-node proxy core with bounded Go memory & Xray asset dir
 	let asset_dir = cfg.globals?.v2ray_asset_dir || '/usr/share/v2ray';
+	// The engine writes its own PID before it starts, so there is never one that a cancel cannot find
+	let launch = `sh -c 'echo $$ > "$1" && shift && exec "$@"' -- ${st_mod.shell_quote(child.pid_path)} ${st_mod.shell_quote(pg.bin)} run`;
 	let launch_cmd = (pg.core == 'xray')
-		? `XRAY_LOCATION_ASSET=${st_mod.shell_quote(asset_dir)} GOMEMLIMIT=48MiB GOGC=25 ${st_mod.shell_quote(pg.bin)} run -config ${st_mod.shell_quote(cfg_path)}`
-		: `GOMEMLIMIT=48MiB GOGC=25 ${st_mod.shell_quote(pg.bin)} run -c ${st_mod.shell_quote(cfg_path)}`;
-	let spawn = run_sh(`(${launch_cmd} </dev/null >/dev/null 2>${st_mod.shell_quote(err_path)} & echo $!)`);
-	let child_pid = trim(spawn.out);
+		? `XRAY_LOCATION_ASSET=${st_mod.shell_quote(asset_dir)} GOMEMLIMIT=48MiB GOGC=25 ${launch} -config ${st_mod.shell_quote(cfg_path)}`
+		: `GOMEMLIMIT=48MiB GOGC=25 ${launch} -c ${st_mod.shell_quote(cfg_path)}`;
+	run_sh(`(${launch_cmd} </dev/null >/dev/null 2>${st_mod.shell_quote(err_path)} &)`);
 
 	let cleanup = () => {
+		let child_pid = trim(fs.readfile(child.pid_path) || '');
 		if (match(child_pid, /^[0-9]+$/)) {
 			run_sh(`kill ${child_pid} 2>/dev/null || true`);
-			system('sleep 0.1 2>/dev/null || true');
+			sleep(100);
 			run_sh(`kill -9 ${child_pid} 2>/dev/null || true`);
 		}
-		fs.unlink(cfg_path);
-		fs.unlink(err_path);
+		for (let f in [ cfg_path, err_path, child.pid_path ]) fs.unlink(f);
+		track_child(opts.child_path, null);
 	};
 
-	// Wait up to 2.5s for local SOCKS5 port to open (via /proc/net/tcp, BusyBox nc -z unsafe)
+	// Wait up to 10 s for local SOCKS5 port to open (via /proc/net/tcp, BusyBox nc -z unsafe)
 	let ready = false;
-	for (let i = 0; i < 25; i++) {
+	for (let i = 0; i < 100; i++) {
 		if (tcp_port_in_use(socks_port)) {
 			ready = true;
 			break;
 		}
-		if (!match(child_pid, /^[0-9]+$/) || !fs.stat(`/proc/${child_pid}`))
+		let child_pid = trim(fs.readfile(child.pid_path) || '');
+		// The PID file appears a moment after the start
+		if (cancelled() || (i > 4 && (!match(child_pid, /^[0-9]+$/) || !fs.stat(`/proc/${child_pid}`))))
 			break;
-		system('sleep 0.1 2>/dev/null || sleep 1');
+		sleep(100);
 	}
 
 	if (!ready) {
@@ -628,7 +655,7 @@ function probe_egress(target, opts, st_mod) {
 		};
 	}
 
-	let raw = run_parallel_geo_curls(socks_port, st_mod, want_v6);
+	let raw = run_parallel_geo_curls(socks_port, st_mod, want_v6, (work_dir) => track_child(opts.child_path, { ...child, work_dir }));
 	tunnels.stop();
 	cleanup();
 
@@ -669,12 +696,14 @@ function run_with_socks(node, node_map, cfg, listen, caps, socks_port, st_mod, c
 	let pid_path = `${RUN}/.probe-${tag}.pid`;
 	let err_path = `${RUN}/.probe-${tag}.err`;
 	fs.mkdir(RUN, 0o755);
+	if (opts.child_path)
+		track_child(opts.child_path, { ...(st_mod.read_json(opts.child_path) || {}), core_pid_path: pid_path, pid_path, cfg_path, err_path });
 	write_secret_file(cfg_path, sprintf('%.J\n', pg.config));
 
 	let sanitize_err = (raw, fallback_msg) => {
 		if (type(raw) != 'string' || trim(raw) == '') return fallback_msg;
 		try {
-			let red = loadfile(`${LIB}/redact.uc`)();
+			let red = load('redact');
 			let extra = [];
 			if (type(opts.extra_secrets) == 'array')
 				for (let x in opts.extra_secrets) if (type(x) == 'string') push(extra, x);
@@ -700,23 +729,11 @@ function run_with_socks(node, node_map, cfg, listen, caps, socks_port, st_mod, c
 					if (cur.pid_path == pid_path) delete cur.pid_path;
 					if (cur.cfg_path == cfg_path) delete cur.cfg_path;
 					if (cur.err_path == err_path) delete cur.err_path;
-					if (length(keys(cur)) == 0) fs.unlink(opts.child_path);
-					else fs.writefile(opts.child_path, sprintf('%.J\n', cur));
+					track_child(opts.child_path, length(keys(cur)) ? cur : null);
 				}
 			} catch (e) {}
 		}
 	};
-
-	if (opts.child_path) {
-		try {
-			let cur = st_mod.read_json(opts.child_path) || {};
-			cur.core_pid_path = pid_path;
-			cur.pid_path = pid_path;
-			cur.cfg_path = cfg_path;
-			cur.err_path = err_path;
-			fs.writefile(opts.child_path, sprintf('%.J\n', cur));
-		} catch (e) {}
-	}
 
 	let asset_dir = cfg.globals.v2ray_asset_dir || '/usr/share/v2ray';
 	let launch = (pg.core == 'xray')
@@ -725,13 +742,13 @@ function run_with_socks(node, node_map, cfg, listen, caps, socks_port, st_mod, c
 	system(launch);
 
 	let ready = false;
-	for (let i = 0; i < 25; i++) {
+	for (let i = 0; i < 100; i++) {
 		let cp = trim(fs.readfile(pid_path) || '');
 		let alive = (match(cp, /^[0-9]+$/) && fs.stat(`/proc/${cp}`) != null);
 		if (tcp_port_in_use(socks_port) && alive) { ready = true; break; }
-		if (i > 1 && !alive) break;
+		if (i > 4 && !alive) break;
 		if (opts.cancel_path && fs.stat(opts.cancel_path)) break;
-		system('sleep 0.1 2>/dev/null || sleep 1');
+		sleep(100);
 	}
 	if (!ready) {
 		let et = trim(fs.readfile(err_path) || '');
@@ -763,7 +780,8 @@ function with_ephemeral_socks(node, st_mod, cb, opts) {
 	if (node?.id && !node_map[node.id])
 		node_map[node.id] = node;
 	let tunnels = st_mod.awg.open_for([ node ], node_map, listen, st_mod.processes(), {
-		cancelled: () => opts.cancel_path != null && fs.stat(opts.cancel_path) != null
+		cancelled: () => opts.cancel_path != null && fs.stat(opts.cancel_path) != null,
+		on_start: (awg) => track_child(opts.child_path, { awg })
 	});
 	let res = tunnels.error(node) ? { ok: false, error: tunnels.error(node) } : run_with_socks(node, node_map, cfg, listen, caps, socks_port, st_mod, cb, opts);
 	tunnels.stop();
@@ -873,7 +891,7 @@ function test_node(target, method, st_mod, opts) {
 			rtt_ms: ok ? rtt : null,
 			error: ok ? null : (code ? `HTTP ${code}` : 'Timeout')
 		};
-	}, { cfg, listen, cancel_path: opts.cancel_path });
+	}, { cfg, listen, cancel_path: opts.cancel_path, child_path: opts.child_path });
 	if (!ep || ep.target == null) {
 		return {
 			ok: false,
@@ -937,14 +955,7 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 	let job_id = opts.job_id || null;
 	let started = opts.started || time();
 
-	let set_child = (info) => {
-		if (!child_path) return;
-		if (!info) {
-			fs.unlink(child_path);
-			return;
-		}
-		write_secret_file(child_path, sprintf('%.J\n', info));
-	};
+	let set_child = (info) => track_child(child_path, info);
 
 	let cfg = st_mod.load_config();
 	let listen = st_mod.dns.detect().direct_dns || { host: '127.0.0.1', port: 53 };
@@ -1112,7 +1123,7 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 		if (c && st_mod.awg.is_awg(via) && !via.awg) {
 			// Its tunnel does not run: start it only for this node
 			if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
-			results[n.id] = test_node(n.id, 'urltest', st_mod, { test_url, cancel_path });
+			results[n.id] = test_node(n.id, 'urltest', st_mod, { test_url, cancel_path, child_path });
 			done++;
 			flush_job('running', null);
 			continue;
@@ -1162,13 +1173,14 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 			let pid_path = `${RUN}/.probe-${tag}.pid`;
 			let err_path = `${RUN}/.probe-${tag}.err`;
 			fs.mkdir(RUN, 0o755);
+			set_child({ pid_path, cfg_path, err_path, work_dir: null });
 			write_secret_file(cfg_path, sprintf('%.J\n', bgen.config));
 
 			let cleanup = () => {
 				let ptxt = trim(fs.readfile(pid_path) || '');
 				if (match(ptxt, /^[0-9]+$/)) {
 					system(`kill ${ptxt} 2>/dev/null || true`);
-					system('sleep 0.05 2>/dev/null || true');
+					sleep(100);
 					system(`kill -9 ${ptxt} 2>/dev/null || true`);
 				}
 				fs.unlink(cfg_path);
@@ -1177,19 +1189,19 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 				set_child(null);
 			};
 
-			set_child({ pid_path, cfg_path, err_path, work_dir: null });
 			let launch = (cname == 'xray')
 				? `XRAY_LOCATION_ASSET=${st_mod.shell_quote(asset_dir)} GOMEMLIMIT=48MiB start-stop-daemon -S -b -m -p ${st_mod.shell_quote(pid_path)} -x ${st_mod.shell_quote(bgen.bin)} -- run -config ${st_mod.shell_quote(cfg_path)} </dev/null >/dev/null 2>${st_mod.shell_quote(err_path)}`
 				: `GOMEMLIMIT=48MiB start-stop-daemon -S -b -m -p ${st_mod.shell_quote(pid_path)} -x ${st_mod.shell_quote(bgen.bin)} -- run -c ${st_mod.shell_quote(cfg_path)} </dev/null >/dev/null 2>${st_mod.shell_quote(err_path)}`;
 			system(launch);
 
 			let ready = false;
-			for (let i = 0; i < 30; i++) {
+			for (let i = 0; i < 100; i++) {
 				if (cancelled()) { cleanup(); flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
 				if (tcp_port_in_use(socks_port)) { ready = true; break; }
 				let cp = trim(fs.readfile(pid_path) || '');
-				if (!match(cp, /^[0-9]+$/) || !fs.stat(`/proc/${cp}`)) break;
-				system('sleep 0.1 2>/dev/null || sleep 1');
+				// The PID file appears a moment after the start
+				if (i > 4 && (!match(cp, /^[0-9]+$/) || !fs.stat(`/proc/${cp}`))) break;
+				sleep(100);
 			}
 
 			if (!ready) {
@@ -1197,7 +1209,7 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 				cleanup();
 				for (let nid in bgen.included) {
 					if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
-					results[nid] = test_node(nid, 'urltest', st_mod, { test_url });
+					results[nid] = test_node(nid, 'urltest', st_mod, { test_url, cancel_path, child_path });
 					done++;
 					flush_job('running', null);
 				}
@@ -1261,13 +1273,16 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 	return { ok: true, done, total, results };
 }
 
-function test_balancer(bal_id, method, st_mod) {
+function test_balancer(bal_id, method, st_mod, opts) {
 	let cfg = st_mod.load_config();
 	let bal = filter(cfg.balancers || [], (b) => b.id == bal_id)[0];
 	if (!bal)
 		return { ok: false, error: 'balancer not found' };
 	let members = (type(bal.member) == 'array') ? bal.member : (bal.member ? [ bal.member ] : []);
-	let batch = batch_test_nodes(members, method || 'urltest', st_mod, { test_url: bal.test_url || 'https://www.gstatic.com/generate_204' });
+	let batch = batch_test_nodes(members, method || 'urltest', st_mod, {
+		test_url: bal.test_url || 'https://www.gstatic.com/generate_204',
+		cancel_path: opts?.cancel_path, child_path: opts?.child_path
+	});
 	let results = [];
 	let healthy = 0;
 	let active_member = null;
@@ -1318,7 +1333,7 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 	let cancel_path = `${RUN}/job-${job_id}.cancel`;
 	let child_path = `${RUN}/job-${job_id}.child.json`;
 	let pid_path = `${RUN}/job-${job_id}.pid`;
-	let st_mod = loadfile(`${LIB}/status.uc`)();
+	let st_mod = load('status');
 	let req = st_mod.read_json(req_path);
 	if (!req) {
 		write_job_state(job_path, { id: job_id, status: 'failed', finished: time(), error: 'missing job request' });
@@ -1328,6 +1343,11 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 	let kind = req.kind;
 	let params = req.params || {};
 	let started = req.started || time();
+	let control = { cancel_path, child_path };
+	let test_done = (res) => {
+		let gone = fs.stat(cancel_path) != null;
+		write_job_state(job_path, { id: job_id, kind, status: gone ? 'cancelled' : 'done', started, finished: time(), result: gone ? null : res, error: (gone || res?.ok) ? null : res?.error });
+	};
 
 	try {
 		if (kind == 'batch_test') {
@@ -1341,38 +1361,36 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 			});
 		}
 		else if (kind == 'update_subscription') {
-			global.BREAKFREE_SUB_LIB = true;
-			let sub = loadfile(`${LIB}/subscribe.uc`)();
+			let sub = load('subscribe');
 			let res = sub.update_subscription(params.id || '', { apply: params.apply !== false, cancel_path, child_path });
-			let is_canc = fs.stat(cancel_path) != null;
+			// A cancel that came after the download is too late: the new nodes are saved
+			let is_canc = !res?.ok && fs.stat(cancel_path) != null;
 			write_job_state(job_path, { id: job_id, kind, status: is_canc ? 'cancelled' : (res?.ok ? 'done' : 'failed'), started, finished: time(), result: is_canc ? null : res, error: is_canc ? null : (res?.ok ? null : (res?.error || 'update failed')) });
 		}
 		else if (kind == 'preview_subscription') {
-			global.BREAKFREE_SUB_LIB = true;
-			let sub = loadfile(`${LIB}/subscribe.uc`)();
+			let sub = load('subscribe');
 			let res = sub.preview_subscription(params.id || '', params.draft || {}, { force_fetch: params.force_fetch === true, cancel_path, child_path });
 			let is_canc = fs.stat(cancel_path) != null;
 			write_job_state(job_path, { id: job_id, kind, status: is_canc ? 'cancelled' : (res?.ok ? 'done' : 'failed'), started, finished: time(), result: is_canc ? null : res, error: is_canc ? null : (res?.ok ? null : (res?.error || 'preview failed')) });
 		}
 		else if (kind == 'probe_node') {
-			let res = probe_egress(params.node || '', { region: params.region === true }, st_mod);
-			write_job_state(job_path, { id: job_id, kind, status: 'done', started, finished: time(), result: res, error: res?.ok ? null : res?.error });
+			test_done(probe_egress(params.node || '', { region: params.region === true, ...control }, st_mod));
 		}
 		else if (kind == 'geodata_update') {
-			global.BREAKFREE_GEO_LIB = true;
-			let geo = loadfile(`${LIB}/geodata.uc`)();
+			let geo = load('geodata');
 			let res = geo.update_geodata({ apply: params.apply !== false });
 			write_job_state(job_path, { id: job_id, kind, status: res?.ok ? 'done' : 'failed', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'update failed') });
 		}
 		else if (kind == 'update_rule_list') {
-			global.BREAKFREE_LIST_LIB = true;
-			let rl = loadfile(`${LIB}/rulelist.uc`)();
+			let rl = load('rulelist');
 			let res = rl.update_list(params.id || '', { apply: params.apply !== false });
 			write_job_state(job_path, { id: job_id, kind, status: res?.ok ? 'done' : 'failed', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'update failed') });
 		}
+		else if (kind == 'test_node') {
+			test_done(test_node(params.target || '', params.method || 'urltest', st_mod, control));
+		}
 		else if (kind == 'test_balancer') {
-			let res = test_balancer(params.id || '', params.method || 'urltest', st_mod);
-			write_job_state(job_path, { id: job_id, kind, status: 'done', started, finished: time(), result: res, error: res?.ok ? null : res?.error });
+			test_done(test_balancer(params.id || '', params.method || 'urltest', st_mod, control));
 		}
 		else if (kind == 'warp_add') {
 			let state = { id: job_id, kind, status: 'running', started, finished: null, result: null, error: null };
@@ -1398,13 +1416,13 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 			write_job_state(job_path, { id: job_id, kind, status: res?.ok ? 'done' : 'failed', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'DNS update failed') });
 		}
 		else if (kind == 'packages_refresh') {
-			let pkg = loadfile(`${LIB}/packages.uc`)();
+			let pkg = load('packages');
 			let cb = (phase) => write_job_state(job_path, { id: job_id, kind, status: 'running', phase, started, finished: null, result: null, error: null });
 			let res = pkg.refresh_index(st_mod, job_id, cb);
 			write_job_state(job_path, { id: job_id, kind, status: res?.ok ? 'done' : 'failed', phase: 'done', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'Package refresh failed') });
 		}
 		else if (kind == 'packages_apply') {
-			let pkg = loadfile(`${LIB}/packages.uc`)();
+			let pkg = load('packages');
 			let cb = (phase) => write_job_state(job_path, { id: job_id, kind, status: 'running', phase, started, finished: null, result: null, error: null });
 			let res = pkg.apply_component(params.component || '', params.op || '', st_mod, job_id, cb);
 			write_job_state(job_path, { id: job_id, kind, status: res?.ok ? 'done' : 'failed', phase: 'done', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'Package operation failed') });
@@ -1412,7 +1430,7 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 				system('(sleep 1; /etc/init.d/rpcd reload >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &');
 		}
 		else if (kind == 'packages_apply_all') {
-			let pkg = loadfile(`${LIB}/packages.uc`)();
+			let pkg = load('packages');
 			let cb = (phase) => write_job_state(job_path, { id: job_id, kind, status: 'running', phase, started, finished: null, result: null, error: null });
 			let res = pkg.apply_all(st_mod, job_id, cb);
 			write_job_state(job_path, { id: job_id, kind, status: (res?.ok || res?.partial) ? 'done' : 'failed', phase: 'done', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'Stack update failed') });
@@ -1426,7 +1444,7 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 	catch (e) {
 		let err_msg = `${e}`;
 		try {
-			let red = loadfile(`${LIB}/redact.uc`)();
+			let red = load('redact');
 			let cfg = st_mod.load_config();
 			let extra = [];
 			if (type(params?.draft?.url) == 'string') push(extra, params.draft.url);

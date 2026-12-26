@@ -351,7 +351,9 @@ pkg_install_breakfree() {
 
 pkg_arch() {
 	if [ "$PKG_MGR" = "apk" ]; then
-		apk --print-arch 2>/dev/null || true
+		# apk on ARM64 prints a bare "aarch64"; the file has the OpenWrt name, e.g. aarch64_cortex-a53
+		arch_name=$(sed -n '/^[a-z0-9]/{p;q;}' /etc/apk/arch 2>/dev/null || true)
+		if [ -n "$arch_name" ]; then echo "$arch_name"; else apk --print-arch 2>/dev/null || true; fi
 	else
 		opkg print-architecture 2>/dev/null | awk '
 			$1 == "arch" && $2 != "all" && $2 != "noarch" {
@@ -676,18 +678,19 @@ configure_feed_safely() {
 	[ -n "$arch" ] || die "cannot determine OpenWrt $PKG_MGR architecture"
 	feed_isa=""
 	case "$arch" in
-		aarch64_*) feed_isa="arm64" ;;
+		aarch64_be*) ;;
+		aarch64|aarch64_*) feed_isa="arm64" ;;
 		x86_64) feed_isa="amd64" ;;
-		arm_cortex-a7_*|arm_cortex-a15_*|arm_cortex-a9_*) feed_isa="armv7" ;;
+		armv7|arm_cortex-a7_*|arm_cortex-a15_*|arm_cortex-a9_*) feed_isa="armv7" ;;
 		mipsel_24kc) feed_isa="mipsle" ;;
-		riscv64_*) feed_isa="riscv64" ;;
-		*)
-			if [ "$FORCE" -eq 0 ]; then
-				die "architecture '$arch' is not published in the breakfree feed (supported: aarch64_*, x86_64, arm_cortex-a7/a9/a15, mipsel_24kc, riscv64_*). Build from source or use --dir with --core none."
-			fi
-			feed_isa="$arch"
-			;;
+		riscv64|riscv64_*) feed_isa="riscv64" ;;
 	esac
+	if [ -z "$feed_isa" ]; then
+		if [ "$FORCE" -eq 0 ]; then
+			die "architecture '$arch' is not published in the breakfree feed (supported: aarch64, x86_64, arm_cortex-a7/a9/a15 with FPU, mipsel_24kc, riscv64). Build from source or use --dir with --core none."
+		fi
+		feed_isa="$arch"
+	fi
 
 	if [ "$PKG_MGR" = "apk" ]; then
 		mkdir -p /etc/apk/keys /etc/apk/repositories.d
@@ -962,88 +965,82 @@ if [ "$FRESH_INSTALL" -eq 1 ] && command -v uci >/dev/null 2>&1 && [ -f /etc/con
 		cfg_changed=1
 	fi
 	if [ "$PRESET" = "ru" ]; then
-		uci set breakfree.ru_cidr_v4='rule_list'
-		uci set breakfree.ru_cidr_v4.name='RU CIDR (IPv4)'
-		uci set breakfree.ru_cidr_v4.enabled='1'
-		uci set breakfree.ru_cidr_v4.url='https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt'
-		uci set breakfree.ru_cidr_v4.format='ips'
-		uci set breakfree.ru_cidr_v4.auto_update='1'
-		uci set breakfree.ru_cidr_v4.update_interval_hours='24'
-
-		uci set breakfree.ru_cidr_v6='rule_list'
-		uci set breakfree.ru_cidr_v6.name='RU CIDR (IPv6)'
-		uci set breakfree.ru_cidr_v6.enabled='1'
-		uci set breakfree.ru_cidr_v6.url='https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv6-aggregated.txt'
-		uci set breakfree.ru_cidr_v6.format='ips'
-		uci set breakfree.ru_cidr_v6.auto_update='1'
-		uci set breakfree.ru_cidr_v6.update_interval_hours='24'
-
-		uci add_list breakfree.zapret.exclude_list='ru_cidr_v4'
-		uci add_list breakfree.zapret.exclude_list='ru_cidr_v6'
-
-		uci set breakfree.r_ru_direct='rule'
-		uci set breakfree.r_ru_direct.name='RU Direct'
-		uci set breakfree.r_ru_direct.enabled='1'
-		uci set breakfree.r_ru_direct.profile='global_proxy'
-		uci set breakfree.r_ru_direct.order='10'
-		uci set breakfree.r_ru_direct.action='direct'
-		uci set breakfree.r_ru_direct.kill_switch='0'
-		uci set breakfree.r_ru_direct.fakedns='0'
-		uci add_list breakfree.r_ru_direct.entry='domain:ru'
-		uci add_list breakfree.r_ru_direct.entry='domain:xn--p1ai'
-		uci add_list breakfree.r_ru_direct.entry='domain:su'
-		uci add_list breakfree.r_ru_direct.remote_list='ru_cidr_v4'
-		uci add_list breakfree.r_ru_direct.remote_list='ru_cidr_v6'
-
-		# Ready-to-toggle Selective starter rules (disabled until user adds a proxy node)
-		uci set breakfree.r_ai='rule'
-		uci set breakfree.r_ai.name='AI (Claude, OpenAI, Gemini, xAI)'
-		uci set breakfree.r_ai.enabled='0'
-		uci set breakfree.r_ai.profile='selective'
-		uci set breakfree.r_ai.order='10'
-		uci set breakfree.r_ai.action='proxy'
-		uci set breakfree.r_ai.kill_switch='1'
-		uci set breakfree.r_ai.fakedns='1'
-		uci add_list breakfree.r_ai.entry='geosite:anthropic'
-		uci add_list breakfree.r_ai.entry='geosite:openai'
-		uci add_list breakfree.r_ai.entry='geosite:google-gemini'
-		uci add_list breakfree.r_ai.entry='geosite:xai'
-		uci add_list breakfree.r_ai.entry='geosite:perplexity'
-
-		uci set breakfree.r_telegram='rule'
-		uci set breakfree.r_telegram.name='Telegram'
-		uci set breakfree.r_telegram.enabled='0'
-		uci set breakfree.r_telegram.profile='selective'
-		uci set breakfree.r_telegram.order='20'
-		uci set breakfree.r_telegram.action='proxy'
-		uci set breakfree.r_telegram.kill_switch='0'
-		uci set breakfree.r_telegram.fakedns='1'
-		uci add_list breakfree.r_telegram.entry='geosite:telegram'
-		uci add_list breakfree.r_telegram.entry='geoip:telegram'
-
-		uci set breakfree.r_social='rule'
-		uci set breakfree.r_social.name='Social (Instagram, Facebook, X)'
-		uci set breakfree.r_social.enabled='0'
-		uci set breakfree.r_social.profile='selective'
-		uci set breakfree.r_social.order='30'
-		uci set breakfree.r_social.action='proxy'
-		uci set breakfree.r_social.kill_switch='0'
-		uci set breakfree.r_social.fakedns='1'
-		uci add_list breakfree.r_social.entry='geosite:instagram'
-		uci add_list breakfree.r_social.entry='geosite:facebook'
-		uci add_list breakfree.r_social.entry='geosite:twitter'
-
-		uci set breakfree.r_media='rule'
-		uci set breakfree.r_media.name='Media (Netflix, Spotify)'
-		uci set breakfree.r_media.enabled='0'
-		uci set breakfree.r_media.profile='selective'
-		uci set breakfree.r_media.order='40'
-		uci set breakfree.r_media.action='proxy'
-		uci set breakfree.r_media.kill_switch='0'
-		uci set breakfree.r_media.fakedns='1'
-		uci add_list breakfree.r_media.entry='geosite:netflix'
-		uci add_list breakfree.r_media.entry='geosite:spotify'
-
+		# RU lists and direct rule, and Selective starter rules (disabled until the user adds a proxy node)
+		uci batch <<-'EOF'
+			set breakfree.ru_cidr_v4='rule_list'
+			set breakfree.ru_cidr_v4.name='RU CIDR (IPv4)'
+			set breakfree.ru_cidr_v4.enabled='1'
+			set breakfree.ru_cidr_v4.url='https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt'
+			set breakfree.ru_cidr_v4.format='ips'
+			set breakfree.ru_cidr_v4.auto_update='1'
+			set breakfree.ru_cidr_v4.update_interval_hours='24'
+			set breakfree.ru_cidr_v6='rule_list'
+			set breakfree.ru_cidr_v6.name='RU CIDR (IPv6)'
+			set breakfree.ru_cidr_v6.enabled='1'
+			set breakfree.ru_cidr_v6.url='https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv6-aggregated.txt'
+			set breakfree.ru_cidr_v6.format='ips'
+			set breakfree.ru_cidr_v6.auto_update='1'
+			set breakfree.ru_cidr_v6.update_interval_hours='24'
+			add_list breakfree.zapret.exclude_list='ru_cidr_v4'
+			add_list breakfree.zapret.exclude_list='ru_cidr_v6'
+			set breakfree.r_ru_direct='rule'
+			set breakfree.r_ru_direct.name='RU Direct'
+			set breakfree.r_ru_direct.enabled='1'
+			set breakfree.r_ru_direct.profile='global_proxy'
+			set breakfree.r_ru_direct.order='10'
+			set breakfree.r_ru_direct.action='direct'
+			set breakfree.r_ru_direct.kill_switch='0'
+			set breakfree.r_ru_direct.fakedns='0'
+			add_list breakfree.r_ru_direct.entry='domain:ru'
+			add_list breakfree.r_ru_direct.entry='domain:xn--p1ai'
+			add_list breakfree.r_ru_direct.entry='domain:su'
+			add_list breakfree.r_ru_direct.remote_list='ru_cidr_v4'
+			add_list breakfree.r_ru_direct.remote_list='ru_cidr_v6'
+			set breakfree.r_ai='rule'
+			set breakfree.r_ai.name='AI (Claude, OpenAI, Gemini, xAI)'
+			set breakfree.r_ai.enabled='0'
+			set breakfree.r_ai.profile='selective'
+			set breakfree.r_ai.order='10'
+			set breakfree.r_ai.action='proxy'
+			set breakfree.r_ai.kill_switch='1'
+			set breakfree.r_ai.fakedns='1'
+			add_list breakfree.r_ai.entry='geosite:anthropic'
+			add_list breakfree.r_ai.entry='geosite:openai'
+			add_list breakfree.r_ai.entry='geosite:google-gemini'
+			add_list breakfree.r_ai.entry='geosite:xai'
+			add_list breakfree.r_ai.entry='geosite:perplexity'
+			set breakfree.r_telegram='rule'
+			set breakfree.r_telegram.name='Telegram'
+			set breakfree.r_telegram.enabled='0'
+			set breakfree.r_telegram.profile='selective'
+			set breakfree.r_telegram.order='20'
+			set breakfree.r_telegram.action='proxy'
+			set breakfree.r_telegram.kill_switch='0'
+			set breakfree.r_telegram.fakedns='1'
+			add_list breakfree.r_telegram.entry='geosite:telegram'
+			add_list breakfree.r_telegram.entry='geoip:telegram'
+			set breakfree.r_social='rule'
+			set breakfree.r_social.name='Social (Instagram, Facebook, X)'
+			set breakfree.r_social.enabled='0'
+			set breakfree.r_social.profile='selective'
+			set breakfree.r_social.order='30'
+			set breakfree.r_social.action='proxy'
+			set breakfree.r_social.kill_switch='0'
+			set breakfree.r_social.fakedns='1'
+			add_list breakfree.r_social.entry='geosite:instagram'
+			add_list breakfree.r_social.entry='geosite:facebook'
+			add_list breakfree.r_social.entry='geosite:twitter'
+			set breakfree.r_media='rule'
+			set breakfree.r_media.name='Media (Netflix, Spotify)'
+			set breakfree.r_media.enabled='0'
+			set breakfree.r_media.profile='selective'
+			set breakfree.r_media.order='40'
+			set breakfree.r_media.action='proxy'
+			set breakfree.r_media.kill_switch='0'
+			set breakfree.r_media.fakedns='1'
+			add_list breakfree.r_media.entry='geosite:netflix'
+			add_list breakfree.r_media.entry='geosite:spotify'
+		EOF
 		cfg_changed=1
 		say "configured Russia preset (RU CIDR IPv4/IPv6 and starter Selective rules)"
 	fi

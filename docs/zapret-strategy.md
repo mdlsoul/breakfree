@@ -22,6 +22,20 @@ A simple example:
 --lua-desync=multisplit:pos=2,midsld
 ```
 
+## Only for some addresses
+
+Add an IP list under **Routing > Lists**, then add `--ipset=list:ID` to a profile of your strategy. The list IDs are shown under the **nfqws2 arguments** field.
+
+```
+# TCP 443, only for addresses from the list
+--filter-tcp=443
+--ipset=list:my_list
+--payload=known,unknown
+--lua-desync=multisplit:pos=2
+```
+
+The profile follows the list when it is updated. While the list is empty or off, it matches nothing.
+
 ## If a strategy does not work
 
 | Reason | What to do |

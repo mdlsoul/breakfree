@@ -33,6 +33,8 @@ const SUBS_LOCK_DIR = '/var/lock/breakfree-subs.lock.d';
 const MAINT_MARKER = `${RUN}/pkg-maintenance`;
 const UCI_CFG = '/etc/config/breakfree';
 const PID = fs.readlink('/proc/self') || `${time()}`;
+const load = loadfile(`${LIB}/load.uc`)();
+const base = load('base');
 
 function sq(s) {
 	return "'" + replace(sprintf('%s', s ?? ''), "'", "'\\''") + "'";
@@ -106,7 +108,7 @@ function subs_dir_sha256() {
 
 function acquire_dir_lock(ldir) {
 	if (!fs.stat('/var/lock')) fs.mkdir('/var/lock', 0o755);
-	for (let i = 0; i < 40; i++) {
+	for (let i = 0; i < 100; i++) { // 10 s
 		if (fs.mkdir(ldir, 0o700)) {
 			fs.writefile(`${ldir}/pid`, `${PID}\n`);
 			return true;
@@ -118,7 +120,7 @@ function acquire_dir_lock(ldir) {
 			fs.rmdir(ldir);
 			continue;
 		}
-		system('sleep 0.1 2>/dev/null || sleep 1');
+		sleep(100);
 	}
 	return false;
 }
@@ -360,7 +362,11 @@ function select_target_path(state_obj) {
 	return null;
 }
 
+let _summary = {};
+
 function summary() {
+	let stamp = base.files_stamp([ UCI_CFG, `${RB_DIR}/` ]);
+	if (stamp && _summary.stamp == stamp) return _summary.res;
 	let st = read_json_file(STATE_FILE) || { gen: 0, state: 'steady' };
 	let notice = read_json_file(NOTICE_FILE);
 	let target_path = select_target_path(st);
@@ -370,7 +376,7 @@ function summary() {
 	let downgrades_strict = false;
 	if (available)
 		downgrades_strict = config_has_strict_ks(UCI_CFG) && !config_has_strict_ks(target_path);
-	return {
+	let res = {
 		gen: +(st.gen || 0),
 		state: st.state || 'steady',
 		available,
@@ -380,6 +386,8 @@ function summary() {
 		trigger: st.trigger || null,
 		notice: notice || null
 	};
+	_summary = { stamp, res };
+	return res;
 }
 
 function dismiss_notice(id) {
@@ -389,18 +397,6 @@ function dismiss_notice(id) {
 		return { ok: true, unchanged: true };
 	fs.unlink(NOTICE_FILE);
 	return { ok: true };
-}
-
-function tproxy_listening(port) {
-	let hex_p = sprintf('%04X', +(port || 12345));
-	for (let p in [ '/proc/net/tcp', '/proc/net/tcp6' ]) {
-		let txt = fs.readfile(p) || '';
-		for (let line in split(txt, '\n')) {
-			if (index(line, `:${hex_p} `) >= 0 && index(line, ' 0A ') >= 0)
-				return true;
-		}
-	}
-	return false;
 }
 
 function read_crashes_since(since_ts) {
@@ -418,11 +414,11 @@ function read_crashes_since(since_ts) {
 	return out;
 }
 
-function redact_detail(msg, st_mod) {
+function redact_detail(msg) {
 	if (!msg || msg == '') return '';
 	try {
-		let red = loadfile(`${LIB}/redact.uc`)();
-		let cfg = st_mod.load_config();
+		let red = load('redact');
+		let cfg = load('status').load_config();
 		return substr(red.redact_text(msg, red.collect_config_secrets(cfg, `${RUN}/bridge.secret`)), 0, 200);
 	}
 	catch (e) {
@@ -852,8 +848,15 @@ function perform_restore(opts) {
 	return out;
 }
 
+// Asked every second, so without loading the whole configuration
+function is_healthy(cur, with_bridge) {
+	return base.engine_pid(`${RUN}/core.json`) != null &&
+		base.tcp_listening(cur.get('breakfree', 'main', 'tproxy_port')) &&
+		base.has_nft_table('breakfree') &&
+		(!with_bridge || !fs.stat(`${RUN}/bridge.json`) || base.engine_pid(`${RUN}/bridge.json`) != null);
+}
+
 function handle_watch(gen) {
-	let st_mod = loadfile(`${LIB}/status.uc`)();
 	// Record live watcher PID so handle_begin() can detect orphaned pending state
 	if (acquire_lock()) {
 		try {
@@ -870,7 +873,7 @@ function handle_watch(gen) {
 	let maint_waited = 0;
 
 	for (let tick = 0; tick < 32; tick++) {
-		system('sleep 1');
+		sleep(1000);
 		// Pause verification during package maintenance instead of abandoning pending state
 		if (is_maint_live()) {
 			if (maint_waited < 180) {
@@ -887,17 +890,12 @@ function handle_watch(gen) {
 		if (!st || +(st.gen || 0) != gen || st.state != 'pending')
 			return 0;
 
-		let cfg = st_mod.load_config();
-		if (cfg.globals.enabled != '1')
+		let cur = uci.cursor();
+		if ((cur.get('breakfree', 'main', 'enabled') ?? '1') != '1')
 			return 0;
 
 		let crashes = read_crashes_since((st.applied_at || started) - 1);
-		let proc = st_mod.processes();
-		let bridge_req = fs.stat(`${RUN}/bridge.json`) != null;
-		let healthy = proc.core &&
-			tproxy_listening(cfg.globals.tproxy_port || 12345) &&
-			st_mod.has_nft_table('breakfree') &&
-			(!bridge_req || proc.bridge);
+		let healthy = is_healthy(cur, true);
 
 		if (healthy && length(crashes) == prev_crash_count)
 			healthy_streak++;
@@ -947,7 +945,7 @@ function handle_watch(gen) {
 			let last_c = crashes[length(crashes) - 1];
 			let role_lbl = (last_c.role == 'bridge') ? 'Engine bridge' : 'Proxy core';
 			let reason = `${role_lbl} exited unexpectedly (code ${last_c.rc}) right after applying changes.`;
-			let detail = redact_detail(last_c.msg, st_mod);
+			let detail = redact_detail(last_c.msg);
 
 			let verdict_action = 'none';
 			if (acquire_lock()) {
@@ -1008,10 +1006,7 @@ function handle_watch(gen) {
 		if (st2 && +(st2.gen || 0) == gen && st2.state == 'pending' &&
 			cur_sha == st2.config_sha && cur_subs == (st2.subs_sha || '')) {
 			let crashes = read_crashes_since((st2.applied_at || started) - 1);
-			let cfg = st_mod.load_config();
-			let proc = st_mod.processes();
-			let healthy = proc.core && tproxy_listening(cfg.globals.tproxy_port || 12345) && st_mod.has_nft_table('breakfree');
-			if (healthy && length(crashes) == 1) {
+			if (is_healthy(uci.cursor(), false) && length(crashes) == 1) {
 				let prev_good_subs = st2.good_subs_sha || '';
 				let rotated = false;
 				let rot_ok = true;
@@ -1033,7 +1028,7 @@ function handle_watch(gen) {
 						kind: 'crash_warning',
 						time: time(),
 						reason: 'Proxy core restarted once during startup, then recovered.',
-						detail: redact_detail(crashes[0].msg, st_mod)
+						detail: redact_detail(crashes[0].msg)
 					});
 				}
 			}

@@ -1,49 +1,67 @@
-# breakfree for OpenWrt
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/readme-hero-light.svg">
+  <img alt="breakfree for OpenWrt" src="docs/images/readme-hero-light.svg">
+</picture>
 
-English | [Русский](README.ru.md)
+[![Release](https://img.shields.io/github/v/release/mdlsoul/breakfree?color=238636)](https://github.com/mdlsoul/breakfree/releases/latest)
+[![OpenWrt](https://img.shields.io/badge/OpenWrt-23.05%20%7C%2024.10%20%7C%2025.12%2B-0969da)](https://openwrt.org/)
+[![Stack](https://img.shields.io/badge/stack-ucode%20%2B%20fw4%20%28zero%20Lua%29-6e40c9)](docs/ARCHITECTURE.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-57606a)](LICENSE)
 
-Traffic routing on your router. Every site and device can have its own path: a proxy or a direct connection. It covers every device at home at once.
+English | [Русский](README.ru.md) | [Documentation](https://mdlsoul.github.io/breakfree/) | [Architecture](docs/ARCHITECTURE.md)
 
-**[Documentation](https://mdlsoul.github.io/breakfree/)**
+Traffic routing on an OpenWrt router. Every site, list, or device on your network can take its own path: through a proxy, direct, or through built-in Zapret2.
 
-![ChatGPT goes through the proxy server, Zapret2 processes direct connections, other sites directly](docs/images/en/routes.svg)
+Supports **xray**, **sing-box**, **AmneziaWG**, **Cloudflare WARP**, and **Zapret2**. Runs on `ucode` and `fw4`/nftables with zero Lua and no VPN apps on client devices.
 
 ## Install
 
-Connect to the router over SSH and run:
+- **OpenWrt:** 23.05, 24.10, or 25.12+ (`opkg` / `apk`) with LuCI
+- **Resources:** 192 MB+ RAM, from 31 MB free for `xray` (47 MB `sing-box`, 61 MB both)
+- **Architectures:** `aarch64`, `x86_64`, `armv7`, `mipsel_24kc`, `riscv64`
+
+Run over SSH as `root`:
 
 ```sh
 wget -qO- https://mdlsoul.github.io/breakfree/install.sh | sh -s -- --core xray --setup-dns --with-nfqws2
 ```
 
-Then open **Services > breakfree** in LuCI. [Install and set up, step by step with pictures](docs/getting-started.md)
+Then open **Services > breakfree** in LuCI. Traffic stays direct until you add a proxy rule.
 
-Official addresses: this repository and the website [mdlsoul.github.io/breakfree](https://mdlsoul.github.io/breakfree/). There are no other pages or channels.
+Common installer flags ([full list](docs/advanced-install.md)):
 
-- OpenWrt 23.05, 24.10 or 25.12+, at least 192 MB of RAM, about 30 MB of storage ([why so much](docs/faq.md#why-does-breakfree-take-about-30-mb)).
-- breakfree supports [AmneziaWG](docs/amneziawg.md), [Cloudflare WARP](docs/recipe-warp.md), WireGuard, VLESS, Hysteria2, Trojan, VMess, Shadowsocks, TUIC, NaiveProxy and AnyTLS.
+| Flag | Effect |
+| --- | --- |
+| `--core xray \| sing-box \| both` | Proxy core to install |
+| `--setup-dns` | Set up `dnscrypt-proxy2` with `dnsmasq` on standard OpenWrt DNS setups |
+| `--with-nfqws2` | Install and enable Zapret2 |
+| `--with-awg` | Install `breakfree-awg` for AmneziaWG and WARP |
+| `--preset ru` | Add RU routing rules, Zapret2 exclusions, and QUIC/WebRTC preset |
+| `--lang ru` | Install Russian LuCI translation |
 
-## What it does
+## Features
 
-- [Rules](docs/rules.md): choose a path for a site, a list of sites or a device.
-- [Balancers](docs/recipe-spare-server.md): if the main server fails, a spare one takes over.
-- [Leak protection](docs/protection.md): if the proxy stops, the chosen sites do not open, so they never see your usual address. Requires the router's secure DNS.
-- [Zapret2](docs/zapret.md): processes the packets of direct connections.
-- [Remote access](docs/servers-and-qr.md): connect to your home network from a phone with a QR code.
+- **Per-site and per-device rules:** route by domain, `geosite:` / `geoip:`, remote lists, ports, or LAN device (MAC/IP). Device rules take priority.
+- **Leak protection:** if the proxy stops, protected sites fail closed via secure DNS and nftables instead of opening with your real IP. Strict mode blocks all forwarded LAN traffic until the proxy is back.
+- **Built-in Zapret2:** processes direct HTTPS, QUIC, and WebRTC connections and automatically excludes proxy server IPs.
+- **Engines and protocols:** `xray-core` (VLESS, XHTTP, Hysteria2, Trojan, VMess, Shadowsocks, WireGuard), `sing-box` (adds NaiveProxy, TUIC, AnyTLS), plus AmneziaWG and Cloudflare WARP.
+- **Subscriptions and balancers:** scheduled updates with filters; failover, lowest-latency, and round-robin groups.
+- **Inbound servers and QR codes:** host Shadowsocks, Hysteria2, VLESS, Trojan, SOCKS5, or HTTP on the router. Proxy protocols other than SOCKS5 and HTTP can be shared via links or QR codes.
+- **Checked before apply:** every change is validated in temp files (`xray`, `sing-box`, `nft`, `fw4`, `dnscrypt-proxy`) before touching live rules.
 
-## Guides
+## Documentation
 
-- [Choosing a path](docs/choose.md): single sites, all traffic, devices, games, a spare server
-- [How it works](docs/how-it-works.md)
-- [Questions and problems](docs/faq.md)
-- [Moving from Passwall2 and other programs](docs/migration.md)
-- [Advanced install](docs/advanced-install.md): all options, manual feed setup, firmware upgrades, building
-- [Architecture](docs/ARCHITECTURE.md) for developers
+Full guides with screenshots: [mdlsoul.github.io/breakfree](https://mdlsoul.github.io/breakfree/).
 
-## Responsibility
+- [Getting started](docs/getting-started.md): install, import nodes, add your first rule
+- [Rules and lists](docs/rules.md): domains, `geosite:` / `geoip:`, remote lists, device rules
+- [Leak protection](docs/protection.md): per-service and strict kill-switch, router DNS setup
+- [Zapret2](docs/zapret.md): presets, exclusions, and custom `nfqws2` arguments
+- [Inbound servers and QR](docs/servers-and-qr.md): connect to the router from phones and laptops
+- [Architecture](docs/ARCHITECTURE.md): traffic flow, nftables marks, staged apply pipeline, file layout
+- [FAQ and troubleshooting](docs/faq.md) · [Updates and uninstall](docs/update.md) · [Security policy](SECURITY.md)
 
-breakfree sets up traffic routing on OpenWrt routers. It comes as is, without warranty. Follow the laws of your country.
+## License
 
-## Licence
-
-MIT, see [LICENSE](LICENSE). Licences of xray-core, sing-box and Zapret2: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Released under the [MIT License](LICENSE). Third-party components (`xray-core`, `sing-box`, Zapret2) keep their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

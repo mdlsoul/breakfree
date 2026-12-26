@@ -78,3 +78,14 @@ Open **Overview > Where will this connection go?**
 3. Look for your rule and node.
 
 Reopen the site on home Wi-Fi. [More options](choose.md#more-options)
+
+## What the Overview page shows
+
+![Connection status and destinations in use](images/en/ui-status.png)
+
+- **Captured traffic** and **Current rate** count everything that passes through the proxy core, including sites it opens directly. ↓ is to your devices, ↑ is from them.
+- **Active devices** sent traffic through the core in the last 5 minutes. Devices behind another router count as one.
+- **Memory** is used by breakfree itself. Below it is the memory the router still has available.
+- **Destinations in use** lists the rules of each server in the order they are checked.
+
+Counters start again when the rules are reloaded. Zapret2 packets are under **Diagnostics > Firewall counters**.

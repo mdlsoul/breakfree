@@ -168,12 +168,12 @@ dns_kill() {
 dns_killed_run() { # a run killed between changing the name lists and telling dnscrypt-proxy about them
 	local rc=0
 	bf start && wait_core || return 1
-	cp /usr/share/breakfree/generate.uc /tmp/generate.real
-	sed -i 's|^\tfor (let s in steps) {$|&\n\t\tif (++global.killed == 2) { system("touch /tmp/was-killed"); exit(9); }|; s|^function run_steps|global.killed = 0;\n&|' /usr/share/breakfree/generate.uc
+	cp /usr/share/breakfree/base.uc /tmp/base.real
+	sed -i 's|^\tfor (let s in steps) {$|&\n\t\tif (++global.killed == 2) { system("touch /tmp/was-killed"); exit(9); }|; s|^function run_steps|global.killed = 0;\n&|' /usr/share/breakfree/base.uc
 	rm -f /tmp/was-killed
 	uci add_list breakfree.r_prot.entry=domain:killedrun.example.org; commit
 	/etc/init.d/breakfree reload >/dev/null 2>&1
-	cp /tmp/generate.real /usr/share/breakfree/generate.uc
+	cp /tmp/base.real /usr/share/breakfree/base.uc
 	[ -e /tmp/was-killed ] && bf reload && wait_core && bf stop &&
 		answer udp "$LAN" ip4 killedrun.example.org 0.0.0.0 || rc=1
 	return $rc

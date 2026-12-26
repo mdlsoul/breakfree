@@ -16,39 +16,28 @@ const NFT_GUARD = '/var/run/breakfree/fw4.d/10-guard.nft';
 const NFT_DST = '/usr/share/nftables.d/chain-pre/dstnat/10-breakfree-guard.nft';
 const NFT_SRV = '/usr/share/nftables.d/chain-pre/input_wan/20-breakfree-server.nft';
 
-global.BREAKFREE_TOML_LIB = true;
-const toml_mod = loadfile(`${LIB}/toml.uc`)();
-global.BREAKFREE_DNS_LIB = true;
-const dns_mod = loadfile(`${LIB}/dns.uc`)();
-const match_mod = loadfile(`${LIB}/match.uc`)();
-const core_mod = loadfile(`${LIB}/core.uc`)();
-const zapret_mod = loadfile(`${LIB}/zapret.uc`)();
-const awg_mod = loadfile(`${LIB}/awg.uc`)();
-const subfilter_mod = loadfile(`${LIB}/subfilter.uc`)();
-global.BREAKFREE_ROLLBACK_LIB = true;
-const rollback_mod = loadfile(`${LIB}/rollback.uc`)();
+const load = loadfile(`${LIB}/load.uc`)();
+const base = load('base');
+const shell_quote = base.shell_quote, read_json = base.read_json, files_stamp = base.files_stamp, has_nft_table = base.has_nft_table, fw4_zone_ifaces = base.fw4_zone_ifaces;
+const toml_mod = load('toml');
+const dns_mod = load('dns');
+const match_mod = load('match');
+const core_mod = load('core');
+const zapret_mod = load('zapret');
+const awg_mod = load('awg');
+const subfilter_mod = load('subfilter');
+const rollback_mod = load('rollback');
 
 function is_on(v) {
 	return v == '1' || v == 'true' || v == 'yes' || v == 'on' || v === true || v === 1;
 }
 
-function shell_quote(s) {
-	return "'" + replace(sprintf('%s', s ?? ''), "'", "'\\''") + "'";
-}
-
-function read_json(path) {
-	let txt = fs.readfile(path);
-	if (txt == null)
-		return null;
-	try {
-		return json(txt);
-	}
-	catch (e) {
-		return null;
-	}
-}
+let _line_counts = {};
 
 function count_lines(path) {
+	let stamp = files_stamp([ path ]);
+	if (stamp && _line_counts[path]?.stamp == stamp)
+		return _line_counts[path].n;
 	let txt = fs.readfile(path);
 	if (txt == null)
 		return null;
@@ -56,6 +45,7 @@ function count_lines(path) {
 	for (let l in split(txt, '\n'))
 		if (trim(l) != '' && substr(trim(l), 0, 1) != '#')
 			n++;
+	_line_counts[path] = { stamp, n };
 	return n;
 }
 
@@ -127,6 +117,34 @@ const DEFAULT_ZAPRET = {
 function canonical_ports(raw) {
 	let s = replace(trim(`${raw ?? ''}`), /[ \t]*([-:])[ \t]*/g, '$1');
 	return replace(replace(s, /[ \t\r\n,;]+/g, ','), /^,|,$/g, '');
+}
+
+// Nodes of a subscription with the verdict of its filter
+let _sub_cache = {};
+
+function cached_sub_nodes(id, comp, spec) {
+	let path = `${SUBS_DIR}/${id}.json`;
+	let stamp = files_stamp([ path ]);
+	if (stamp) stamp += sprintf('%J', spec);
+	let hit = _sub_cache[id];
+	if (stamp && hit?.stamp == stamp)
+		return hit;
+	let raw = read_json(path);
+	let list = (type(raw) == 'array')
+		? map(filter(raw, (n) => type(n) == 'object' && n.id), (node) => ({ node, verdict: comp.test(node) }))
+		: null;
+	hit = { stamp, list, total: list ? length(raw) : 0 };
+	_sub_cache[id] = hit;
+	return hit;
+}
+
+// rpcd runs for months: credentials of a deleted subscription must not stay in its memory
+function forget_subscription(id) {
+	delete _sub_cache[id];
+}
+
+function cached_subscriptions() {
+	return keys(_sub_cache);
 }
 
 function load_config(config_dir) {
@@ -212,8 +230,7 @@ function load_config(config_dir) {
 				if (sm.hwid_state) sub._hwid_state = sm.hwid_state;
 				if (sm.via) sub._via = sm.via;
 			}
-			let cached = read_json(`${SUBS_DIR}/${sub.id}.json`);
-			let comp = subfilter_mod.compile({
+			let spec = {
 				name_match: sub.name_match,
 				include: sub.include,
 				exclude: sub.exclude,
@@ -221,17 +238,19 @@ function load_config(config_dir) {
 				transport: sub.filter_transport,
 				security: sub.filter_security,
 				filter_info_nodes: sub.filter_info_nodes
-			});
+			};
+			let comp = subfilter_mod.compile(spec);
+			let cached = cached_sub_nodes(sub.id, comp, spec);
 			let st_counts = { total: 0, shown: 0, filtered: 0, info_hidden: 0, filter_error: comp.ok ? null : comp.error };
-			if (type(cached) == 'array') {
-				st_counts.total = length(cached);
-				for (let cn in cached) {
-					if (type(cn) != 'object' || !cn.id) continue;
+			if (cached.list) {
+				st_counts.total = cached.total;
+				for (let item in cached.list) {
+					let cn = item.node;
 					if (node_by_id[cn.id]) {
 						st_counts.shown++;
 						continue;
 					}
-					let tr = comp.test(cn);
+					let tr = item.verdict;
 					if (!tr.keep) {
 						if (tr.reason == 'info') st_counts.info_hidden++;
 						else st_counts.filtered++;
@@ -246,6 +265,9 @@ function load_config(config_dir) {
 			}
 			sub._filter_stats = st_counts;
 		}
+
+		for (let id in keys(_sub_cache))
+			if (!sub_exists[id]) delete _sub_cache[id];
 
 		// Resolve dynamic subscription-backed balancers once so core.uc, generate.uc,
 		// diag.uc, probe.uc, and LuCI all see the exact same effective member list.
@@ -335,15 +357,6 @@ function load_config(config_dir) {
 	return { globals, killswitch, zapret, profiles, profile, nodes, balancers, rules, rule_lists, acls, servers, users, subscriptions };
 }
 
-function fw4_zone_ifaces(zone) {
-	let p = fs.popen(`fw4 -q zone ${shell_quote(zone)} 2>/dev/null`, 'r');
-	if (!p)
-		return [];
-	let out = p.read('all') ?? '';
-	p.close();
-	return filter(map(split(out, '\n'), (l) => trim(l)), (l) => l != '');
-}
-
 function proc_uptime_sec(pid) {
 	let up_txt = fs.readfile('/proc/uptime');
 	let stat_txt = fs.readfile(`/proc/${pid}/stat`);
@@ -363,6 +376,17 @@ function proc_uptime_sec(pid) {
 	return diff >= 0 ? diff : 0;
 }
 
+function proc_rss_kb(pid) {
+	let m = match(fs.readfile(`/proc/${pid}/status`) || '', /VmRSS:[ \t]+([0-9]+)/);
+	return m ? +m[1] : 0;
+}
+
+function memory_info(rss_kb) {
+	let mi = fs.readfile('/proc/meminfo') || '';
+	let kb = (name) => +(match(mi, regexp(`${name}:[ \t]+([0-9]+)`))?.[1] || 0);
+	return { rss_kb, available_kb: kb('MemAvailable'), total_kb: kb('MemTotal') };
+}
+
 function processes() {
 	let res = {
 		dnscrypt: false,
@@ -377,7 +401,9 @@ function processes() {
 		bridge_rss_kb: 0,
 		nfqws2: false,
 		awg: {},
-		servers: {}
+		servers: {},
+		names: [], // first words of all command lines, for dns.detect()
+		rss_kb: 0 // everything breakfree starts; dnscrypt-proxy is a service of its own
 	};
 	let entries = fs.lsdir('/proc') || [];
 
@@ -390,11 +416,16 @@ function processes() {
 		let argv = split(raw, '\0');
 		let cmd0 = argv[0] || '';
 		let full = join(' ', argv);
+		push(res.names, cmd0);
 
 		if (match(cmd0, /(^|\/)dnscrypt-proxy$/))
 			res.dnscrypt = true;
 		if (match(cmd0, /(^|\/)nfqws2$/))
 			res.nfqws2 = true;
+		let rss = 0;
+		if (index(full, `${RUN}/`) >= 0 && match(cmd0, /(^|\/)(xray|sing-box|breakfree-awg)$/) || match(cmd0, /(^|\/)nfqws2$/) && index(full, `--qnum=${zapret_mod.QUEUE_NUM} `) >= 0)
+			rss = proc_rss_kb(e);
+		res.rss_kb += rss;
 		if (match(cmd0, /(^|\/)breakfree-awg$/)) {
 			let am = match(full, /\/awg\/([A-Za-z0-9_]+)\.json/);
 			if (am) res.awg[am[1]] = { pid: +e };
@@ -406,28 +437,14 @@ function processes() {
 			res.core_pid = +e;
 			res.core_name = match(cmd0, /sing-box/) ? 'sing-box' : 'xray';
 			res.core_uptime_sec = proc_uptime_sec(+e);
-			let st = fs.readfile(`/proc/${e}/status`) || '';
-			for (let sl in split(st, '\n')) {
-				let rm = match(sl, /^VmRSS:[ \t]+([0-9]+)[ \t]+kB/);
-				if (rm) {
-					res.core_rss_kb = +rm[1];
-					break;
-				}
-			}
+			res.core_rss_kb = rss;
 		}
 
 		if (is_core_bin && index(full, `${RUN}/bridge.json`) >= 0) {
 			res.bridge = true;
 			res.bridge_pid = +e;
 			res.bridge_name = match(cmd0, /sing-box/) ? 'sing-box' : 'xray';
-			let st = fs.readfile(`/proc/${e}/status`) || '';
-			for (let sl in split(st, '\n')) {
-				let rm = match(sl, /^VmRSS:[ \t]+([0-9]+)[ \t]+kB/);
-				if (rm) {
-					res.bridge_rss_kb = +rm[1];
-					break;
-				}
-			}
+			res.bridge_rss_kb = rss;
 		}
 
 		let sm = is_core_bin ? match(full, /\/var\/run\/breakfree\/servers\/([A-Za-z0-9_]+)\.json/) : null;
@@ -442,30 +459,6 @@ function awg_states(proc) {
 	for (let id in proc.awg)
 		res[id] = awg_mod.status(id) ?? { state: 'connecting' };
 	return res;
-}
-
-function has_nft_table(name) {
-	let p = fs.popen(`nft list table inet ${shell_quote(name)} >/dev/null 2>&1; echo $?`, 'r');
-	if (!p)
-		return false;
-	let rc = trim(p.read('all') ?? '1');
-	p.close();
-	return rc == '0';
-}
-
-function has_strict_nft_guard(breakfree_nft) {
-	let cmds = [ 'nft list chain inet breakfree_guard strict 2>/dev/null' ];
-	if (breakfree_nft)
-		push(cmds, 'nft list table inet breakfree 2>/dev/null');
-	for (let cmd in cmds) {
-		let p = fs.popen(cmd, 'r');
-		if (!p) continue;
-		let txt = p.read('all') ?? '';
-		p.close();
-		if (index(txt, 'breakfree: strict killswitch') >= 0)
-			return true;
-	}
-	return false;
 }
 
 function ipv4_to_proc_hex(ip, is_le) {
@@ -632,6 +625,8 @@ function parse_nft_counters_from(sections) {
 		acl_block: { packets: 0, bytes: 0 },
 		tproxy_tcp: { packets: 0, bytes: 0 },
 		tproxy_udp: { packets: 0, bytes: 0 },
+		reply_tcp: { packets: 0, bytes: 0 },
+		reply_udp: { packets: 0, bytes: 0 },
 		zapret_tcp: { packets: 0, bytes: 0 },
 		zapret_udp: { packets: 0, bytes: 0 }
 	};
@@ -645,6 +640,9 @@ function parse_nft_counters_from(sections) {
 		'breakfree: DoT udp': 'dot_udp',
 		'breakfree: strict killswitch': 'strict_killswitch',
 		'breakfree: acl block': 'acl_block',
+		'breakfree: tproxy established tcp': 'tproxy_tcp',
+		'breakfree: tproxy reply tcp': 'reply_tcp',
+		'breakfree: tproxy reply udp': 'reply_udp',
 		'breakfree: tproxy fake v4 tcp': 'tproxy_tcp',
 		'breakfree: tproxy fake v6 tcp': 'tproxy_tcp',
 		'breakfree: tproxy cidr v4 tcp': 'tproxy_tcp',
@@ -689,10 +687,17 @@ function parse_nft_counters_from(sections) {
 	let acl_blocked = out.acl_block.packets;
 
 	out.ok = read_ok;
-	out.tproxy_bytes = out.tproxy_tcp.bytes + out.tproxy_udp.bytes;
-	out.tproxy_packets = out.tproxy_tcp.packets + out.tproxy_udp.packets;
-	out.tproxy_tcp_bytes = out.tproxy_tcp.bytes;
-	out.tproxy_udp_bytes = out.tproxy_udp.bytes;
+	// Devices send the first and later packets through the tproxy rules, the core answers through the reply rules
+	out.tproxy_up_bytes = out.tproxy_tcp.bytes + out.tproxy_udp.bytes;
+	out.tproxy_down_bytes = out.reply_tcp.bytes + out.reply_udp.bytes;
+	out.tproxy_bytes = out.tproxy_up_bytes + out.tproxy_down_bytes;
+	out.tproxy_packets = out.tproxy_tcp.packets + out.tproxy_udp.packets + out.reply_tcp.packets + out.reply_udp.packets;
+	out.tproxy_tcp_bytes = out.tproxy_tcp.bytes + out.reply_tcp.bytes;
+	out.tproxy_udp_bytes = out.tproxy_udp.bytes + out.reply_udp.bytes;
+	// Another table means that all counters started again
+	out.table = match(sections.breakfree || '', /table inet breakfree \{ # handle ([0-9]+)/)?.[1];
+	out.active_devices = (index(sections.devices || '', 'set active_devices') < 0) ? null
+		: length(match(sections.devices, /([0-9a-f]{2}:){5}[0-9a-f]{2}/g) || []);
 	out.zapret_packets = out.zapret_tcp.packets + out.zapret_udp.packets;
 	out.zapret_tcp_packets = out.zapret_tcp.packets;
 	out.zapret_udp_packets = out.zapret_udp.packets;
@@ -706,27 +711,31 @@ function parse_nft_counters_from(sections) {
 	return out;
 }
 
-// Single batched nft snapshot (1 shell fork instead of 6 separate nft calls per poll)
+// Single batched nft snapshot (1 shell fork instead of 6 separate nft calls per poll).
+// -t leaves out the elements of sets, there can be tens of thousands of networks in them
 function nft_snapshot() {
 	let sep_d = '===BF_NFT_DSTNAT===';
 	let sep_b = '===BF_NFT_BREAKFREE===';
 	let sep_z = '===BF_NFT_ZAPRET===';
-	let cmd = `for c in forward acl protected strict; do nft list chain inet breakfree_guard $c 2>/dev/null; done; printf '\\n${sep_d}\\n'; nft list chain inet fw4 dstnat 2>/dev/null; printf '\\n${sep_b}\\n'; nft list table inet breakfree 2>/dev/null; printf '\\n${sep_z}\\n'; nft list table inet breakfree_zapret 2>/dev/null`;
+	let sep_v = '===BF_NFT_DEVICES===';
+	let cmd = `for c in forward acl protected strict; do nft list chain inet breakfree_guard $c 2>/dev/null; done; printf '\\n${sep_d}\\n'; nft list chain inet fw4 dstnat 2>/dev/null; printf '\\n${sep_b}\\n'; nft -t -a list table inet breakfree 2>/dev/null; printf '\\n${sep_z}\\n'; nft -t list table inet breakfree_zapret 2>/dev/null; printf '\\n${sep_v}\\n'; nft list set inet breakfree active_devices 2>/dev/null`;
 	let p = fs.popen(cmd, 'r');
 	let raw = '';
 	if (p) {
 		raw = p.read('all') ?? '';
 		p.close();
 	}
-	let sections = { forward: '', dstnat: '', breakfree: '', zapret: '' };
+	let sections = { forward: '', dstnat: '', breakfree: '', zapret: '', devices: '' };
 	let i_d = index(raw, sep_d);
 	let i_b = index(raw, sep_b);
 	let i_z = index(raw, sep_z);
-	if (i_d >= 0 && i_b > i_d && i_z > i_b) {
+	let i_v = index(raw, sep_v);
+	if (i_d >= 0 && i_b > i_d && i_z > i_b && i_v > i_z) {
 		sections.forward = substr(raw, 0, i_d);
 		sections.dstnat = substr(raw, i_d + length(sep_d), i_b - i_d - length(sep_d));
 		sections.breakfree = substr(raw, i_b + length(sep_b), i_z - i_b - length(sep_b));
-		sections.zapret = substr(raw, i_z + length(sep_z));
+		sections.zapret = substr(raw, i_z + length(sep_z), i_v - i_z - length(sep_z));
+		sections.devices = substr(raw, i_v + length(sep_v));
 	}
 	let has_bf = index(sections.breakfree, 'table inet breakfree') >= 0;
 	let has_zp = index(sections.zapret, 'table inet breakfree_zapret') >= 0;
@@ -744,10 +753,6 @@ function nft_snapshot() {
 		dns_hijack_active,
 		counters: parse_nft_counters_from(sections)
 	};
-}
-
-function nft_counters() {
-	return nft_snapshot().counters;
 }
 
 // Merge /tmp/dhcp.leases and `ip neigh` deduplicated by lowercase MAC.
@@ -933,7 +938,7 @@ function live(opts) {
 	let cfg = opts.cfg || load_config();
 	let proc = processes();
 	let caps = core_mod.detect_cores();
-	let dns_info = dns_mod.detect();
+	let dns_info = dns_mod.detect(proc.names);
 	let toml_info = dns_info.dnscrypt.toml_exists ? toml_mod.inspect_file(TOML) : null;
 	let listen = (dns_info.dnscrypt.listen && toml_info?.listen)
 		? toml_info.listen
@@ -1100,6 +1105,7 @@ function live(opts) {
 			remote_syslog: cfg.globals.remote_syslog_enabled == '1'
 		},
 		counters: snap.counters,
+		memory: memory_info(proc.rss_kb),
 		rollback: rollback_mod.summary(),
 		clock: clock()
 	};
@@ -1107,8 +1113,8 @@ function live(opts) {
 
 return {
 	LIB, DIR, LISTS_DIR, SUBS_DIR, RUN, TOML, NFT_GUARD, NFT_DST, NFT_SRV,
-	is_on, shell_quote, read_json, count_lines, load_config,
-	fw4_zone_ifaces, processes, has_nft_table, has_strict_nft_guard, nft_counters,
+	is_on, shell_quote, read_json, files_stamp, forget_subscription, cached_subscriptions, count_lines, load_config,
+	fw4_zone_ifaces, processes, has_nft_table,
 	lan_devices, resolve_acl_ips, system_interfaces, read_rule_list_entries,
 	clock, dnscrypt_query, live, dns: dns_mod, match: match_mod, toml: toml_mod, core: core_mod, zapret: zapret_mod, awg: awg_mod, subfilter: subfilter_mod, rollback: rollback_mod
 };

@@ -82,7 +82,8 @@ func (s *socksServer) serve(l net.Listener) error {
 	}
 }
 
-func readAddr(r io.Reader) (host string, port uint16, err error) {
+// readAddr returns either an address or a name.
+func readAddr(r io.Reader) (ip netip.Addr, host string, port uint16, err error) {
 	var b [257]byte
 	if _, err = io.ReadFull(r, b[:1]); err != nil {
 		return
@@ -101,17 +102,17 @@ func readAddr(r io.Reader) (host string, port uint16, err error) {
 		n, name = int(b[0]), true
 	}
 	if n == 0 {
-		return "", 0, errors.New("bad address")
+		return ip, "", 0, errors.New("bad address")
 	}
 	if _, err = io.ReadFull(r, b[:n+2]); err != nil {
 		return
 	}
 	port = binary.BigEndian.Uint16(b[n:])
 	if name {
-		return string(b[:n]), port, nil
+		return ip, string(b[:n]), port, nil
 	}
-	ip, _ := netip.AddrFromSlice(b[:n])
-	return ip.Unmap().String(), port, nil
+	ip, _ = netip.AddrFromSlice(b[:n])
+	return ip.Unmap(), "", port, nil
 }
 
 func (s *socksServer) auth(r *bufio.Reader, c net.Conn) bool {
@@ -165,9 +166,12 @@ func (s *socksServer) handle(c net.Conn) {
 	if _, err := io.ReadFull(r, q[:]); err != nil || q[0] != 5 {
 		return
 	}
-	host, port, err := readAddr(r)
+	ip, host, port, err := readAddr(r)
 	if err != nil {
 		return
+	}
+	if host == "" {
+		host = ip.String()
 	}
 	reply := func(code byte) { c.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0}) }
 	if !s.ready() {
@@ -299,11 +303,13 @@ func (s *socksServer) associate(c net.Conn, r io.Reader, reply func(byte)) {
 				continue
 			}
 			rd := &sliceReader{b: b[3:n]}
-			host, port, err := readAddr(rd)
+			ip, host, port, err := readAddr(rd)
 			if err != nil {
 				continue
 			}
-			ip, err := netip.ParseAddr(host)
+			if !ip.IsValid() { // a name, or an address written as text
+				ip, err = netip.ParseAddr(host)
+			}
 			if err != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				ips := s.lookup(ctx, host)

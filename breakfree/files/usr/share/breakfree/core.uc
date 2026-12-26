@@ -5,8 +5,11 @@
 
 import * as fs from 'fs';
 
+const RUN = getenv('BREAKFREE_RUN') || '/var/run/breakfree';
+const CORES_FILE = `${RUN}/cores.json`;
 const CORE_MARK = 255;
 const DIRECT_MARK = 254;
+const DEFAULT_PROBE_URL = 'https://www.gstatic.com/generate_204';
 
 function has_kernel_ipv6() {
 	return fs.stat('/proc/net/if_inet6') != null;
@@ -37,9 +40,17 @@ function detect_cores() {
 	let sb_bin = find_bin([ '/usr/bin/sing-box', '/usr/local/bin/sing-box' ]);
 	let xst = xray_bin ? fs.stat(xray_bin) : null;
 	let sbst = sb_bin ? fs.stat(sb_bin) : null;
-	let stamp = `${xray_bin || ''}:${xst?.mtime || 0}:${xst?.size || 0}|${sb_bin || ''}:${sbst?.mtime || 0}:${sbst?.size || 0}`;
+	let key = (bin, st) => bin ? `${bin}:${st?.inode}:${st?.size}:${st?.mtime}:${st?.ctime}` : '';
+	let stamp = `${key(xray_bin, xst)}|${key(sb_bin, sbst)}`;
 	if (_cores_cache.stamp == stamp && _cores_cache.res)
 		return _cores_cache.res;
+	// Starting both engines only to ask for their versions takes longer than everything else in most runs
+	let saved = null;
+	try { saved = json(fs.readfile(CORES_FILE)); } catch (e) {}
+	if (saved?.stamp == stamp && type(saved.res) == 'object') {
+		_cores_cache = saved;
+		return saved.res;
+	}
 
 	let res = {
 		xray: { installed: false, bin: null, version: null },
@@ -68,7 +79,14 @@ function detect_cores() {
 		}
 	}
 
+	// Not the answer of a program that could not run, or that was replaced a moment ago
+	if (max(xst?.ctime || 0, sbst?.ctime || 0) > time() - 2 || res.xray.version == 'unknown' || res['sing-box'].version == 'unknown')
+		return res;
 	_cores_cache = { stamp, res };
+	if (fs.stat(RUN)) {
+		let tmp = `${CORES_FILE}.${fs.readlink('/proc/self')}.tmp`;
+		if (!fs.writefile(tmp, sprintf('%J', _cores_cache)) || !fs.rename(tmp, CORES_FILE)) fs.unlink(tmp);
+	}
 	return res;
 }
 
@@ -121,6 +139,12 @@ function xray_use_settings_multiplex(caps) {
 function xray_binds_or_fails(caps) {
 	let v = caps?.xray?.version || detect_cores().xray?.version || '';
 	return match(v, /^[0-9]+\.[0-9]+\.[0-9]+/) != null && xray_ver_ge(caps, 26, 10, 21);
+}
+
+// Older versions apply customSockopt of a listener only to TCP, some of them even with network "udp"
+function xray_udp_custom_sockopt(caps) {
+	let v = caps?.xray?.version || detect_cores().xray?.version || '';
+	return match(v, /^[0-9]+\.[0-9]+\.[0-9]+/) != null && xray_ver_ge(caps, 26, 9, 9);
 }
 
 function xray_socks_outbound_settings(addr, port, user, pass, caps) {
@@ -373,7 +397,7 @@ function plan_engines(preferred, cfg, caps) {
 	let other_core = (main_core == 'xray') ? 'sing-box' : 'xray';
 	let bridge_active = [];
 	for (let nid in act_ids) {
-		if (node_required_core(enabled_map[nid]) == other_core)
+		if (node_required_core(enabled_map[nid], caps) == other_core)
 			push(bridge_active, nid);
 	}
 
@@ -592,16 +616,15 @@ function rule_matchers(rule, match_mod, list_entries_map, unknown_geosite_tags) 
 		sb_ip_cidr: []
 	};
 
-	let entries = to_arr(rule.entry);
+	let entries = map(to_arr(rule.entry), (raw) => match_mod.classify(raw));
 	for (let lid in to_arr(rule.remote_list)) {
 		let extra = list_entries_map?.[lid];
 		if (type(extra) == 'array')
 			for (let e in extra)
-				push(entries, e);
+				push(entries, match_mod.classify_list_line(e));
 	}
 
-	for (let raw in entries) {
-		let c = match_mod.classify(raw);
+	for (let c in entries) {
 		if (c.kind == 'domain') {
 			push(out.domains_xray, `domain:${c.value}`);
 			push(out.sb_domain_suffix, c.value);
@@ -637,6 +660,27 @@ function rule_matchers(rule, match_mod, list_entries_map, unknown_geosite_tags) 
 		}
 	}
 	return out;
+}
+
+// Xray leaves the receive buffer of its UDP listeners at rmem_default (208 KB), and a burst of game, call or
+// QUIC packets overflows it. The kernel caps the value at rmem_max and then doubles it.
+// The numbers are socket constants of the CPU family. A wrong one makes Xray skip the options after it,
+// IP_TRANSPARENT too, and `xray run -test` does not notice: an unknown CPU gets no option at all.
+function udp_rcvbuf_sockopt(machine, mem_kb) {
+	let level, opt;
+	if (match(machine || '', /^(x86_64|i[3-6]86|aarch64|arm|riscv64)/)) {
+		level = '1'; opt = '8';
+	}
+	else if (match(machine || '', /^mips/)) {
+		level = '65535'; opt = '4098';
+	}
+	else {
+		return null;
+	}
+	return {
+		system: 'linux', network: 'udp', type: 'int', level, opt,
+		value: (mem_kb > 0 && mem_kb <= 196608) ? '524288' : '1048576'
+	};
 }
 
 // --- UDP session separation ---
@@ -1277,6 +1321,10 @@ function generate_xray(cfg, match_mod, dnscrypt_listen, acl_ips_map, extra_opts)
 	let mm = match(mi, /MemTotal:[ \t]+([0-9]+)/);
 	if (mm && +mm[1] > 0 && +mm[1] <= 300000)
 		pool_sz = 16384;
+	let tproxy_sockopt = { tproxy: 'tproxy' };
+	let rcvbuf = (g.udp_tproxy == '1' && xray_udp_custom_sockopt(extra_opts.caps)) ? udp_rcvbuf_sockopt(trim(run_cmd('uname -m').out || ''), mm ? +mm[1] : 0) : null;
+	if (rcvbuf)
+		tproxy_sockopt.customSockopt = [ rcvbuf ];
 
 	let fakedns = [];
 	if (fakedns_on) {
@@ -1300,7 +1348,7 @@ function generate_xray(cfg, match_mod, dnscrypt_listen, acl_ips_map, extra_opts)
 				network: g.udp_tproxy == '1' ? 'tcp,udp' : 'tcp',
 				followRedirect: true
 			},
-			streamSettings: { sockopt: { tproxy: 'tproxy' } },
+			streamSettings: { sockopt: tproxy_sockopt },
 			sniffing: {
 				enabled: true,
 				destOverride: sniff_dest,
@@ -1425,6 +1473,8 @@ function generate_xray(cfg, match_mod, dnscrypt_listen, acl_ips_map, extra_opts)
 	let valid_bal = {};
 	let obs_subjects = {};
 	let obs_url = null;
+	let obs_name = null;
+	let probe_urls = {};
 	let obs_interval = 180;
 	for (let b in (cfg.balancers || [])) {
 		if (b.enabled == '0' || !active_bal[b.id]) continue;
@@ -1474,8 +1524,11 @@ function generate_xray(cfg, match_mod, dnscrypt_listen, acl_ips_map, extra_opts)
 			fallbackTag: 'block',
 			strategy: strat_obj
 		});
-		if (!obs_url && trim(b.test_url || '') != '')
+		probe_urls[trim(b.test_url || '') || DEFAULT_PROBE_URL] = true;
+		if (!obs_url && trim(b.test_url || '') != '') {
 			obs_url = trim(b.test_url);
+			obs_name = b.name || b.id;
+		}
 		if (b.interval && +b.interval >= 30 && +b.interval < obs_interval)
 			obs_interval = +b.interval;
 	}
@@ -1894,9 +1947,16 @@ function generate_xray(cfg, match_mod, dnscrypt_listen, acl_ips_map, extra_opts)
 	};
 	if (length(xray_balancers)) {
 		doc.routing.balancers = xray_balancers;
+		if (length(probe_urls) > 1)
+			push(warnings, {
+				code: 'balancer_test_url_shared',
+				params: { balancer: obs_name },
+				message: `xray-core checks all balancers with one URL. The health check URL of balancer "${obs_name}" is used for all of them.`
+			});
+		// Xray has one observatory for all balancers
 		doc.observatory = {
 			subjectSelector: keys(obs_subjects),
-			probeURL: obs_url || 'https://www.gstatic.com/generate_204',
+			probeURL: obs_url || DEFAULT_PROBE_URL,
 			probeInterval: `${obs_interval}s`,
 			enableConcurrency: true
 		};
@@ -2404,7 +2464,7 @@ function generate_singbox(cfg, match_mod, dnscrypt_listen, caps, acl_ips_map, ex
 			type: 'urltest',
 			tag: btag,
 			outbounds: members,
-			url: trim(b.test_url || '') != '' ? trim(b.test_url) : 'https://www.gstatic.com/generate_204',
+			url: trim(b.test_url || '') || DEFAULT_PROBE_URL,
 			interval: `${interval}s`,
 			tolerance,
 			interrupt_exist_connections: false
@@ -3596,7 +3656,7 @@ function generate_bridge_config(bridge_core, cfg, plan, creds, direct_dns, caps)
 
 return {
 	CORE_MARK, DIRECT_MARK, BRIDGE_BASE_PORT, detect_cores, parse_iface_dest, iface_tag, parse_bal_dest,
-	node_required_core, active_node_ids, plan_engines, udp_steer_classes,
+	node_required_core, active_node_ids, plan_engines, udp_rcvbuf_sockopt, udp_steer_classes,
 	effective_node_host, deep_merge, apply_json_override,
 	xray_outbound, xray_socks_outbound_settings, singbox_outbound, generate_xray, generate_singbox,
 	generate_bridge_config, generate_probe_config, generate_batch_probe_config, parse_share_link

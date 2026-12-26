@@ -36,6 +36,8 @@ for f in \
 	"$ROOT/tests/integration/lifecycle-guest.sh" \
 	"$ROOT/tests/integration/lifecycle-feed.sh" \
 	"$ROOT/tests/integration/qemu-vm.sh" \
+	"$ROOT/tests/integration/packets.sh" \
+	"$ROOT/tests/integration/packets-guest.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/dnscrypt.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/zapret.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/tproxy.sh" \
@@ -236,6 +238,43 @@ else
 	fail "breakfree-awg tests failed"
 fi
 rm -f "/tmp/bf-awg-test.$$"
+
+# The commands for manual setup stop on unsupported CPUs before they write anything
+if python3 - "$ROOT" <<'PY'
+import html, re, subprocess, sys, tempfile
+root = sys.argv[1]; bad = 0
+want = {'aarch64': 'arm64', 'aarch64_cortex-a53': 'arm64', 'aarch64_be': '', 'aarch64_be_generic': '', 'x86_64': 'amd64', 'armv7': 'armv7',
+        'arm_cortex-a9_vfpv3-d16': 'armv7', 'arm_cortex-a7': '', 'arm': '', 'mipsel_24kc': 'mipsle', 'mipsel': '', 'riscv64_riscv64': 'riscv64', 'i386_pentium4': ''}
+for name in ('docs/advanced-install.md', 'docs/ru/advanced-install.md', 'scripts/build-feed.sh'):
+    text = open(f'{root}/{name}', encoding='utf8').read()
+    if name.endswith('.sh'): text = html.unescape(text).replace('\\$', '$')
+    parts = re.findall(r'^ARCH=\$\((sed|opkg).*?^\[ -n "\$\{ISA:-\}" \][^\n]*\n', text, re.S | re.M)
+    blocks = [m.group(0) for m in re.finditer(r'^ARCH=\$\((?:sed|opkg).*?^\[ -n "\$\{ISA:-\}" \][^\n]*\n', text, re.S | re.M)]
+    if parts != ['sed', 'opkg']: print(name, 'blocks:', parts); bad = 1; continue
+    for block, arch in ((b, a) for b in blocks for a in want):
+        with tempfile.NamedTemporaryFile('w', suffix='.arch') as f:
+            f.write(f'\n{arch}\nnoarch\n'); f.flush()
+            pre = f'set -e\nopkg() {{ echo "arch all 1"; echo "arch {arch} 10"; }}\napk() {{ echo wrong; }}\n'
+            r = subprocess.run(['sh', '-c', pre + block.replace('/etc/apk/arch', f.name) + 'echo "ISA=$ISA"'], capture_output=True, text=True)
+        got = r.stdout.strip().removeprefix('ISA=') if r.returncode == 0 else ''
+        if got != want[arch] or (not want[arch] and r.returncode != 1): print(name, arch, r.returncode, r.stdout, r.stderr); bad = 1
+sys.exit(bad)
+PY
+then
+	ok "manual setup commands choose the right packages or stop"
+else
+	fail "manual setup commands accept a wrong CPU"
+fi
+
+# Publishing stops if the website cannot be built, also because of the README
+if ! "${PYTHON:-python3}" -c 'import markdown_it' 2>/dev/null; then
+	echo "SKIP  website build: markdown-it-py is not installed"
+elif site_out=$(mktemp -d) && "${PYTHON:-python3}" "$ROOT/site/build.py" --out "$site_out" >/dev/null; then
+	ok "the website can be built"
+else
+	fail "the website cannot be built"
+fi
+rm -rf "${site_out:-}"
 
 # 8. Critical config/packaging invariants (rmempty=false in settings.js, keep.d preserves server cert/key)
 if grep -q "o.rmempty = false" "$ROOT/luci-app-breakfree/htdocs/luci-static/resources/view/breakfree/settings.js" \

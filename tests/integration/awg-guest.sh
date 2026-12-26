@@ -30,7 +30,10 @@ tunnel_pid() {
 }
 state() { jsonfilter -i "$RUN/awg/${1:-n1}.status" -e '@.state' 2>/dev/null; }
 connected() { [ "$(state "$1")" = connected ]; }
-wait_tunnel() { retry "${2:-20}" connected "${1:-n1}" || echo "tunnel ${1:-n1}: $(cat "$RUN/awg/${1:-n1}.status" 2>&1)" >> /tmp/bf.err; }
+wait_tunnel() {
+	retry "${2:-20}" connected "${1:-n1}" || echo "tunnel ${1:-n1}: $(cat "$RUN/awg/${1:-n1}.status" 2>&1), programs: $(pidof breakfree-awg)," \
+		"server: $(ls -d "/proc/$(cat /tmp/peer.pid)" 2>&1) $(ip netns exec bf_wan netstat -lnup | grep testpeer) $(tail -c 300 /tmp/peer.log)" >> /tmp/bf.err
+}
 key() { "$AWG" genkey > "/tmp/key.$1"; }
 priv() { jsonfilter -i "/tmp/key.$1" -e '@.private_key'; }
 pub() { jsonfilter -i "/tmp/key.$1" -e '@.public_key'; }

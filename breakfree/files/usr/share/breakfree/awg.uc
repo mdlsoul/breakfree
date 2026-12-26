@@ -203,6 +203,7 @@ function start_temporary(node, resolver, opts) {
 	if (node.id) conf.choice = `${DIR}/awg/${node.id}.json`;
 	if (opts?.no_choice) conf.choice = '';
 	conf.lifetime = (opts?.wait || 15) + 120; // ends on its own if this test is killed
+	if (opts?.on_start) opts.on_start(base);
 	let stop = () => {
 		let pid = trim(fs.readfile(`${base}.pid`) || '');
 		if (match(pid, /^[0-9]+$/)) system(`kill ${pid} 2>/dev/null`);

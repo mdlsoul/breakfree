@@ -8,6 +8,9 @@
  *
  * UDP source ports of new and mix rotate over 64 ports per target, so the core does not collect tens of thousands
  * of sessions. Targets never share a port, except inside one mix list, where that is the point.
+ * leakgen ask ADDR PORT TRIES: one flow, a packet of 100 bytes every 300 ms until an answer comes. Prints
+ *                         how many packets it took, 0 if there was no answer.
+ * leakgen burst ADDR PORT COUNT SIZE: sends COUNT packets of one flow without a pause
  * PORT is separated by the last colon, so IPv6 addresses need no brackets.
  * Prints the number of finished rounds.
  */
@@ -153,6 +156,32 @@ static int echo(int argc, char **argv)
 	return 0;
 }
 
+static int ask(int argc, char **argv)
+{
+	int burst = !strcmp(argv[1], "burst"), count = atoi(argv[4]);
+	size_t size = (burst && argc > 5) ? (size_t)atoi(argv[5]) : 100;
+	struct sockaddr_storage ss;
+	socklen_t len = parse(argv[2], atoi(argv[3]), &ss);
+	struct pollfd p = { .fd = socket(ss.ss_family, SOCK_DGRAM, 0), .events = POLLIN };
+	char b[1400];
+
+	memset(b, 'x', sizeof(b));
+	if (p.fd < 0 || size > sizeof(b) || connect(p.fd, (struct sockaddr *)&ss, len) != 0) {
+		perror("leakgen: ask");
+		return 1;
+	}
+	for (int i = 1; i <= count; i++) {
+		if (send(p.fd, b, size, 0) < 0)
+			perror("leakgen: ask");
+		if (!burst && poll(&p, 1, 300) > 0 && recv(p.fd, b, sizeof(b), 0) > 0) {
+			printf("%d\n", i);
+			return 0;
+		}
+	}
+	printf("0\n");
+	return burst ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	time_t end;
@@ -166,6 +195,8 @@ int main(int argc, char **argv)
 
 	if (argc > 3 && !strcmp(argv[1], "echo"))
 		return echo(argc, argv);
+	if (argc > 4 && (!strcmp(argv[1], "ask") || !strcmp(argv[1], "burst")))
+		return ask(argc, argv);
 	if (argc < 4) {
 		fprintf(stderr, "usage: leakgen <stop-file> <max-seconds> <target>...\n");
 		return 2;

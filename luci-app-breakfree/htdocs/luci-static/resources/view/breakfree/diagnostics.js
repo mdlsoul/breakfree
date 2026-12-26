@@ -61,17 +61,16 @@ return view.extend({
 		bf.loadCss();
 		return Promise.all([
 			uci.load('breakfree'),
-			bf.callStatus().catch(() => ({})),
-			callLeakCheck().catch(() => null),
-			callLogs('all').catch(() => ({ lines: [] }))
+			bf.callStatus({ skipNodes: true }).catch(() => ({}))
 		]);
 	},
 
-	render: function([ _uci, stData, initialChecks, initialLogs ]) {
+	render: function([ _uci, stData ]) {
 		const live = stData?.live || {};
 		const root = E('div', { 'class': 'bf' });
 		const pendingFb = bf.feedback('');
 		const pendingBar = bf.createPendingBar(uci, {
+			status: stData,
 			feedbackEl: pendingFb,
 			onApplied: (st) => {
 				if (st?.live?.logging) {
@@ -85,7 +84,7 @@ return view.extend({
 		const checksBody = E('div');
 		const directSlot = E('div');
 		let detailsOpen = false;
-		let lastChecks = initialChecks;
+		let lastChecks = null;
 		let directCache = null;
 
 		const renderChecks = () => {
@@ -138,18 +137,20 @@ return view.extend({
 		const runChecksBtn = E('button', {
 			'type': 'button',
 			'class': 'btn cbi-button-action',
-			'click': () => {
-				runChecksBtn.disabled = true;
-				callLeakCheck().then((res) => {
-					lastChecks = res;
-					renderChecks();
-				}).catch((e) => {
-					dom.content(checksBody, [
-						E('div', { 'class': 'bf-notice', 'data-tone': 'bad' }, [ bf.text(e.message || String(e)) ])
-					]);
-				}).finally(() => { runChecksBtn.disabled = false; });
-			}
+			'click': () => runChecks()
 		}, [ bf.text(_('Run checks')) ]);
+
+		const runChecks = () => {
+			runChecksBtn.disabled = true;
+			callLeakCheck().then((res) => {
+				lastChecks = res;
+				renderChecks();
+			}).catch((e) => {
+				dom.content(checksBody, [
+					E('div', { 'class': 'bf-notice', 'data-tone': 'bad' }, [ bf.text(e.message || String(e)) ])
+				]);
+			}).finally(() => { runChecksBtn.disabled = false; });
+		};
 
 		const runDirectRegion = () => {
 			directBtn.disabled = true;
@@ -180,7 +181,8 @@ return view.extend({
 			'click': runDirectRegion
 		}, [ bf.text(_('Check direct WAN region')) ]);
 
-		renderChecks();
+		dom.content(checksBody, [ E('div', { 'class': 'bf-meta' }, [ bf.text(_('Loading...')) ]) ]);
+		runChecks();
 
 		root.appendChild(E('div', { 'class': 'bf-page-head' }, [
 			E('h2', {}, [ bf.text(_('Diagnostics')) ]),
@@ -201,7 +203,7 @@ return view.extend({
 
 		// --- 2. Live logs (primary troubleshooting tool) ---
 		let paused = false;
-		let allLines = initialLogs?.lines || [];
+		let allLines = [];
 		const catSel = E('select', { 'aria-label': _('Log source') }, [
 			E('option', { 'value': 'all' }, [ bf.text(_('All breakfree')) ]),
 			E('option', { 'value': 'core' }, [ bf.text(_('Proxy core')) ]),
@@ -255,19 +257,27 @@ return view.extend({
 			else logPre.scrollTop = prevTop;
 		};
 
+		let logRequest = null;
 		const refreshLogs = () => {
-			if (paused) return;
-			callLogs(catSel.value).then((res) => {
+			const category = catSel.value;
+			// The poll must not queue a second request behind a slow one
+			if (paused || logRequest === category) return;
+			logRequest = category;
+			return callLogs(category).then((res) => {
+				if (catSel.value !== category) return;
 				allLines = res?.lines || [];
 				renderLogLines();
-			}).catch(() => {});
+			}).catch(() => {}).finally(() => {
+				if (logRequest === category) logRequest = null;
+			});
 		};
 
 		catSel.addEventListener('change', refreshLogs);
 		filterInp.addEventListener('input', renderLogLines);
-		renderLogLines();
+		logPre.textContent = _('Loading...');
+		refreshLogs();
 
-		poll.add(refreshLogs, 5);
+		bf.pollVisible(poll, root, refreshLogs, 5);
 
 		root.appendChild(bf.section(null, [
 			E('div', { 'class': 'bf-sec-head' }, [
@@ -365,7 +375,10 @@ return view.extend({
 				callTestSyslog().then((res) => {
 					syslogFb.textContent = res.remote_sent
 						? _('Sent test syslog message to local and remote server.')
-						: _('Logged locally (remote forwarding is disabled or unreachable).');
+						: ({
+							no_module: _('Logged locally only. Remote syslog needs the ucode-mod-socket package (OpenWrt 24.10 or newer).'),
+							unreachable: _('Logged locally only. The remote syslog server did not accept the message.')
+						}[res.remote_error] || _('Logged locally only. Remote forwarding is off in the saved settings.'));
 				}).catch((e) => {
 					syslogFb.textContent = e.message || String(e);
 				}).finally(() => { testSyslogBtn.disabled = false; });

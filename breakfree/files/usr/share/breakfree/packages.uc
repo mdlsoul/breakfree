@@ -30,19 +30,7 @@ const EXTERNAL_BINS = {
 	'breakfree-awg': [ '/usr/bin/breakfree-awg' ]
 };
 
-let _red_mod = null;
-function load_redact() {
-	if (!_red_mod)
-		_red_mod = loadfile(`${LIB}/redact.uc`)();
-	return _red_mod;
-}
-
-let _srv_mod = null;
-function load_server() {
-	if (!_srv_mod)
-		_srv_mod = loadfile(`${LIB}/server.uc`)();
-	return _srv_mod;
-}
+const load = loadfile(`${LIB}/load.uc`)();
 
 function sq(s) {
 	return "'" + replace(`${s ?? ''}`, "'", "'\\''") + "'";
@@ -64,7 +52,7 @@ function sanitize_url_display(url) {
 function sanitize_err_text(raw) {
 	let s = trim(`${raw ?? ''}`);
 	if (s == '') return '';
-	let red = load_redact();
+	let red = load('redact');
 	s = red.redact_text(s, []);
 	// Also strip query strings from any URLs in error output
 	s = replace(s, /(https?:\/\/[^ \t\r\n?#]+)\?[^ \t\r\n'"]+/g, '$1?[REDACTED]');
@@ -90,16 +78,21 @@ function detect_mgr() {
 
 function map_arch_to_isa(arch) {
 	let a = trim(arch || '');
-	if (match(a, /^aarch64_/)) return 'arm64';
+	if (match(a, /^aarch64_be/)) return null;
+	if (match(a, /^aarch64(_|$)/)) return 'arm64';
 	if (a == 'x86_64') return 'amd64';
-	if (match(a, /^arm_cortex-(a7|a9|a15)_/)) return 'armv7';
+	// apk calls a CPU armv7 only when it has an FPU
+	if (a == 'armv7' || match(a, /^arm_cortex-(a7|a9|a15)_/)) return 'armv7';
 	if (a == 'mipsel_24kc') return 'mipsle';
-	if (match(a, /^riscv64_/)) return 'riscv64';
+	if (match(a, /^riscv64(_|$)/)) return 'riscv64';
 	return null;
 }
 
 function detect_arch(mgr) {
 	if (mgr == 'apk') {
+		// apk on ARM64 prints a bare "aarch64"; the file has the OpenWrt name, e.g. aarch64_cortex-a53
+		for (let line in split(fs.readfile('/etc/apk/arch') || '', '\n'))
+			if (match(line, /^[a-z0-9]/)) return trim(line);
 		let r = run_cmd('apk --print-arch');
 		return r.code == 0 ? trim(split(r.out, '\n')[0] || '') : '';
 	}
@@ -412,7 +405,7 @@ function verify_dns_after_update(st_mod, dns_was_attached, dns_was_ready) {
 			}
 			if (i == 1)
 				run_cmd('/etc/init.d/dnscrypt-proxy restart');
-			system('sleep 1');
+			sleep(1000);
 		}
 		if (!ready_now)
 			return 'Updated dnscrypt-proxy2, but Encrypted DNS verification did not return ready.';
@@ -607,7 +600,7 @@ function active_usage(st_mod) {
 	let usage = { 'xray-core': null, 'sing-box': null, nfqws2: null, 'breakfree-awg': null };
 	let cfg = st_mod.load_config();
 	let live = st_mod.live({ cfg, slim: true });
-	let srv_mod = load_server();
+	let srv_mod = load('server');
 
 	let used_cores = {};
 	if (live.proxy?.up && live.proxy?.core)
@@ -888,6 +881,21 @@ function build_dnscrypt_row(mgr, state) {
 	};
 }
 
+// Feed and package versions. Asking apk or opkg takes most of the time of status(), and the answer changes
+// only with these files. Installing and updating never use the cached answer.
+let _query_cache = {};
+
+function cached_query(mgr, st_mod) {
+	let stamp = st_mod.files_stamp((mgr == 'apk')
+		? [ '/lib/apk/db/', '/etc/apk/arch', '/etc/apk/repositories', '/etc/apk/repositories.d/', '/etc/apk/keys/', '/etc/apk/cache/', '/var/cache/apk/', REFRESH_STAMP ]
+		: [ '/usr/lib/opkg/status', '/etc/opkg.conf', '/etc/opkg/', '/etc/opkg/keys/', '/etc/breakfree/feed-keyid', `${opkg_lists_dir()}/`, REFRESH_STAMP ]);
+	if (!stamp || _query_cache.stamp != stamp) {
+		let feed = inspect_feed_internal(mgr);
+		_query_cache = { stamp, feed, state: (mgr == 'apk') ? query_apk_state(feed) : query_opkg_state(feed) };
+	}
+	return _query_cache;
+}
+
 function status(st_mod) {
 	let mgr = detect_mgr();
 	if (!mgr) {
@@ -896,8 +904,8 @@ function status(st_mod) {
 			error: 'No supported OpenWrt package manager (apk or opkg) found.'
 		};
 	}
-	let feed_int = inspect_feed_internal(mgr);
-	let state = (mgr == 'apk') ? query_apk_state(feed_int) : query_opkg_state(feed_int);
+	let q = cached_query(mgr, st_mod);
+	let feed_int = q.feed, state = q.state;
 	let u = active_usage(st_mod);
 	let stg = storage_info();
 
@@ -1415,8 +1423,8 @@ function apply_all(st_mod, job_id, progress_cb) {
 	let finish = (res) => { cleanup(); return res; };
 
 	try {
-		let _pre_red = load_redact();
-		let _pre_srv = load_server();
+		let _pre_red = load('redact');
+		let _pre_srv = load('server');
 		if (progress_cb) progress_cb('checking');
 
 		let pre = status(st_mod);
@@ -1737,6 +1745,8 @@ return {
 	ALLOWED_COMPONENTS,
 	MAINT_MARKER,
 	detect_mgr,
+	detect_arch,
+	map_arch_to_isa,
 	inspect_feed,
 	storage_info,
 	status,

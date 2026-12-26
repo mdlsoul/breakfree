@@ -53,11 +53,15 @@ opkg update && opkg upgrade breakfree luci-app-breakfree luci-i18n-breakfree-ru
 ```sh
 (
 set -e
-case "$(apk --print-arch)" in
-  aarch64_*) ISA=arm64 ;; x86_64) ISA=amd64 ;; arm_cortex-a7_*|arm_cortex-a9_*|arm_cortex-a15_*) ISA=armv7 ;;
-  mipsel_24kc) ISA=mipsle ;; riscv64_*) ISA=riscv64 ;;
-  *) exit 1 ;;
+ARCH=$(sed -n '/^[a-z0-9]/{p;q;}' /etc/apk/arch 2>/dev/null || true)
+[ -n "$ARCH" ] || ARCH=$(apk --print-arch)
+ISA=
+case "$ARCH" in
+  aarch64_be*) ;; aarch64|aarch64_*) ISA=arm64 ;; x86_64) ISA=amd64 ;;
+  armv7|arm_cortex-a7_*|arm_cortex-a9_*|arm_cortex-a15_*) ISA=armv7 ;;
+  mipsel_24kc) ISA=mipsle ;; riscv64|riscv64_*) ISA=riscv64 ;;
 esac
+[ -n "${ISA:-}" ] || { echo "unsupported architecture: $ARCH"; exit 1; }
 wget -O /etc/apk/keys/breakfree.pem "https://mdlsoul.github.io/breakfree/breakfree.pem"
 echo "https://mdlsoul.github.io/breakfree/packages/${ISA}/packages.adb" > /etc/apk/repositories.d/breakfree.list
 apk update
@@ -71,11 +75,13 @@ apk add breakfree luci-app-breakfree luci-i18n-breakfree-ru xray-core
 (
 set -e
 ARCH=$(opkg print-architecture | awk '$1=="arch" && $2!="all" && $2!="noarch" {if($3+0>=p){p=$3+0;a=$2}} END{print a}')
+ISA=
 case "$ARCH" in
-  aarch64_*) ISA=arm64 ;; x86_64) ISA=amd64 ;; arm_cortex-a7_*|arm_cortex-a9_*|arm_cortex-a15_*) ISA=armv7 ;;
-  mipsel_24kc) ISA=mipsle ;; riscv64_*) ISA=riscv64 ;;
-  *) exit 1 ;;
+  aarch64_be*) ;; aarch64|aarch64_*) ISA=arm64 ;; x86_64) ISA=amd64 ;;
+  armv7|arm_cortex-a7_*|arm_cortex-a9_*|arm_cortex-a15_*) ISA=armv7 ;;
+  mipsel_24kc) ISA=mipsle ;; riscv64|riscv64_*) ISA=riscv64 ;;
 esac
+[ -n "${ISA:-}" ] || { echo "unsupported architecture: $ARCH"; exit 1; }
 wget -O /tmp/breakfree.pub "https://mdlsoul.github.io/breakfree/breakfree.usign.pub"
 mkdir -p /etc/breakfree
 usign -F -p /tmp/breakfree.pub > /etc/breakfree/feed-keyid

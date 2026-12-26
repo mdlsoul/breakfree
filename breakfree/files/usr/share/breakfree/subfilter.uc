@@ -14,6 +14,8 @@ const CYR_MAP = {
 };
 
 const CYR_UPPER_KEYS = keys(CYR_MAP);
+// Every uppercase Cyrillic letter starts with this byte. Not '\xd0': ucode of OpenWrt 24.10 makes two bytes of it
+const CYR_LEAD_BYTE = chr(0xd0);
 
 const BANNER_RE = /(traffic|expire|expired|remaining|days left|gb left|reset|data left|quota|трафик|остал|истека|подписк|not supported|limit reached|device limit|max devices|срок действия|баланс|тариф|обновите|update app)/;
 
@@ -26,6 +28,8 @@ function to_arr(v) {
 function fold(s) {
 	if (type(s) != 'string' || s == '') return '';
 	let out = lc(s);
+	// load_config() folds hundreds of names per call
+	if (index(out, CYR_LEAD_BYTE) < 0) return out;
 	// ucode's lc() only folds ASCII; fold Cyrillic uppercase UTF-8 pairs explicitly
 	for (let k in CYR_UPPER_KEYS) {
 		if (index(out, k) >= 0)
@@ -36,6 +40,7 @@ function fold(s) {
 
 function strip_ctrl(s) {
 	if (type(s) != 'string') return '';
+	if (!match(s, /[[:cntrl:]]/) && index(s, chr(0)) < 0) return s;
 	let out = '';
 	let n = length(s);
 	for (let i = 0; i < n; i++) {
@@ -125,6 +130,10 @@ function is_info_node(node) {
 	let uid = lc(trim(`${node.uuid || ''}`));
 	if (uid == '00000000-0000-0000-0000-000000000000')
 		soft++;
+
+	// Two signals are needed and the name is the last one, so without another the name does not matter
+	if (soft == 0)
+		return { is_info: false, reason: null };
 
 	let fname = fold(substr(strip_ctrl(`${node.name || ''}`), 0, MAX_NAME_LEN));
 	if (fname != '' && match(fname, BANNER_RE))
@@ -431,6 +440,9 @@ function compile(spec) {
 
 		if (has_security && !securities[effective_security(node)])
 			return { keep: false, reason: 'security' };
+
+		if (!length(exc_list) && !length(inc_list))
+			return { keep: true, reason: null };
 
 		let folded_name = fold(substr(strip_ctrl(`${node?.name || ''}`), 0, MAX_NAME_LEN));
 		if (length(exc_list) && matches_any(exc_list, folded_name))

@@ -120,6 +120,16 @@ assert_eval "Overview connection checker verdict renders" 'document.querySelecto
 check_no_errs "Overview zero JS errors"
 
 # 2. Routing: Rules, Add Rule, Edit Rule, Manage Profiles, Lists (Add list), Devices (Add device)
+assert_eval "Overview shows six numbers, without a raw Zapret2 packet count" '
+(() => {
+	const stats = [...document.querySelectorAll(".bf-stats .bf-stat")].filter((x) => x.style.display !== "none");
+	const mem = document.querySelectorAll(".bf-stats .bf-stat")[4]?.innerText || "";
+	if (stats.length < 6 || stats.length > 7) return "stats: " + stats.length;
+	if (/nfqws2/.test(document.querySelector(".bf-stats").innerText)) return "Zapret2 counter";
+	return /[0-9] MB[^]*[0-9] MB/.test(mem) ? "OK" : "memory: " + mem;
+})()
+'
+
 ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/rules" >/dev/null
 ab wait --load networkidle >/dev/null
 ab wait ".bf-subtabs" >/dev/null

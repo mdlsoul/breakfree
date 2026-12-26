@@ -67,6 +67,27 @@ export async function scenes({ T, lang, cutAfter, open, click, set, has, shot, s
 		await shot('ui-check', [['#bf-domain'], ['#bf-go'], ['#bf-answer']], { area: '#bf-trace' });
 	});
 
+	await scene('ui-status', async () => {
+		await open('status');
+		// The demo router has no traffic, so the counters are a sample
+		await run(async () => {
+			const bf = await L.require('breakfree.common');
+			const real = bf.callStatusLive;
+			let n = 0;
+			bf.callStatusLive = () => real().then((d) => {
+				n++;
+				Object.assign(d.live.counters, { ok: true, blocked_packets: 0, active_devices: 6, table: 'sample', tproxy_down_bytes: 3.4e9 + n * 21e6, tproxy_up_bytes: 2.6e8 + n * 1.4e6 });
+				d.live.proxy.connections = { total: 84, tcp: 65, udp: 19 };
+				d.live.proxy.uptime_sec = 191000;
+				d.live.memory = { rss_kb: 71000, available_kb: 246000, total_kb: 498000 };
+				return d;
+			});
+		});
+		await sleep(13000);
+		await run((t) => { window.bf.text(t).closest('section, .bf-section').style.display = 'none'; }, T('Where will this connection go?'));
+		await shot('ui-status');
+	});
+
 	await scene('ui-import', async () => {
 		await open('nodes');
 		await click(T('Import a link or config'));
@@ -286,7 +307,7 @@ export async function scenes({ T, lang, cutAfter, open, click, set, has, shot, s
 				ok: true, mgr: 'apk', updatable_count: 2, storage: {},
 				feed: { configured: true, key_present: true, sig_ok: true, index_present: true, last_checked: Date.now() / 1000 },
 				components: [
-					c('breakfree', 'breakfree', '1.0.0-r1', '1.0.0-r1', { i18n_count: 1 }),
+					c('breakfree', 'breakfree', '1.0.1-r1', '1.0.1-r1', { i18n_count: 1 }),
 					c('xray-core', 'xray-core', '26.11.9-r2', '26.12.22-r10', { can_remove: false }),
 					c('sing-box', 'sing-box', '1.13.21-r2', '1.14.11-r10'),
 					c('nfqws2', 'nfqws2', '1.0.9-r1', '1.0.9-r1', { can_remove: false }),

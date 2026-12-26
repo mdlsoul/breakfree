@@ -234,17 +234,21 @@ if [ -n "$RHOST" ]; then
 	ucode -e '
 		let fs = require("fs");
 		let sock = null;
-		try { sock = require("socket"); } catch (e) { sock = null; }
+		let load_sock = () => { try { sock = require("socket"); } catch (e) { sock = null; } };
+		load_sock();
 		let logf = ARGV[0], max_b = +ARGV[1], tag = ARGV[2], host = ARGV[3], port = +ARGV[4], proto = ARGV[5];
 		if (!sock)
 			system(["logger", "-t", "breakfree", "-p", "daemon.warning", "remote syslog forwarding skipped: install optional package ucode-mod-socket"]);
 		let conn = null;
 		let next_retry = 0;
 		let ensure_conn = () => {
-			if (!sock) return null;
 			if (conn) return conn;
 			let now = time();
 			if (now < next_retry) return null;
+			if (!sock) { // the package may be installed while this runs
+				load_sock();
+				if (!sock) { next_retry = now + 10; return null; }
+			}
 			try {
 				let stype = (proto == "tcp") ? sock.SOCK_STREAM : sock.SOCK_DGRAM;
 				conn = sock.connect(host, port, { socktype: stype }, 500);

@@ -6,6 +6,7 @@
 				"luci.breakfree": [
 					"status",
 					"status_live",
+					"action_status",
 					"get_node",
 					"job_status",
 					"patterns",

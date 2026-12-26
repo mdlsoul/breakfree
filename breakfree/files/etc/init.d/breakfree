@@ -270,7 +270,7 @@ ensure_cron() {
 	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
 	CRON_DIRTY=0
 
-	sync_cron_entry '# breakfree-ttl' "*/5 * * * * ucode ${LIB}/diag.uc check-ttl >/dev/null 2>&1 # breakfree-ttl"
+	sync_cron_entry '# breakfree-ttl' "*/5 * * * * [ ! -f ${RUN}/debug-until ] || ucode ${LIB}/diag.uc check-ttl >/dev/null 2>&1 # breakfree-ttl"
 
 	local geo_auto want_geo=""
 	geo_auto=$(uci -q get breakfree.main.geodata_auto_update || echo 1)
@@ -504,7 +504,7 @@ start_service() {
 
 	local changed core_up=0 will_restart_core=1
 	changed=$(run_flag core_changed)
-	ucode -e "exit(loadfile('$LIB/status.uc')().processes().core ? 0 : 1)" 2>/dev/null && core_up=1
+	core_is_up && core_up=1
 	if [ "$core_up" = "1" ] && [ "$changed" != "true" ] && launch_unchanged; then
 		will_restart_core=0
 	fi
@@ -559,8 +559,12 @@ restart() {
 	reload --force-core
 }
 
-core_is_up() {
-	ucode -e "exit(loadfile('$LIB/status.uc')().processes().core ? 0 : 1)" 2>/dev/null
+core_is_up() { # the engine itself, not its wrapper
+	local f
+	for f in $(grep -l '/var/run/breakfree/[c]ore\.json' /proc/[0-9]*/cmdline 2>/dev/null); do
+		tr '\0' '\n' < "$f" 2>/dev/null | head -n 1 | grep -qE '(^|/)(xray|sing-box)$' && return 0
+	done
+	return 1
 }
 
 launch_unchanged() { # returns 0 when procd would not restart the core on its own
@@ -621,7 +625,7 @@ reload_service() {
 	srv_changed=$(run_flag servers_changed)
 	awg_changed=$(run_flag awg_changed)
 	core_valid=$(run_flag core_valid)
-	ucode -e "exit(loadfile('$LIB/status.uc')().processes().core ? 0 : 1)" 2>/dev/null && core_up=1
+	core_is_up && core_up=1
 	launch_unchanged || changed=true
 
 	if [ "$core_valid" != "true" ]; then

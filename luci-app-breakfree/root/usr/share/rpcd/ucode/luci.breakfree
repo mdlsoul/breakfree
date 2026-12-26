@@ -25,67 +25,18 @@ function clean_core_err(out, red, secrets) {
 	return (length(compact) > 400) ? substr(compact, length(compact) - 400) : compact;
 }
 
-let _mod_cache = {};
-
-function load_status() {
-	if (!_mod_cache.status)
-		_mod_cache.status = loadfile(`${LIB}/status.uc`)();
-	return _mod_cache.status;
-}
-
-function load_diag() {
-	if (!_mod_cache.diag) {
-		global.BREAKFREE_DIAG_LIB = true;
-		_mod_cache.diag = loadfile(`${LIB}/diag.uc`)();
-	}
-	return _mod_cache.diag;
-}
-
-function load_geo() {
-	if (!_mod_cache.geo) {
-		global.BREAKFREE_GEO_LIB = true;
-		_mod_cache.geo = loadfile(`${LIB}/geodata.uc`)();
-	}
-	return _mod_cache.geo;
-}
-
-function load_packages() {
-	if (!_mod_cache.packages)
-		_mod_cache.packages = loadfile(`${LIB}/packages.uc`)();
-	return _mod_cache.packages;
-}
-
-function load_sub() {
-	if (!_mod_cache.sub) {
-		global.BREAKFREE_SUB_LIB = true;
-		_mod_cache.sub = loadfile(`${LIB}/subscribe.uc`)();
-	}
-	return _mod_cache.sub;
-}
-
-function load_rulelist() {
-	if (!_mod_cache.rulelist) {
-		global.BREAKFREE_LIST_LIB = true;
-		_mod_cache.rulelist = loadfile(`${LIB}/rulelist.uc`)();
-	}
-	return _mod_cache.rulelist;
-}
-
-function load_redact() {
-	if (!_mod_cache.redact)
-		_mod_cache.redact = loadfile(`${LIB}/redact.uc`)();
-	return _mod_cache.redact;
-}
-
-function load_server() {
-	if (!_mod_cache.server)
-		_mod_cache.server = loadfile(`${LIB}/server.uc`)();
-	return _mod_cache.server;
-}
+const load = loadfile(`${LIB}/load.uc`)();
+const load_status = () => load('status');
+const load_diag = () => load('diag');
+const load_geo = () => load('geodata');
+const load_packages = () => load('packages');
+const load_sub = () => load('subscribe');
+const load_rulelist = () => load('rulelist');
+const load_redact = () => load('redact');
+const load_server = () => load('server');
 
 function read_action() {
-	let st = load_status();
-	let a = st.read_json(`${RUN}/action.json`);
+	let a = load('base').read_json(`${RUN}/action.json`);
 	if (!a)
 		return null;
 
@@ -126,8 +77,8 @@ function launch_action(name, arg) {
 		out_tail=$(printf '%s' "$out" | tail -c 4096)
 		ucode -e '
 			import * as fs from "fs";
-			let st = loadfile("${LIB}/status.uc")();
-			let red = loadfile("${LIB}/redact.uc")();
+			let load = loadfile("${LIB}/load.uc")();
+			let st = load("status"), red = load("redact");
 			let secrets = red.collect_config_secrets(st.load_config(), "${RUN}/bridge.secret");
 			let safe_out = red.redact_text(ARGV[3] || "", secrets);
 			fs.writefile("${RUN}/action.json", sprintf("%.J\\n", {
@@ -191,7 +142,7 @@ function launch_bg_job(kind, params) {
 }
 
 function start_bg_job(kind, params) {
-	if (!(kind in [ 'batch_test', 'update_subscription', 'preview_subscription', 'probe_node', 'geodata_update', 'update_rule_list', 'test_balancer', 'warp_add', 'dns_setup', 'dns_rollback', 'dns_apply_resolvers' ]))
+	if (!(kind in [ 'batch_test', 'update_subscription', 'preview_subscription', 'probe_node', 'geodata_update', 'update_rule_list', 'test_node', 'test_balancer', 'warp_add', 'dns_setup', 'dns_rollback', 'dns_apply_resolvers' ]))
 		return { ok: false, error: 'unsupported job kind' };
 	return launch_bg_job(kind, params);
 }
@@ -233,40 +184,54 @@ function cancel_bg_job(id) {
 	let existing = st.read_json(job_path);
 	if (existing?.kind == 'packages_apply' || existing?.kind == 'packages_apply_all')
 		return { ok: false, error: 'cannot cancel an active package installation' };
+	// The PID in the file of a finished job may belong to another process by now
+	if (existing?.status != 'running')
+		return { ok: true, id, cancelling: false };
 	fs.writefile(cancel_path, '1\n');
 
 	// Stop all active child processes (ephemeral core and/or curl) immediately so cleanup runs promptly
 	let child = st.read_json(child_path);
-	for (let pkey in [ 'curl_pid_path', 'core_pid_path', 'pid_path' ]) {
-		let pf = child?.[pkey];
-		if (pf) {
-			let cpid = trim(fs.readfile(pf) || '');
-			if (match(cpid, /^[0-9]+$/))
-				system(`kill ${cpid} 2>/dev/null || true`);
-		}
+	for (let c in [ [ child?.curl_pid_path, child?.work_dir ], [ child?.pid_path, child?.cfg_path ] ]) {
+		let cpid = c[0] ? trim(fs.readfile(c[0]) || '') : '';
+		if (match(cpid, /^[0-9]+$/) && c[1] && index(fs.readfile(`/proc/${cpid}/cmdline`) || '', c[1]) >= 0)
+			system(`kill ${cpid} 2>/dev/null || true`);
 	}
 
-	// Safety-net detached reaper: if probe.uc has not exited cleanly within 4 s, force-clean all children & temp files
+	// Only tests may be killed. Everything else changes the router and has to come to its own end: the
+	// update of a subscription stops by itself when its download has ended.
+	if (!(existing.kind in [ 'batch_test', 'test_node', 'test_balancer', 'probe_node', 'preview_subscription' ]))
+		return { ok: true, id, cancelling: true };
+
+	// Safety-net detached reaper: if probe.uc has not exited cleanly within 4 s, force-clean all children & temp files.
+	// Something that the worker was just starting has a second to write its PID file.
+	let reaper_pid = `${RUN}/job-${id}.reaper.pid`;
 	let reaper = `
 		sleep 4
-		if [ -f ${st.shell_quote(pid_path)} ]; then
-			jpid=$(cat ${st.shell_quote(pid_path)} 2>/dev/null)
-			[ -n "$jpid" ] && kill -9 "$jpid" 2>/dev/null || true
+		jpid=$(cat ${st.shell_quote(pid_path)} 2>/dev/null)
+		if [ -n "$jpid" ] && grep -qF ${st.shell_quote(id)} "/proc/$jpid/cmdline" 2>/dev/null; then
+			kill -9 "$jpid" 2>/dev/null
+			sleep 1
 		fi
 		ucode -e '
 			import * as fs from "fs";
 			let readj = (p) => { try { return json(fs.readfile(p)); } catch (e) { return null; } };
+			// A PID can belong to another process by now, the right one has this path in its arguments
+			let end = (file, mark) => {
+				let p = trim(fs.readfile(file) || "");
+				if (match(p, /^[0-9]+$/) && mark && index(fs.readfile("/proc/" + p + "/cmdline") || "", mark) >= 0)
+					system("kill -9 " + p + " 2>/dev/null || true");
+				fs.unlink(file);
+			};
 			let c = readj(ARGV[0]);
 			if (c) {
-				for (let k in [ "curl_pid_path", "core_pid_path", "pid_path" ]) {
-					if (c[k]) {
-						let cp = trim(fs.readfile(c[k]) || "");
-						if (match(cp, /^[0-9]+$/)) system("kill -9 " + cp + " 2>/dev/null || true");
-						fs.unlink(c[k]);
-					}
-				}
+				if (c.curl_pid_path) end(c.curl_pid_path, c.work_dir);
+				if (c.pid_path) end(c.pid_path, c.cfg_path);
 				if (c.cfg_path) fs.unlink(c.cfg_path);
 				if (c.err_path) fs.unlink(c.err_path);
+				if (c.awg && match(c.awg, regexp("^${RUN}/awg/test-[0-9a-f]+$"))) {
+					end(c.awg + ".pid", c.awg);
+					for (let x in [ ".json", ".pid", ".status", ".status.tmp" ]) fs.unlink(c.awg + x);
+				}
 				if (c.work_dir && substr(c.work_dir, 0, 8) == "/tmp/bf-") system("rm -rf " + c.work_dir);
 			}
 			let j = readj(ARGV[1]);
@@ -277,9 +242,10 @@ function cancel_bg_job(id) {
 				fs.writefile(ARGV[1], sprintf("%.J\\n", j));
 			}
 		' -- ${st.shell_quote(child_path)} ${st.shell_quote(job_path)}
-		rm -f ${st.shell_quote(pid_path)} ${st.shell_quote(req_path)} ${st.shell_quote(child_path)} ${st.shell_quote(cancel_path)}
+		rm -f ${st.shell_quote(pid_path)} ${st.shell_quote(req_path)} ${st.shell_quote(child_path)} ${st.shell_quote(cancel_path)} ${st.shell_quote(reaper_pid)}
 	`;
-	system(`start-stop-daemon -S -b -x /bin/sh -- -c ${st.shell_quote(reaper)} </dev/null >/dev/null 2>&1`);
+	// Without a PID file start-stop-daemon starts nothing while any other /bin/sh runs
+	system(`start-stop-daemon -S -b -m -p ${st.shell_quote(reaper_pid)} -x /bin/sh -- -c ${st.shell_quote(reaper)} </dev/null >/dev/null 2>&1`);
 	return { ok: true, id, cancelling: true };
 }
 
@@ -298,8 +264,19 @@ return {
 			}
 		},
 
-		status: {
+		// Asked several times a second while the page waits for Apply
+		action_status: {
 			call: function() {
+				return {
+					status: { run_id: load('base').read_json(`${RUN}/status.json`)?.run_id ?? null },
+					action: read_action()
+				};
+			}
+		},
+
+		status: {
+			args: { skip_nodes: true },
+			call: function(req) {
 				let st = load_status();
 				let cfg = st.load_config();
 				// Never include credentials in profiles/nodes summary
@@ -310,7 +287,7 @@ return {
 					default_node: p.default_node || '',
 					fakedns: p.fakedns == '1'
 				}));
-				let nodes = map(cfg.nodes, (n) => ({
+				let nodes = (req.args?.skip_nodes === true) ? null : map(cfg.nodes, (n) => ({
 					id: n.id,
 					name: n.name || n.id,
 					enabled: n.enabled == '1',
@@ -448,6 +425,9 @@ return {
 					return { ok: false, error: `Subscription is used by balancer(s): ${join(', ', used_by)}.` };
 				if (!sub.delete_subscription_cache(id))
 					return { ok: false, error: 'Subscription cache lock is busy; try again.' };
+				st.forget_subscription(id);
+				let diag = global.breakfree_modules.diag; // only if it is loaded
+				if (diag) diag.forget_secrets();
 				return { ok: true, id };
 			}
 		},
@@ -747,7 +727,7 @@ return {
 				let pub = srv.reality_public_key || null;
 				if (!pub && srv.protocol == 'vless' && (srv.security || 'reality') == 'reality' && srv.reality_private_key)
 					pub = srv_mod.derive_reality_pubkey(srv.reality_private_key, caps);
-				let pin = (srv.protocol == 'hysteria2' && srv.tls_cert) ? srv_mod.cert_pin_sha256(srv.tls_cert) : null;
+				let pin = (srv.protocol == 'hysteria2') ? srv_mod.cert_pin_sha256(srv.tls_cert) : null;
 				return { ok: true, public_key: pub, cert_pin: pin };
 			}
 		},

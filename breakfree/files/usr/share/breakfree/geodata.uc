@@ -10,7 +10,8 @@ const LIB = getenv('BREAKFREE_LIB') || '/usr/share/breakfree';
 const RUN = getenv('BREAKFREE_RUN') || '/var/run/breakfree';
 const PID = fs.readlink('/proc/self') || `${time()}`;
 
-const st_mod = loadfile(`${LIB}/status.uc`)();
+const load = loadfile(`${LIB}/load.uc`)();
+const st_mod = load('status');
 
 const SOURCES = {
 	loyalsoldier: {

@@ -314,12 +314,11 @@ return view.extend({
 		bf.loadCss();
 		return Promise.all([
 			uci.load('breakfree'),
-			bf.callStatus().catch(() => ({})),
-			bf.callGeodataStatus().catch(() => null)
+			bf.callStatus({ skipNodes: true }).catch(() => ({}))
 		]);
 	},
 
-	render: function([ _uci, stData, initialGeo ]) {
+	render: function([ _uci, stData ]) {
 		const live = stData?.live || {};
 		const zapInstalled = Boolean(live.zapret?.installed);
 
@@ -935,7 +934,7 @@ return view.extend({
 		o.value('recommended', _('Recommended (4 MB)'));
 		o.value('high', _('High (8 MB for 1 Gbps+)'));
 		o.value('custom', _('Custom (KB)'));
-		o.description = _('Raises kernel socket buffers to prevent drops under Hysteria2/QUIC load. 4 MB fits 256 MB+ RAM routers; 8 MB needs 512 MB+ RAM.');
+		o.description = _('Maximum socket buffer programs may ask for. Prevents packet loss under Hysteria2/QUIC load, and xray-core uses up to 2 MB of it for UDP from your devices. 4 MB fits 256 MB+ RAM routers; 8 MB needs 512 MB+ RAM.');
 		o.default = 'recommended';
 		o.rmempty = false;
 		regOpt('main', 'udp_buffer_profile', 'network');
@@ -950,7 +949,8 @@ return view.extend({
 		regOpt('main', 'udp_buffer_kb', 'network');
 
 		// --- #geodata ---
-		let geoState = initialGeo;
+		let geoState = null;
+		let geoLoadFn = null;
 		const geoWidget = sMain.option(form.DummyValue, '_geodata_status', _('Installed databases'));
 		geoWidget.rawhtml = true;
 		geoWidget.cfgvalue = () => '';
@@ -961,7 +961,11 @@ return view.extend({
 			let busy = false;
 
 			const renderState = () => {
-				const st = geoState || {};
+				if (!geoState) {
+					dom.content(kvSlot, [ E('div', { 'class': 'bf-meta' }, [ bf.text(_('Loading...')) ]) ]);
+					return;
+				}
+				const st = geoState;
 				const rows = [
 					[ 'geosite.dat', fmtDatStatus(st.geosite) ],
 					[ 'geoip.dat', fmtDatStatus(st.geoip) ]
@@ -1002,6 +1006,14 @@ return view.extend({
 					});
 				}
 			}, [ bf.text(_('Update now')) ]);
+
+			geoLoadFn = () => {
+				geoLoadFn = null;
+				bf.callGeodataStatus().catch(() => null).then((st) => {
+					geoState = geoState || st || {};
+					renderState();
+				});
+			};
 
 			renderState();
 			box.appendChild(kvSlot);
@@ -1453,6 +1465,10 @@ return view.extend({
 		customArgsOpt.depends('enabled', '1');
 		customArgsOpt.placeholder = ZAPRET_PRESET_TEMPLATES.tls_quic_split;
 		customArgsOpt.description = _('One option per line or space-separated; lines starting with # are ignored. Editing a built-in preset switches to Custom arguments automatically. Bundled fake payloads live in /usr/share/nfqws2/fake/ (or /opt/zapret2/files/fake/) and Lua scripts in /usr/share/nfqws2/lua/. Proxy node IPs are automatically excluded in nftables. Avoid TCP timestamp fooling (tcp_ts).');
+		const ipListIds = (uci.sections('breakfree', 'rule_list') || []).filter((rl) => rl.format !== 'domains')
+			.map((rl) => '%s (%s)'.format(rl['.name'], rl.name || rl['.name']));
+		if (ipListIds.length)
+			customArgsOpt.description += ' ' + _('To use a profile only for an IP list from Routing > Lists, add --ipset=list:ID to it. IDs: %s.').format(ipListIds.join(', '));
 		customArgsOpt.cfgvalue = function(section_id) {
 			const p = uci.get('breakfree', section_id, 'strategy_preset') || 'tls_multisplit';
 			if (p !== 'custom' && ZAPRET_PRESET_TEMPLATES[p])
@@ -1616,6 +1632,8 @@ return view.extend({
 			}
 			if (tabId === 'updates' && typeof updatesLoadFn === 'function')
 				updatesLoadFn();
+			if (tabId === 'geodata' && typeof geoLoadFn === 'function')
+				geoLoadFn();
 			if (updateUrl) {
 				try {
 					window.history.replaceState(null, '', '#' + tabId);
@@ -1855,7 +1873,7 @@ return view.extend({
 				if (!meta?.warning) window.location.reload();
 			}
 		});
-		rbBar.refresh();
+		rbBar.refresh(stData);
 
 		return m.render().then((node) => E('div', { 'class': 'bf bf-settings' }, [ rbBar.el, settingsFb, node ]));
 	}

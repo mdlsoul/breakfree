@@ -6,6 +6,14 @@
 const _callStatusRaw = rpc.declare({
 	object: 'luci.breakfree',
 	method: 'status',
+	params: [ 'skip_nodes' ],
+	reject: true
+});
+
+// Only the run ID and the running action, for waiting
+const callActionStatus = rpc.declare({
+	object: 'luci.breakfree',
+	method: 'action_status',
 	reject: true
 });
 
@@ -98,8 +106,9 @@ const callSubDeviceDefaults = rpc.declare({
 let _cachedStatusNodes = [];
 let _cachedStatusBalancers = [];
 
-function callStatus() {
-	return _callStatusRaw().then((data) => {
+// opts.skipNodes: for pages that do not show nodes; hundreds of them are most of the answer
+function callStatus(opts) {
+	return _callStatusRaw(Boolean(opts?.skipNodes)).then((data) => {
 		if (Array.isArray(data?.nodes))
 			_cachedStatusNodes = data.nodes;
 		if (Array.isArray(data?.balancers))
@@ -133,13 +142,6 @@ const callRollbackDismiss = rpc.declare({
 	object: 'luci.breakfree',
 	method: 'rollback_dismiss',
 	params: [ 'id' ],
-	reject: true
-});
-
-const callProbe = rpc.declare({
-	object: 'luci.breakfree',
-	method: 'probe_node',
-	params: [ 'node', 'region' ],
 	reject: true
 });
 
@@ -229,20 +231,6 @@ const callInspectRuleList = rpc.declare({
 	reject: true
 });
 
-const callTestNode = rpc.declare({
-	object: 'luci.breakfree',
-	method: 'test_node',
-	params: [ 'target', 'method' ],
-	reject: true
-});
-
-const callTestBalancer = rpc.declare({
-	object: 'luci.breakfree',
-	method: 'test_balancer',
-	params: [ 'id', 'method' ],
-	reject: true
-});
-
 const callDnsApplyResolvers = rpc.declare({
 	object: 'luci.breakfree',
 	method: 'dns_apply_resolvers',
@@ -274,16 +262,23 @@ function _loadLatMap() {
 }
 
 function setNodeLatency(id, res, method) {
-	if (!id || !res) return;
+	if (id && res) setNodeLatencies({ [id]: res }, method);
+}
+
+// results: { node id: result }. One write for all of them, the whole cache is written each time.
+function setNodeLatencies(results, method) {
+	if (!Object.keys(results).length) return;
 	const m = _loadLatMap();
-	const kind = method || res.method || 'urltest';
-	m[id] = {
-		ok: Boolean(res.ok),
-		rtt_ms: res.rtt_ms ?? null,
-		error: res.error || null,
-		method: kind,
-		ts: Date.now()
-	};
+	for (const [ id, res ] of Object.entries(results)) {
+		if (!res) continue;
+		m[id] = {
+			ok: Boolean(res.ok),
+			rtt_ms: res.rtt_ms ?? null,
+			error: res.error || null,
+			method: method || res.method || 'urltest',
+			ts: Date.now()
+		};
+	}
 	try { window.sessionStorage.setItem(LAT_STORE_KEY, JSON.stringify(m)); } catch (e) {}
 }
 
@@ -346,6 +341,47 @@ function runBgJob(kind, params, opts) {
 			throw new Error(job?.error || _('Failed to start background task.'));
 		return pollBgJob(job.id, opts);
 	});
+}
+
+const callProbeNow = rpc.declare({
+	object: 'luci.breakfree',
+	method: 'probe_node',
+	params: [ 'node', 'region' ],
+	reject: true
+});
+
+const callTestNodeNow = rpc.declare({
+	object: 'luci.breakfree',
+	method: 'test_node',
+	params: [ 'target', 'method' ],
+	reject: true
+});
+
+const callTestBalancerNow = rpc.declare({
+	object: 'luci.breakfree',
+	method: 'test_balancer',
+	params: [ 'id', 'method' ],
+	reject: true
+});
+
+// Checks take seconds, and rpcd answers one request at a time: as jobs they do not hold up the rest of LuCI.
+// Users who may only read cannot start jobs.
+const canStartJobs = () => L.hasViewPermission() !== false;
+const callProbe = (node, region) => canStartJobs()
+	? runBgJob('probe_node', { node, region: Boolean(region) }, { pollMs: 300 }) : callProbeNow(node, region);
+const callTestNode = (target, method) => canStartJobs()
+	? runBgJob('test_node', { target, method }, { pollMs: 300 }) : callTestNodeNow(target, method);
+const callTestBalancer = (id, method) => canStartJobs()
+	? runBgJob('test_balancer', { id, method }, { pollMs: 300 }) : callTestBalancerNow(id, method);
+
+// Like poll.add, but not in a background tab. Asks at once when the tab is shown again.
+function pollVisible(poll, el, fn, seconds) {
+	poll.add(() => document.hidden ? Promise.resolve() : fn(), seconds);
+	const onShow = () => {
+		if (!el.isConnected) document.removeEventListener('visibilitychange', onShow);
+		else if (!document.hidden) fn();
+	};
+	document.addEventListener('visibilitychange', onShow);
 }
 
 function formatProfileName(p) {
@@ -1190,7 +1226,7 @@ function computeUsedNodes(uciObj, activeProfId) {
 	const defNode = prof?.default_node || '';
 
 	const ensure = (did) => {
-		usage[did] = usage[did] || { isDefault: false, rules: 0, acls: 0, servers: 0, viaBalancer: 0 };
+		usage[did] = usage[did] || { isDefault: false, rules: 0, ruleNames: [], acls: 0, servers: 0, viaBalancer: 0 };
 		return usage[did];
 	};
 
@@ -1217,12 +1253,17 @@ function computeUsedNodes(uciObj, activeProfId) {
 
 	if (defNode) markDest(defNode, 'isDefault');
 
-	for (const r of uciObj.sections('breakfree', 'rule')) {
-		if (r.enabled === '0') continue;
+	// In the order the router checks them, see load_config() in status.uc
+	const rules = [ ...uciObj.sections('breakfree', 'rule') ].sort((a, b) => Number(a.order ?? 100) - Number(b.order ?? 100));
+	for (const r of rules) {
+		if (r.enabled !== '1') continue;
 		if (r.profile && r.profile !== profId) continue;
-		if ((r.action || 'proxy') === 'proxy') {
+		if (r.action === 'proxy') {
 			const nid = r.node || defNode;
-			if (nid) markDest(nid, 'rules');
+			if (nid) {
+				markDest(nid, 'rules');
+				usage[nid].ruleNames.push(r.name || r['.name']);
+			}
 		}
 	}
 	for (const a of (uciObj.sections('breakfree', 'acl') || [])) {
@@ -1248,6 +1289,12 @@ function warningText(w) {
 		return _('Traffic for %s is blocked: this xray-core version can send it directly when the tunnel is down. Update xray-core to 26.10.21 or newer.').format(w.params?.iface || '');
 	if (w?.code === 'detour_missing')
 		return _('Node "%s" is blocked: the node it goes through is off or was deleted.').format(w.params?.node || '');
+	if (w?.code === 'balancer_test_url_shared')
+		return _('xray-core checks all balancers with one URL. The health check URL of balancer "%s" is used for all of them.').format(w.params?.balancer || '');
+	if (w?.code === 'syslog_no_module')
+		return _('Logs are not sent to the remote syslog server: install the ucode-mod-socket package (OpenWrt 24.10 or newer).');
+	if (w?.code === 'zapret_list_empty')
+		return _('IP list "%s" in the nfqws2 arguments has no addresses or is off and matches nothing.').format(w.params?.list || '');
 	return w?.message || String(w);
 }
 
@@ -2074,7 +2121,7 @@ function drainUciQueue() {
 		})
 		.then(() => Promise.all([
 			uciMod.changes('breakfree').catch(() => ({})),
-			needReload ? callStatusLive().catch(() => null) : Promise.resolve(null)
+			needReload ? callActionStatus().catch(() => null) : Promise.resolve(null)
 		]))
 		.then(([ chg, before ]) => {
 			hadChanges = Boolean(chg && chg.breakfree && chg.breakfree.length > 0);
@@ -2340,6 +2387,7 @@ function createRollbackBar(uciMod, opts) {
 
 // Reusable cross-view pending changes bar ("Unsaved changes (N) [Discard] [Apply]")
 // plus the post-Apply rollback toast & auto-rollback notice banner.
+// opts.status: the status the page has already loaded, saves one more request.
 function createPendingBar(uciMod, opts) {
 	opts = opts || {};
 	const labelEl = E('span', { 'class': 'bf-pending-title' });
@@ -2446,30 +2494,31 @@ function createPendingBar(uciMod, opts) {
 			});
 	});
 
-	refresh();
+	refresh(opts.status);
 	return { el, refresh, rollback: rbBar };
 }
 
+// Both return the full live status at the end, or null if it could not be read
 function waitActionDone(maxWaitMs) {
 	const deadline = Date.now() + (maxWaitMs || 8000);
-	const step = () => callStatusLive().then((d) => {
+	const step = () => callActionStatus().then((d) => {
 		if (!d?.action?.running)
-			return d;
+			return callStatusLive();
 		if (Date.now() >= deadline)
-			return Object.assign({}, d || {}, { _pending: true });
-		return new Promise((r) => setTimeout(r, 250)).then(step);
+			return callStatusLive().then((live) => Object.assign({}, live || {}, { _pending: true }));
+		return new Promise((r) => setTimeout(r, 200)).then(step);
 	}).catch(() => null);
 	return new Promise((r) => setTimeout(r, 180)).then(step);
 }
 
 function waitStatusSettled(prevRunId, maxWaitMs) {
 	const deadline = Date.now() + (maxWaitMs || 15000);
-	const step = () => callStatusLive().then((d) => {
+	const step = () => callActionStatus().then((d) => {
 		const curId = d?.status?.run_id || '';
 		if (curId && curId !== prevRunId && !d?.action?.running)
-			return d;
+			return callStatusLive();
 		if (Date.now() >= deadline)
-			return Object.assign({}, d || {}, { _pending: true, _prevRunId: prevRunId });
+			return callStatusLive().then((live) => Object.assign({}, live || {}, { _pending: true, _prevRunId: prevRunId }));
 		return new Promise((r) => setTimeout(r, 200)).then(step);
 	}).catch(() => null);
 	return new Promise((r) => setTimeout(r, 220)).then(step);
@@ -2521,7 +2570,7 @@ return baseclass.extend({
 	callLanDevices, callValidateNode, callValidateServer, callServerShareInfo,
 	callDnsDetect, callDnsSetup, callDnsRollback, callDnsApplyResolvers,
 	callSystemInterfaces, callUpdateRuleList, callInspectRuleList, callTestNode, callTestBalancer,
-	commitUci, stageUci, revertUci, createPendingBar, createRollbackBar, waitActionDone, describeApplyResult, allNodes, setNodeLatency, getNodeLatency, formatProfileName,
+	commitUci, stageUci, revertUci, createPendingBar, createRollbackBar, waitActionDone, describeApplyResult, allNodes, setNodeLatency, setNodeLatencies, pollVisible, getNodeLatency, formatProfileName,
 	BALANCER_STRATEGY_LABELS, formatDestinationLabel, formatNodeSpec, formatNodeProtocolParts, buildDestinationSelect,
 	loadCss, text, dot, pill, svgIcon, help, section, card, kv, table, feedback, link, killSwitchDocsUrl, uninstallDocsUrl, feedDocsUrl,
 	copyText, countryName, countryFlag, fmtCountryWithFlag, coreDisplayName, fmtShort, fmtRelative, fmtBytes, fmtRate, fmtUptime, formatSubUserinfo,

@@ -15,7 +15,8 @@ import * as uci from 'uci';
 
 const LIB = getenv('BREAKFREE_LIB') || '/usr/share/breakfree';
 const PID = fs.readlink('/proc/self') || `${time()}`;
-const st_mod = loadfile(`${LIB}/status.uc`)();
+const load = loadfile(`${LIB}/load.uc`)();
+const st_mod = load('status');
 const core_mod = st_mod.core;
 const subfilter_mod = st_mod.subfilter;
 const SUBS_DIR = st_mod.SUBS_DIR || '/etc/breakfree/subs';
@@ -30,6 +31,7 @@ function write_sub_cache(sub_id, nodes_arr) {
 	let dest = `${SUBS_DIR}/${sub_id}.json`;
 	let tmp = `${SUBS_DIR}/.${sub_id}.${PID}.tmp`;
 	let content = sprintf('%.J\n', nodes_arr);
+	if (fs.readfile(dest) == content) return true; // spare the flash
 	let fd = fs.open(tmp, 'w', 0o600);
 	if (!fd) return false;
 	let ok = (fd.write(content) == length(content));
@@ -71,7 +73,7 @@ const SUBS_LOCK_DIR = '/var/lock/breakfree-subs.lock.d';
 
 function acquire_subs_lock() {
 	if (!fs.stat('/var/lock')) fs.mkdir('/var/lock', 0o755);
-	for (let i = 0; i < 40; i++) {
+	for (let i = 0; i < 100; i++) { // 10 s
 		if (fs.mkdir(SUBS_LOCK_DIR, 0o700)) {
 			fs.writefile(`${SUBS_LOCK_DIR}/pid`, `${PID}\n`);
 			return true;
@@ -82,7 +84,7 @@ function acquire_subs_lock() {
 			fs.rmdir(SUBS_LOCK_DIR);
 			continue;
 		}
-		system('sleep 0.1 2>/dev/null || sleep 1');
+		sleep(100);
 	}
 	return false;
 }
@@ -1254,8 +1256,8 @@ function fetch_url(url, ua, opts) {
 	};
 
 	let cleanup = () => {
-		unregister_child();
 		system(`rm -rf ${st_mod.shell_quote(work)}`);
+		unregister_child();
 	};
 	let max_bytes = 8388608;
 	let cur_url = clean_url;
@@ -1527,8 +1529,7 @@ function fetch_and_parse_sub(sub, cfg, opts) {
 		return { ok: false, error: plan.error, via: sub.fetch_via };
 	}
 
-	global.BREAKFREE_PROBE_LIB = true;
-	let probe_mod = loadfile(`${LIB}/probe.uc`)();
+	let probe_mod = load('probe');
 	let last_res = null;
 	for (let cand in plan.candidates) {
 		if (time() >= deadline) break;
@@ -1730,33 +1731,31 @@ function update_subscription(sub_id, opts) {
 		return `${base}|${cred}`;
 	};
 
-	for (let idx = 0; idx < length(parsed.nodes); idx++) {
-		let n = parsed.nodes[idx];
-		let nm = trim(`${n.name || ''}`);
-		if (nm == '') continue;
+	// Gives every node the first previous node with the same key that nobody has yet. Nodes that share a key
+	// are taken in their previous order.
+	let assign_by = (key_of) => {
+		let waiting = {};
 		for (let pn in prev_list) {
-			if (claimed_prev[pn.id] || foreign_ids[pn.id]) continue;
-			if (trim(`${pn.name || ''}`) == nm) {
-				claimed_prev[pn.id] = true;
-				assigned_idx[idx] = pn.id;
+			let k = key_of(pn);
+			if (k == '' || claimed_prev[pn.id] || foreign_ids[pn.id]) continue;
+			waiting[k] ??= { ids: [], pos: 0 };
+			push(waiting[k].ids, pn.id);
+		}
+		for (let idx = 0; idx < length(parsed.nodes); idx++) {
+			if (assigned_idx[idx]) continue;
+			let w = waiting[key_of(parsed.nodes[idx])];
+			while (w && w.pos < length(w.ids)) {
+				let id = w.ids[w.pos++];
+				if (claimed_prev[id]) continue; // listed twice
+				claimed_prev[id] = true;
+				assigned_idx[idx] = id;
 				break;
 			}
 		}
-	}
-	for (let with_cred in [ true, false ]) {
-		for (let idx = 0; idx < length(parsed.nodes); idx++) {
-			if (assigned_idx[idx]) continue;
-			let sig = endpoint_sig(parsed.nodes[idx], with_cred);
-			for (let pn in prev_list) {
-				if (claimed_prev[pn.id] || foreign_ids[pn.id]) continue;
-				if (endpoint_sig(pn, with_cred) == sig) {
-					claimed_prev[pn.id] = true;
-					assigned_idx[idx] = pn.id;
-					break;
-				}
-			}
-		}
-	}
+	};
+	assign_by((n) => trim(`${n.name || ''}`));
+	assign_by((n) => endpoint_sig(n, true));
+	assign_by((n) => endpoint_sig(n, false));
 	for (let idx = 0; idx < length(parsed.nodes); idx++) {
 		let n = parsed.nodes[idx];
 		let sid = assigned_idx[idx];

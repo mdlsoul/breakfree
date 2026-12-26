@@ -25,14 +25,22 @@ return view.extend({
 		bf.loadCss();
 		return Promise.all([
 			bf.callStatus(),
-			uci.load('breakfree').catch(() => null),
-			bf.callPackagesStatus().catch(() => null)
+			uci.load('breakfree').catch(() => null)
 		]);
 	},
 
-	render: function([ initialData, _uciLoaded, initialPkg ]) {
+	render: function([ initialData ]) {
 		let curData = initialData;
-		const cachedUpdateAvailable = Boolean(initialPkg?.ok && initialPkg?.any_update);
+		// The package manager is slow, so the page does not wait for it
+		const updateLink = E('a', {
+			'href': bf.link('settings', 'updates'),
+			'class': 'bf-link',
+			'style': 'margin-right:4px;',
+			'hidden': 'hidden'
+		}, [ bf.text(_('Update available')) ]);
+		bf.callPackagesStatus().then((pkg) => {
+			updateLink.hidden = !(pkg?.ok && pkg.any_update);
+		}).catch(() => {});
 		const regionCache = {};
 
 		// --- 1. Connection status card (2-column x 4-row grid, no bottom spoiler) ---
@@ -43,6 +51,7 @@ return view.extend({
 		const alertsSlot = E('div', { 'class': 'bf-stack', 'style': 'margin-bottom:12px;' });
 		const summaryFeedback = bf.feedback('');
 		const pendingBar = bf.createPendingBar(uci, {
+			status: initialData,
 			feedbackEl: summaryFeedback,
 			onApplied: (st) => {
 				if (st) {
@@ -116,13 +125,9 @@ return view.extend({
 				subEl
 			]),
 			E('div', { 'class': 'bf-row' }, [
-				cachedUpdateAvailable ? E('a', {
-					'href': bf.link('settings', 'updates'),
-					'class': 'bf-link',
-					'style': 'margin-right:4px;'
-				}, [ bf.text(_('Update available')) ]) : null,
+				updateLink,
 				actionsSlot
-			].filter(Boolean))
+			])
 		]));
 		summaryBox.appendChild(alertsSlot);
 		summaryBox.appendChild(E('div', { 'class': 'bf-status-grid' }, [
@@ -144,15 +149,12 @@ return view.extend({
 		const statTrafficEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
 		const statTrafficSubEl = E('div', { 'class': 'bf-stat-sub' });
 		const statRateEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
+		const statRateSubEl = E('div', { 'class': 'bf-stat-sub' });
 		const statConnEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
 		const statConnSubEl = E('div', { 'class': 'bf-stat-sub' });
-		const statDpiEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
-		const statDpiSubEl = E('div', { 'class': 'bf-stat-sub' });
-		const statDpiBox = E('div', { 'class': 'bf-stat', 'style': 'display:none;' }, [
-			E('div', { 'class': 'bf-meta' }, [ bf.text(_('Zapret2 (nfqws2)')) ]),
-			statDpiEl,
-			statDpiSubEl
-		]);
+		const statDevEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
+		const statMemEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
+		const statMemSubEl = E('div', { 'class': 'bf-stat-sub' });
 		const statBlockedEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
 		const statBlockedBox = E('div', { 'class': 'bf-stat', 'style': 'display:none;' }, [
 			E('div', { 'class': 'bf-meta' }, [ bf.text(_('Packets blocked')) ]),
@@ -165,13 +167,22 @@ return view.extend({
 				statTrafficEl,
 				statTrafficSubEl
 			]),
-			E('div', { 'class': 'bf-stat' }, [ E('div', { 'class': 'bf-meta' }, [ bf.text(_('Current rate')) ]), statRateEl ]),
+			E('div', { 'class': 'bf-stat' }, [ E('div', { 'class': 'bf-meta' }, [ bf.text(_('Current rate')) ]), statRateEl, statRateSubEl ]),
 			E('div', { 'class': 'bf-stat' }, [
 				E('div', { 'class': 'bf-meta' }, [ bf.text(_('Active connections')) ]),
 				statConnEl,
 				statConnSubEl
 			]),
-			statDpiBox,
+			E('div', { 'class': 'bf-stat' }, [
+				E('div', { 'class': 'bf-meta' }, [ bf.text(_('Active devices')) ]),
+				statDevEl,
+				E('div', { 'class': 'bf-stat-sub' }, [ bf.text(_('in the last 5 minutes')) ])
+			]),
+			E('div', { 'class': 'bf-stat' }, [
+				E('div', { 'class': 'bf-meta' }, [ bf.text(_('Memory')) ]),
+				statMemEl,
+				statMemSubEl
+			]),
 			statBlockedBox,
 			E('div', { 'class': 'bf-stat' }, [ E('div', { 'class': 'bf-meta' }, [ bf.text(_('Core uptime')) ]), statUptimeEl ])
 		]));
@@ -458,7 +469,7 @@ return view.extend({
 			nodesListEl
 		]);
 		const balCache = {};
-		const openBal = {};
+		const openCells = {};
 
 		const openSwitchDefaultModal = () => {
 			const profId = curData?.live?.active_profile || uci.get('breakfree', 'main', 'active_profile') || '';
@@ -578,8 +589,7 @@ return view.extend({
 				const pollJob = () => bf.callJobStatus(job.id).then((st) => {
 					if (!st || !st.ok) throw new Error(st?.error || _('Check failed.'));
 					if (st.results) {
-						for (const [ tid, tres ] of Object.entries(st.results))
-							bf.setNodeLatency(tid, tres, 'urltest');
+						bf.setNodeLatencies(st.results, 'urltest');
 					}
 					if (st.status === 'running')
 						return new Promise((r) => setTimeout(r, 500)).then(pollJob);
@@ -635,10 +645,36 @@ return view.extend({
 		const renderUsageMetrics = (u) => {
 			const chips = [];
 			if (u.isDefault) chips.push(E('span', {}, [ bf.text(_('Profile default')) ]));
-			if (u.rules > 0) chips.push(E('span', {}, [ bf.text(_('Rules: %d').format(u.rules)) ]));
 			if (u.acls > 0) chips.push(E('span', {}, [ bf.text(_('Devices: %d').format(u.acls)) ]));
 			if (u.servers > 0) chips.push(E('span', {}, [ bf.text(_('Servers: %d').format(u.servers)) ]));
 			return chips.length ? E('div', { 'class': 'bf-item-sub bf-metrics' }, chips) : null;
+		};
+
+		const renderMoreButton = (key, hidden) => {
+			const expanded = Boolean(openCells[key]);
+			return E('button', {
+				'type': 'button',
+				'class': 'bf-cell-link bf-bal-more',
+				'aria-expanded': expanded ? 'true' : 'false',
+				'click': () => { openCells[key] = !expanded; renderNodesInUse(); }
+			}, [
+				E('span', { 'class': 'bf-bal-arrow', 'aria-hidden': 'true' }, [ bf.text(expanded ? '▾' : '▸') ]),
+				bf.text(expanded ? _('Show less') : _('%d more').format(hidden))
+			]);
+		};
+
+		const renderRulesCell = (dest, u) => {
+			const names = u.ruleNames;
+			const key = 'rules:' + dest;
+			const shown = openCells[key] ? names : names.slice(0, 3);
+			return E('td', { 'class': 'bf-col-rules', 'data-label': _('Rules') }, [
+				names.length
+					? E('div', { 'class': 'bf-rule-names' }, [
+						...shown.map((name) => E('div', {}, [ bf.text(name) ])),
+						names.length > 3 ? renderMoreButton(key, names.length - 3) : null
+					].filter(Boolean))
+					: E('span', { 'class': 'bf-meta' }, [ bf.text('—') ])
+			]);
 		};
 
 		const renderMetricPair = (a, b) => E('div', { 'class': 'bf-metrics' }, [
@@ -679,7 +715,7 @@ return view.extend({
 				const stLabel = _(bf.BALANCER_STRATEGY_LABELS[b.strategy || 'lowest_latency'] || 'Lowest latency');
 				const bc = balCache[b.id];
 				const mList = b.members || [];
-				const expanded = Boolean(openBal[b.id]);
+				const expanded = Boolean(openCells['bal:' + b.id]);
 				const shownMembers = expanded ? mList : mList.slice(0, 3);
 				const memberResMap = {};
 				if (bc?.res?.members) {
@@ -715,17 +751,8 @@ return view.extend({
 						bf.dot(_('No matching nodes, traffic blocked'), 'bad')
 					]));
 				}
-				if (mList.length > 3) {
-					memberItems.push(E('button', {
-						'type': 'button',
-						'class': 'bf-cell-link bf-bal-more',
-						'aria-expanded': expanded ? 'true' : 'false',
-						'click': () => { openBal[b.id] = !expanded; renderNodesInUse(); }
-					}, [
-						E('span', { 'class': 'bf-bal-arrow', 'aria-hidden': 'true' }, [ bf.text(expanded ? '▾' : '▸') ]),
-						bf.text(expanded ? _('Show less') : _('%d more').format(mList.length - 3))
-					]));
-				}
+				if (mList.length > 3)
+					memberItems.push(renderMoreButton('bal:' + b.id, mList.length - 3));
 
 				let latCell;
 				if (bc?.loading) {
@@ -767,6 +794,7 @@ return view.extend({
 							? E('div', { 'class': 'bf-bal-members' }, memberItems)
 							: E('div', { 'class': 'bf-item-sub' }, [ bf.text(_('No members')) ])
 					].filter(Boolean)),
+					renderRulesCell('bal:' + b.id, u),
 					E('td', { 'class': 'bf-col-lat', 'data-label': _('Latency') }, [ latCell ]),
 					E('td', { 'class': 'bf-col-reg', 'data-label': regColLabel }, [
 						E('span', { 'class': 'bf-meta' }, [ bf.text('—') ])
@@ -804,6 +832,7 @@ return view.extend({
 						E('div', { 'class': 'bf-item-title bf-mono' }, [ bf.text(ifn) ]),
 						renderUsageMetrics(u)
 					].filter(Boolean)),
+					renderRulesCell(ik, u),
 					E('td', { 'class': 'bf-col-lat', 'data-label': _('Latency') }, [ bf.dot(label, tone) ]),
 					E('td', { 'class': 'bf-col-reg', 'data-label': regColLabel }, [
 						E('span', { 'class': 'bf-meta' }, [ bf.text('—') ])
@@ -890,6 +919,7 @@ return view.extend({
 						renderUsageMetrics(u),
 						addrStr ? E('div', { 'class': 'bf-item-sub bf-mono' }, [ bf.text(addrStr) ]) : null
 					].filter(Boolean)),
+					renderRulesCell(n.id, u),
 					E('td', { 'class': 'bf-col-lat', 'data-label': _('Latency') }, [ latCell ]),
 					E('td', { 'class': 'bf-col-reg', 'data-label': regColLabel }, [ regCell ]),
 					E('td', { 'class': 'bf-col-act bf-full' }, [
@@ -917,6 +947,7 @@ return view.extend({
 							E('tr', {}, [
 								E('th', { 'class': 'bf-col-proto', 'scope': 'col' }, [ bf.text(_('Protocol')) ]),
 								E('th', { 'class': 'bf-col-node', 'scope': 'col' }, [ bf.text(_('Node')) ]),
+								E('th', { 'class': 'bf-col-rules', 'scope': 'col' }, [ bf.text(_('Rules')) ]),
 								E('th', { 'class': 'bf-col-lat', 'scope': 'col' }, [ bf.text(_('Latency')) ]),
 								E('th', { 'class': 'bf-col-reg', 'scope': 'col' }, [ bf.text(regColLabel) ]),
 								E('th', { 'class': 'bf-col-act', 'scope': 'col' })
@@ -1195,24 +1226,28 @@ return view.extend({
 			const ctr = live.counters || {};
 			const nowMs = Date.now();
 			if (proxyUp && ctr.ok && ctr.tproxy_bytes != null) {
-				const bytes = Number(ctr.tproxy_bytes);
-				statTrafficEl.textContent = bf.fmtBytes(bytes);
-				dom.content(statTrafficSubEl, [
-					renderMetricPair('TCP ' + bf.fmtBytes(ctr.tproxy_tcp_bytes || 0), 'UDP ' + bf.fmtBytes(ctr.tproxy_udp_bytes || 0))
-				]);
-				if (prevSample && bytes >= prevSample.bytes && (nowMs - prevSample.ts) >= 1000 && (nowMs - prevSample.ts) <= 20000) {
-					const rate = (bytes - prevSample.bytes) / ((nowMs - prevSample.ts) / 1000);
-					statRateEl.textContent = bf.fmtRate(rate);
+				const now = { up: Number(ctr.tproxy_up_bytes || 0), down: Number(ctr.tproxy_down_bytes || 0), ts: nowMs, table: ctr.table };
+				const sec = prevSample ? (nowMs - prevSample.ts) / 1000 : 0;
+				statTrafficEl.textContent = bf.fmtBytes(now.up + now.down);
+				dom.content(statTrafficSubEl, [ renderMetricPair('↓ ' + bf.fmtBytes(now.down), '↑ ' + bf.fmtBytes(now.up)) ]);
+				// Loading the rules again makes a new table with new counters
+				if (sec >= 1 && sec <= 20 && now.table === prevSample.table && now.up >= prevSample.up && now.down >= prevSample.down) {
+					const up = (now.up - prevSample.up) / sec;
+					const down = (now.down - prevSample.down) / sec;
+					statRateEl.textContent = bf.fmtRate(up + down);
+					dom.content(statRateSubEl, [ renderMetricPair('↓ ' + bf.fmtRate(down), '↑ ' + bf.fmtRate(up)) ]);
 				}
 				else {
 					statRateEl.textContent = '-';
+					dom.content(statRateSubEl, []);
 				}
-				prevSample = { bytes, ts: nowMs };
+				prevSample = now;
 			}
 			else {
 				statTrafficEl.textContent = '-';
 				dom.content(statTrafficSubEl, []);
 				statRateEl.textContent = '-';
+				dom.content(statRateSubEl, []);
 				prevSample = null;
 			}
 
@@ -1228,18 +1263,13 @@ return view.extend({
 				dom.content(statConnSubEl, []);
 			}
 
-			const showDpi = Boolean(zap.enabled || zap.running);
-			statDpiBox.style.display = showDpi ? '' : 'none';
-			if (showDpi) {
-				const zp = Number(ctr.zapret_packets || 0);
-				statDpiEl.textContent = _('%s pkts').format(zp.toLocaleString());
-				dom.content(statDpiSubEl, [
-					renderMetricPair(
-						'TCP ' + Number(ctr.zapret_tcp_packets || 0).toLocaleString(),
-						'UDP ' + Number(ctr.zapret_udp_packets || 0).toLocaleString()
-					)
-				]);
-			}
+			statDevEl.textContent = (proxyUp && ctr.ok && ctr.active_devices != null) ? String(ctr.active_devices) : '-';
+
+			const mem = live.memory || {};
+			statMemEl.textContent = mem.rss_kb ? bf.fmtBytes(mem.rss_kb * 1024) : '-';
+			statMemSubEl.textContent = mem.total_kb
+				? _('%s of %s available').format(bf.fmtBytes(mem.available_kb * 1024), bf.fmtBytes(mem.total_kb * 1024))
+				: '';
 
 			const blockedN = (ctr.ok && ctr.blocked_packets != null) ? Number(ctr.blocked_packets) : 0;
 			statBlockedBox.style.display = blockedN > 0 ? '' : 'none';
@@ -1262,7 +1292,7 @@ return view.extend({
 			if (!ev.target.closest('.bf-menu')) closeMenus();
 		});
 
-		poll.add(() => bf.callStatusLive().then((d) => {
+		bf.pollVisible(poll, summaryBox, () => bf.callStatusLive().then((d) => {
 			const nowRunning = Boolean(d?.action?.running);
 			if (prevPollActionRunning && !nowRunning) {
 				prevPollActionRunning = false;

@@ -14,29 +14,8 @@ const RUN = getenv('BREAKFREE_RUN') || '/var/run/breakfree';
 const TMP = '/tmp/breakfree';
 const PID = fs.readlink('/proc/self') || `${time()}`;
 
-const st_mod = loadfile(`${LIB}/status.uc`)();
-const match_mod = st_mod.match;
-const core_mod = st_mod.core;
-const nft_mod = loadfile(`${LIB}/nft.uc`)();
-const srv_mod = loadfile(`${LIB}/server.uc`)();
-const red_mod = loadfile(`${LIB}/redact.uc`)();
-const zapret_mod = st_mod.zapret;
-const awg_mod = st_mod.awg;
-global.BREAKFREE_GEO_LIB = true;
-const geo_mod = loadfile(`${LIB}/geodata.uc`)();
-
-function scrub_err(txt, cfg_obj) {
-	let secrets = red_mod.collect_config_secrets(cfg_obj, `${RUN}/bridge.secret`);
-	let clean = trim(red_mod.redact_text(txt || '', secrets));
-	let lines = filter(split(clean, '\n'), (l) => {
-		let s = trim(l);
-		return s != '' && !match(s, /^(Xray [0-9]|A unified platform|Reading config:)/);
-	});
-	let compact = length(lines) ? join('\n', lines) : clean;
-	if (length(compact) > 500)
-		compact = substr(compact, length(compact) - 500);
-	return compact;
-}
+const load = loadfile(`${LIB}/load.uc`)();
+const base = load('base');
 
 let opts = {
 	guard_only: false,
@@ -56,6 +35,37 @@ for (let a in ARGV) {
 	else if (a == '--force-core') opts.force_core = true;
 }
 
+if (opts.guard_only && !opts.boot && !opts.clear) {
+	let code = base.guard_run(opts.strict_engaged);
+	if (code != null) exit(code);
+}
+
+const run_sh = base.run_sh, write_checked = base.write_checked, temp_name = base.temp_name, run_steps = base.run_steps;
+const apply_guard_table = base.apply_guard_table;
+const JOURNALS = base.JOURNALS, DNS_PENDING = base.DNS_PENDING, GUARD_CHANGING = base.GUARD_CHANGING;
+const st_mod = load('status');
+const match_mod = st_mod.match;
+const core_mod = st_mod.core;
+const nft_mod = load('nft');
+const srv_mod = load('server');
+const red_mod = load('redact');
+const zapret_mod = st_mod.zapret;
+const awg_mod = st_mod.awg;
+const geo_mod = load('geodata');
+
+function scrub_err(txt, cfg_obj) {
+	let secrets = red_mod.collect_config_secrets(cfg_obj, `${RUN}/bridge.secret`);
+	let clean = trim(red_mod.redact_text(txt || '', secrets));
+	let lines = filter(split(clean, '\n'), (l) => {
+		let s = trim(l);
+		return s != '' && !match(s, /^(Xray [0-9]|A unified platform|Reading config:)/);
+	});
+	let compact = length(lines) ? join('\n', lines) : clean;
+	if (length(compact) > 500)
+		compact = substr(compact, length(compact) - 500);
+	return compact;
+}
+
 function mkdir_p(path) {
 	if (fs.stat(path))
 		return true;
@@ -68,21 +78,6 @@ function mkdir_p(path) {
 			fs.mkdir(cur, 0o755);
 	}
 	return fs.stat(path) != null;
-}
-
-// On a full file system write() and close() may still report success, so look at the size
-function write_checked(path, content, mode) {
-	let fd = fs.open(path, 'w', (mode != null) ? mode : 0o644);
-	if (!fd) return false;
-	let ok = (fd.write(content) == length(content));
-	ok = fd.close() && ok && fs.stat(path)?.size == length(content);
-	if (ok && mode != null) fs.chmod(path, mode);
-	if (!ok) fs.unlink(path);
-	return ok;
-}
-
-function temp_name(path) {
-	return replace(path, /[^\/]+$/, '') + `.${replace(path, /^.*\//, '')}.${PID}.tmp`;
 }
 
 function write_atomic(path, content, mode) {
@@ -125,25 +120,49 @@ function remove_file(path) {
 	return true;
 }
 
+// Replaces all of these [ path, text ] files or none. Returns the path that could not be written, or null.
+// Old contents are saved first, so putting them back needs no space.
+function publish_together(files) {
+	let steps = [], failed = null;
+	for (let f in files) {
+		let old = fs.readfile(f[0]);
+		if (old == f[1]) continue;
+		let s = { path: f[0], tmp: temp_name(f[0]), old: (old != null) ? `${temp_name(f[0])}.old` : null };
+		push(steps, s);
+		mkdir_p(replace(f[0], /\/[^\/]+$/, ''));
+		if (!write_checked(s.tmp, f[1], 0o644) || (s.old && !write_checked(s.old, old, 0o644))) {
+			failed = s.path;
+			break;
+		}
+	}
+	let done = [];
+	for (let s in (failed ? [] : steps)) {
+		if (!fs.rename(s.tmp, s.path)) {
+			failed = s.path;
+			break;
+		}
+		push(done, s);
+	}
+	if (failed)
+		for (let s in done) {
+			if (s.old) fs.rename(s.old, s.path);
+			else fs.unlink(s.path);
+		}
+	for (let s in steps)
+		for (let f in [ s.tmp, s.old ])
+			if (f && fs.stat(f)) fs.unlink(f);
+	return failed;
+}
+
 // The steps are listed in a journal before the first rename. If the run is killed or the power goes in the
 // middle, the next run, or the boot, does the rest: the files of two configs are never mixed. The journal
 // is on the flash only if files there change.
-const JOURNALS = [ `${DIR}/.journal.json`, `${RUN}/.journal.json` ];
 let journal = null;
 
 function prepare_commit() {
 	let path = JOURNALS[length(filter(file_steps, (s) => index(s.path, DIR) == 0)) ? 0 : 1];
 	journal = { path, tmp: temp_name(path) };
 	return write_checked(journal.tmp, sprintf('%.J\n', file_steps), 0o600);
-}
-
-function run_steps(steps) {
-	let ok = true;
-	for (let s in steps) {
-		if (s.tmp) ok = (!fs.stat(s.tmp) || fs.rename(s.tmp, s.path)) && ok;
-		else if (fs.stat(s.path)) ok = fs.unlink(s.path) && ok;
-	}
-	return ok;
 }
 
 function commit_files() {
@@ -162,16 +181,6 @@ function commit_files() {
 	file_steps = [];
 	journal = null;
 	return ok;
-}
-
-function finish_interrupted_commit() {
-	for (let path in JOURNALS) {
-		if (!fs.stat(path)) continue;
-		let steps = null;
-		try { steps = json(fs.readfile(path)); } catch (e) { steps = null; }
-		if (type(steps) == 'array' && !run_steps(steps)) continue;
-		fs.unlink(path);
-	}
 }
 
 function drop_files() {
@@ -289,17 +298,6 @@ function find_port_conflict(port, proto, own_srv_id, live_procs, claimed_ports, 
 	return null;
 }
 
-const ANSI_RE = regexp(`${chr(27)}\\[[0-9;]*[A-Za-z]`, 'g');
-
-function run_sh(cmd) {
-	let p = fs.popen(`${cmd} 2>&1`, 'r');
-	if (!p)
-		return { code: -1, out: 'popen failed' };
-	let out = p.read('all') ?? '';
-	let code = p.close();
-	return { code, out: trim(replace(out, ANSI_RE, '')) };
-}
-
 // '' if it cannot be computed; callers must not go on with that
 function sha256_file(path) {
 	let r = run_sh(`sha256sum ${st_mod.shell_quote(path)}`);
@@ -402,14 +400,15 @@ function sighup_dnscrypt(old_blocked, new_blocked, allowed_set, warnings, dnscry
 				waited_ms = (time() - t0) * 1000;
 				break;
 			}
-			system('sleep 0.1 2>/dev/null || sleep 1');
+			sleep(100);
 		}
 		if (result == 'timeout')
 			push(warnings, { rule_id: null, code: 'reload_timeout', params: { probe, wait_s: 5 }, message: `dnscrypt-proxy did not serve newly blocked "${probe}" within 5 s` });
 	}
 	else {
-		system('sleep 0.25 2>/dev/null || sleep 1');
-		waited_ms = 250;
+		// Nothing to ask for: give it time to read shorter lists, before dnsmasq forgets its old answers
+		sleep(500);
+		waited_ms = 500;
 	}
 
 	run_sh('killall -HUP dnsmasq');
@@ -465,57 +464,6 @@ function pick_extra_tproxy_ports(cfg, dns_listen, live_procs, mac_acls) {
 	}
 	if (length(found) < need) return null;
 	return found;
-}
-
-function is_tproxy_listening(port) {
-	let tport = +(port || 12345);
-	if (!tport || tport < 1 || tport > 65535) return false;
-	let hex_p = sprintf('%04X', tport);
-	for (let f in [ '/proc/net/tcp', '/proc/net/tcp6' ]) {
-		let txt = fs.readfile(f) || '';
-		for (let line in split(txt, '\n')) {
-			let parts = split(trim(line), /[ \t]+/);
-			if (length(parts) >= 4 && index(parts[1], `:${hex_p}`) >= 0 && parts[3] == '0A')
-				return true;
-		}
-	}
-	return false;
-}
-
-function set_strict_gate(guard_text, engaged, lan_ifaces) {
-	return replace(guard_text, /chain strict \{\n([^\n]*oifname[^\n]*\n)?\}/, engaged
-		? `chain strict {\n${nft_mod.strict_drop_rule(lan_ifaces)}\n}`
-		: 'chain strict {\n}');
-}
-
-// Replace the guard table in one transaction. On failure the previous table stays in the kernel. The
-// file is also included by fw4 (see ruleset-post/10-breakfree.nft), which brings the table back
-// together with the firewall after `firewall stop`. The fw4 lock keeps a firewall reload that has
-// already read the old file from loading the old table after the new one.
-function apply_guard_table(text, errors) {
-	let path = st_mod.shell_quote(st_mod.NFT_GUARD);
-	let gate = `${RUN}/fw4.d/15-gate.nft`; // see close-gate in tproxy.sh
-	let locked = (cmd) => run_sh(`flock /var/run/fw4.lock sh -c ${st_mod.shell_quote(cmd)}`);
-	if (text == '') {
-		locked(`rm -f ${path} ${gate}; nft delete table inet breakfree_guard`);
-		return true;
-	}
-	// The kernel copy may differ from the file: logwrap.sh adds the strict drop directly
-	let staged = `${RUN}/.guard.nft.${PID}.tmp`;
-	if (!write_checked(staged, text)) {
-		push(errors, 'kill-switch guard was not applied: not enough space in /var/run');
-		return false;
-	}
-	let changed = (text != fs.readfile(st_mod.NFT_GUARD));
-	let res = locked(`nft -f ${st_mod.shell_quote(staged)} && mv -f ${st_mod.shell_quote(staged)} ${path} && rm -f ${gate}`);
-	if (res.code != 0) {
-		fs.unlink(staged);
-		push(errors, `kill-switch guard was not applied: ${res.out}`);
-		return false;
-	}
-	if (changed)
-		run_sh(`${LIB}/tproxy.sh flush-offloaded`);
-	return true;
 }
 
 function guard_table_valid(text, errors) {
@@ -652,7 +600,7 @@ mkdir_p(`${RUN}/patterns`);
 mkdir_p(`${RUN}/servers`);
 mkdir_p(`${RUN}/fw4.d`);
 
-finish_interrupted_commit();
+base.finish_interrupted_commit();
 for (let f in (fs.glob(`${DIR}/.*.tmp`) || [])) // left by a run that was killed; the caller holds the lock
 	fs.unlink(f);
 
@@ -734,7 +682,7 @@ for (let r in (cfg.rules || [])) {
 }
 if (cfg.zapret.enabled == '1') {
 	let zls = (type(cfg.zapret.exclude_list) == 'array') ? cfg.zapret.exclude_list : (cfg.zapret.exclude_list ? [ cfg.zapret.exclude_list ] : []);
-	for (let lid in zls)
+	for (let lid in [ ...zls, ...zapret_mod.custom_list_ids(cfg.zapret) ])
 		needed_list_ids[lid] = true;
 }
 let list_entries_map = {};
@@ -750,6 +698,9 @@ let blocked_entries = [];
 let direct_exc_candidates = [];
 let rule_summaries = [];
 let fakedns_rules_for_check = [];
+// Only for the warning of check_reality_dest()
+let needs_fakedns_check = length(filter(cfg.servers || [], (s) => s.enabled == '1' && s.protocol == 'vless'
+	&& (s.security || 'reality') == 'reality' && match_mod.is_domain(srv_mod.dest_host(s.reality_dest) || ''))) > 0;
 let rule_idx = 0;
 
 function each_parent_suffix(dom, cb) {
@@ -881,7 +832,7 @@ for (let r in cfg.rules) {
 		pattern_files[`${RUN}/patterns/${r.id}.txt`] = length(lines) ? (join('\n', lines) + '\n') : '';
 	}
 
-	if (enabled && in_active_profile && r.fakedns == '1' && length(pat_keys)) {
+	if (needs_fakedns_check && enabled && in_active_profile && r.fakedns == '1' && length(pat_keys)) {
 		push(fakedns_rules_for_check, {
 			id: r.id,
 			name: r.name || r.id,
@@ -1063,8 +1014,7 @@ let list_text = (l) => length(l) ? (join('\n', l) + '\n') : '';
 // accepted.json describes that config. accepted-guard.json survives a reboot and holds what is needed to
 // build its guard again, because UCI may hold a rejected config by then. The protected CIDRs and the
 // name lists of the accepted config are in /etc/breakfree too.
-let ACCEPTED = `${RUN}/accepted.json`;
-let SAVED_GUARD = `${DIR}/accepted-guard.json`;
+const ACCEPTED = base.ACCEPTED, SAVED_GUARD = base.SAVED_GUARD;
 // The exported text includes changes that are set but not committed, like the config loaded above. After
 // a reboot only the committed part is left, and then the hash differs.
 let uci_text = run_sh('uci -q export breakfree');
@@ -1104,7 +1054,10 @@ let exempt_new_nodes = (nodes) => {
 
 // 4. Generate & validate proxy core JSON + TProxy nftables + inbound servers + zapret2
 let caps = core_mod.detect_cores();
+// fw4 finds nothing while the network is starting or being reconfigured. The rules must then keep the interfaces
+// of the accepted config: with none at all they would name br-lan, which may not exist on this router.
 let lan_ifaces = st_mod.fw4_zone_ifaces('lan');
+if (!length(lan_ifaces) && type(saved?.lan_ifaces) == 'array') lan_ifaces = saved.lan_ifaces;
 let wan_ifaces = st_mod.fw4_zone_ifaces('wan');
 let core_name = null;
 let core_changed = false;
@@ -1278,8 +1231,9 @@ if (!opts.guard_only && !opts.boot) {
 	let resolve_node_ips = () => {
 		if (node_ips) return;
 		node_ips = zapret_mod.collect_node_ips(nodes_for_ips, match_mod, listen);
-		write_atomic(zapret_mod.NODES_EXCLUDE, node_ips.file_content, 0o644);
-		zapret_status.excluded_nodes = length(node_ips.v4) + length(node_ips.v6);
+		// With zapret2 on, it is published together with the other files of the strategy
+		if (cfg.zapret.enabled != '1') write_atomic(zapret_mod.NODES_EXCLUDE, node_ips.file_content, 0o644);
+		zapret_status.excluded_nodes = length(node_ips.for_zapret.v4) + length(node_ips.for_zapret.v6);
 	};
 	if (cfg.globals.enabled == '1') {
 		if (!core_name) {
@@ -1525,10 +1479,7 @@ if (!opts.guard_only && !opts.boot) {
 			let capture_cidrs = { v4: [], v6: [] };
 			let capture_ports = { tcp: [], udp: [] };
 			let all_ports_captured = (cfg.globals.capture_tcp_mode == 'all' && cfg.globals.capture_udp_mode == 'all');
-			let push_cap_cidr = (raw_entry, rule_obj) => {
-				let c = (substr(raw_entry, 0, 3) == 'ip:')
-					? { kind: 'cidr', value: substr(raw_entry, 3) }
-					: match_mod.classify(raw_entry);
+			let push_cap_cidr = (c, rule_obj) => {
 				if (c.kind == 'cidr' && c.value) {
 					let v = lc(trim(c.value));
 					let v6 = (index(v, ':') >= 0);
@@ -1581,10 +1532,11 @@ if (!opts.guard_only && !opts.boot) {
 				// Block rules need the capture too, otherwise the address stays reachable on other ports
 				if (r.action != 'proxy' && r.action != 'block') continue;
 				let entries = (type(r.entry) == 'array') ? r.entry : (r.entry ? [ r.entry ] : []);
-				for (let e in entries) push_cap_cidr(e, r);
+				for (let e in entries) push_cap_cidr(match_mod.classify(e), r);
 				let rlists = (type(r.remote_list) == 'array') ? r.remote_list : (r.remote_list ? [ r.remote_list ] : []);
 				for (let lid in rlists) {
-					for (let le in (list_entries_map[lid] || [])) push_cap_cidr(le, null);
+					for (let le in (list_entries_map[lid] || []))
+						if (substr(le, 0, 7) != 'domain:') push_cap_cidr(match_mod.classify_list_line(le), null);
 				}
 			}
 
@@ -1745,36 +1697,49 @@ if (!opts.guard_only && !opts.boot) {
 	}
 	later(stage_file, `${RUN}/valid-servers.json`, sprintf('%.J\n', valid_srv_specs), 0o644);
 
+	// Same condition as in logwrap.sh. OpenWrt 23.05 has no such package, so it cannot be a dependency
+	if (cfg.globals.remote_syslog_enabled == '1' && !fs.stat('/usr/lib/ucode/socket.so'))
+		push(warnings, { code: 'syslog_no_module', message: 'Remote syslog is off: the ucode-mod-socket package is not installed.' });
+
 	// Zapret2 validation + artifacts (skip list conversion when zapret is disabled)
 	if (cfg.zapret.enabled == '1') {
 		let z_excl_hosts = (type(cfg.zapret.exclude_hosts) == 'array') ? cfg.zapret.exclude_hosts : (cfg.zapret.exclude_hosts ? [ cfg.zapret.exclude_hosts ] : []);
 		let z_excl_ips = (type(cfg.zapret.exclude_ips) == 'array') ? cfg.zapret.exclude_ips : (cfg.zapret.exclude_ips ? [ cfg.zapret.exclude_ips ] : []);
 		let z_excl_lists = (type(cfg.zapret.exclude_list) == 'array') ? cfg.zapret.exclude_list : (cfg.zapret.exclude_list ? [ cfg.zapret.exclude_list ] : []);
 		let z_ipset_files = [];
-		for (let lid in z_excl_lists) {
-			if (!match_mod.is_section(lid)) continue;
-			let raw_entries = list_entries_map[lid] || st_mod.read_rule_list_entries(lid);
+		let z_list_texts = {};
+		let render_ip_list = (lid, keep_empty) => {
+			let raw_entries = list_entries_map[lid] || (keep_empty ? [] : st_mod.read_rule_list_entries(lid));
 			let plain_cidrs = [];
 			for (let e in raw_entries) {
 				if (substr(e, 0, 3) == 'ip:') {
 					let v = substr(e, 3);
-					if (v != '') push(plain_cidrs, v);
+					if (match_mod.is_ip_or_cidr(v)) push(plain_cidrs, v);
 					continue;
 				}
 				let c = match_mod.classify(e);
 				if ((c.kind == 'cidr' || c.kind == 'ip') && c.value)
 					push(plain_cidrs, c.value);
 			}
-			if (length(plain_cidrs)) {
-				let zlp = `${RUN}/zapret-list-${lid}.txt`;
-				write_atomic(zlp, join('\n', plain_cidrs) + '\n', 0o644);
-				push(z_ipset_files, zlp);
+			if (!length(plain_cidrs)) {
+				if (!keep_empty) return null;
+				push(plain_cidrs, '255.255.255.255');
+				push(warnings, { code: 'zapret_list_empty', params: { list: list_name_map[lid] }, message: `IP list "${list_name_map[lid]}" in the nfqws2 arguments has no addresses or is off and matches nothing.` });
 			}
+			let zlp = `${RUN}/zapret-list-${lid}.txt`;
+			z_list_texts[zlp] = join('\n', plain_cidrs) + '\n';
+			return zlp;
+		};
+		for (let lid in z_excl_lists) {
+			let zlp = match_mod.is_section(lid) ? render_ip_list(lid, false) : null;
+			if (zlp) push(z_ipset_files, zlp);
 		}
-		write_atomic(zapret_mod.HOSTS_EXCLUDE, length(z_excl_hosts) ? (join('\n', z_excl_hosts) + '\n') : '', 0o644);
-		write_atomic(zapret_mod.IPS_EXCLUDE, length(z_excl_ips) ? (join('\n', z_excl_ips) + '\n') : '', 0o644);
-
-		let zres = zapret_mod.validate_and_render(cfg.zapret, wan_ifaces, node_ips, z_ipset_files);
+		// nfqws2 applies a profile to every address when its --ipset is empty, so an empty list gets one
+		// address that never matches
+		let z_list_files = {};
+		for (let lid in zapret_mod.custom_list_ids(cfg.zapret))
+			if (match_mod.is_section(lid) && list_name_map[lid]) z_list_files[lid] = render_ip_list(lid, true);
+		let zres = zapret_mod.validate_and_render(cfg.zapret, wan_ifaces, node_ips?.for_zapret, z_ipset_files, z_list_files);
 		for (let w in zres.warnings) push(warnings, w);
 		if (!zres.ok) {
 			zapret_status.ok = false;
@@ -1783,6 +1748,8 @@ if (!opts.guard_only && !opts.boot) {
 		else if (!zres.bin) {
 			zapret_status.ok = false;
 			push(zapret_errors, 'zapret2 enabled, but nfqws2 binary not found');
+			// Not part of the strategy, and the next run needs these addresses if DNS is down
+			if (node_ips) write_atomic(zapret_mod.NODES_EXCLUDE, node_ips.file_content, 0o644);
 		}
 		else if (zres.pending_wan) {
 			// WAN is not up yet (e.g. PPPoE dialing at boot); wait for hotplug without failing
@@ -1791,26 +1758,35 @@ if (!opts.guard_only && !opts.boot) {
 			if (fs.stat(`${RUN}/zapret.nft`)) fs.unlink(`${RUN}/zapret.nft`);
 		}
 		else {
-			let prev_znft = fs.readfile(`${RUN}/zapret.nft`);
 			let zok = true;
-			if (opts.force_core || prev_status?.zapret?.ok === false || prev_znft != zres.nft) {
-				let znft_tmp = `${RUN}/.zapret.nft.${PID}.tmp`;
-				fs.writefile(znft_tmp, zres.nft);
-				let zchk = run_sh(`nft -c -f ${st_mod.shell_quote(znft_tmp)}`);
+			if (opts.force_core || prev_status?.zapret?.ok === false || fs.readfile(`${RUN}/zapret.nft`) != zres.nft) {
+				let znft_tmp = `${RUN}/.zapret-check.nft.${PID}.tmp`;
+				let zchk = write_checked(znft_tmp, zres.nft)
+					? run_sh(`nft -c -f ${st_mod.shell_quote(znft_tmp)}`)
+					: { code: 1, out: 'not enough space in /var/run' };
+				fs.unlink(znft_tmp);
 				if (zchk.code != 0) {
-					fs.unlink(znft_tmp);
-					zapret_status.ok = false;
 					zok = false;
 					push(zapret_errors, `zapret2 nftables check failed: ${zchk.out}`);
 				}
-				else {
-					fs.rename(znft_tmp, `${RUN}/zapret.nft`);
-				}
 			}
 			if (zok) {
-				write_atomic(`${RUN}/zapret.args`, `${zres.nfqws_args}\n`, 0o644);
-				write_atomic(`${RUN}/zapret.bin`, `${zres.bin}\n`, 0o644);
+				// A running nfqws2 reads changed lists by itself, so they change only with an accepted strategy
+				let failed = publish_together([
+					...(node_ips ? [ [ zapret_mod.NODES_EXCLUDE, node_ips.file_content ] ] : []),
+					[ zapret_mod.HOSTS_EXCLUDE, length(z_excl_hosts) ? (join('\n', z_excl_hosts) + '\n') : '' ],
+					[ zapret_mod.IPS_EXCLUDE, length(z_excl_ips) ? (join('\n', z_excl_ips) + '\n') : '' ],
+					...map(keys(z_list_texts), (path) => [ path, z_list_texts[path] ]),
+					[ `${RUN}/zapret.nft`, zres.nft ],
+					[ `${RUN}/zapret.args`, `${zres.nfqws_args}\n` ],
+					[ `${RUN}/zapret.bin`, `${zres.bin}\n` ]
+				]);
+				if (failed) {
+					zok = false;
+					push(zapret_errors, `cannot write ${failed}; zapret2 keeps its last strategy`);
+				}
 			}
+			if (!zok) zapret_status.ok = false;
 		}
 	}
 
@@ -1866,10 +1842,7 @@ if (cfg.killswitch.enabled == '1') {
 		let ks_geo_res = length(ks_geoip_tags)
 			? geo_mod.extract_geoip_cidrs(`${asset_dir}/geoip.dat`, ks_geoip_tags, geo_mod.MAX_GEOIP_CAPTURE)
 			: { ok: true, tags: {} };
-		let add_prot_cidr = (raw, rule_obj) => {
-			let c = (substr(raw, 0, 3) == 'ip:')
-				? { kind: 'cidr', value: substr(raw, 3) }
-				: match_mod.classify(raw);
+		let add_prot_cidr = (c, rule_obj) => {
 			let v = lc(trim(c.value || ''));
 			if ((c.kind == 'cidr' || c.kind == 'ip') && v != '') {
 				let v6 = (index(v, ':') >= 0);
@@ -1914,10 +1887,11 @@ if (cfg.killswitch.enabled == '1') {
 			if (r.enabled != '1' || r.kill_switch != '1' || r.action != 'proxy') continue;
 			if (r.profile && r.profile != '' && r.profile != active_prof_id) continue;
 			let entries = (type(r.entry) == 'array') ? r.entry : (r.entry ? [ r.entry ] : []);
-			for (let e in entries) add_prot_cidr(e, r);
+			for (let e in entries) add_prot_cidr(match_mod.classify(e), r);
 			let rlists = (type(r.remote_list) == 'array') ? r.remote_list : (r.remote_list ? [ r.remote_list ] : []);
 			for (let lid in rlists)
-				for (let le in (list_entries_map[lid] || [])) add_prot_cidr(le, r);
+				for (let le in (list_entries_map[lid] || []))
+					if (substr(le, 0, 7) != 'domain:') add_prot_cidr(match_mod.classify_list_line(le), r);
 		}
 		for (let rs in rule_summaries) {
 			if (ks_partial_rules[rs.id] && rs.state == 'protected')
@@ -1948,16 +1922,8 @@ else {
 
 // 5. Guard + fw4 includes, then publish the accepted config
 let is_strict = (ks) => (ks.enabled == '1' && ks.mode == 'strict');
-// The strict gate may open only if the running core, the table in the kernel and the accepted config
-// belong together, and never while the service is being stopped
-let swap_complete = () => {
-	let active = fs.readfile(`${RUN}/fw4.d/20-tproxy.nft`);
-	let running = trim(fs.readfile(`${RUN}/core.running.sha256`) || '');
-	return active != null && !fs.stat(`${RUN}/tproxy-pending`) && !fs.stat(`${RUN}/stopping`) && active == fs.readfile(`${RUN}/tproxy.nft`)
-		&& running != '' && index(active, `# core ${running}\n`) == 0 && st_mod.has_nft_table('breakfree');
-};
 let engaged_for = (strict, port) => strict && (opts.strict_engaged ||
-	!(live_procs.core && is_tproxy_listening(port) && swap_complete()));
+	!(live_procs.core && base.tcp_listening(port) && base.swap_complete()));
 let fw = prev_status?.firewall ?? { result: 'ok', code: 0, time: now };
 let rejected = keep_accepted || length(core_errors) > 0;
 let describe_accepted = (port) => ({
@@ -1990,8 +1956,6 @@ let stage_lists = () => {
 		ok = ok && stage_file(path, text, 0o644);
 	return ok;
 };
-// Exists from before the name lists change until dnscrypt-proxy has loaded them
-const DNS_PENDING = `${RUN}/dns-pending`;
 let commit_lists = () => {
 	let before = list_lines(fs.readfile(NAME_LISTS[0]) || '');
 	let changed = length(filter(file_steps, (x) => x.path == NAME_LISTS[0] || x.path == NAME_LISTS[1])) > 0;
@@ -2012,15 +1976,16 @@ let commit_lists = () => {
 let apply_saved_guard = (want_strict, srv_text, run_reload) => {
 	let old = saved.cfg;
 	let ks = want_strict ? { ...old.killswitch, enabled: '1', mode: 'strict' } : old.killswitch;
-	let ok = apply_guard_table(nft_mod.render_guard_table({ ...old, killswitch: ks }, saved.lan_ifaces,
-		engaged_for(is_strict(ks), saved.tproxy_port), saved.fail_closed || {}, load_protected()), guard_errors);
+	let text = nft_mod.render_guard_table({ ...old, killswitch: ks }, saved.lan_ifaces, true, saved.fail_closed || {}, load_protected());
+	// Early in the boot the LAN interfaces are not known yet
+	let ok = base.apply_gate(text, {
+		strict: is_strict(ks), engaged: opts.strict_engaged, port: saved.tproxy_port,
+		drop_rule: nft_mod.strict_drop_rule(opts.boot ? saved.lan_ifaces : lan_ifaces)
+	}, guard_errors);
 	fw = apply_fw4_includes(nft_mod.render_guard_dstnat(old, saved.lan_ifaces), srv_text, run_reload, guard_errors, prev_status?.firewall);
 	return ok;
 };
 
-// Exists while the guard in the kernel may belong to a config that is not accepted yet. If a run finds it,
-// an earlier one was killed at that point, and the guard is built from the accepted description again.
-const GUARD_CHANGING = `${RUN}/guard-changing`;
 let guard_unsure = !!fs.stat(GUARD_CHANGING);
 
 if (opts.boot) {
@@ -2088,7 +2053,7 @@ if (!opts.boot && rejected && accepted) {
 		if (apply_saved_guard(false, saved.server_rules ?? fs.readfile(st_mod.NFT_SRV), true)) fs.unlink(GUARD_CHANGING);
 	}
 	else if (text != '')
-		apply_guard_table(set_strict_gate(text, engaged_for(strict, accepted.tproxy_port), lan_ifaces), guard_errors);
+		base.apply_gate(text, { strict, engaged: opts.strict_engaged, drop_rule: nft_mod.strict_drop_rule(lan_ifaces), port: accepted.tproxy_port }, guard_errors);
 	else if (saved)
 		apply_saved_guard(false, fs.readfile(st_mod.NFT_SRV), true);
 	if (node_hosts_exempted)
@@ -2150,9 +2115,8 @@ if (opts.guard_only && prev_status) {
 		zapret_status = prev_status.zapret;
 }
 
-const TABLE_REFUSED = 'nftables refused the transparent proxy table; the proxy core is stopped until it can be loaded';
-errors = filter(errors, (e) => e != TABLE_REFUSED);
-if (fs.stat(`${RUN}/table-refused`)) push(errors, TABLE_REFUSED);
+errors = filter(errors, (e) => e != base.TABLE_REFUSED);
+if (fs.stat(`${RUN}/table-refused`)) push(errors, base.TABLE_REFUSED);
 
 // 6. Deduplicate identical error messages and write atomic status.json
 for (let arr in [ core_errors, guard_errors, server_errors, zapret_errors ])

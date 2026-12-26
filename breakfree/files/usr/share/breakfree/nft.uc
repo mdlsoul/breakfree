@@ -7,6 +7,9 @@
 
 'use strict';
 
+const base = loadfile(`${getenv('BREAKFREE_LIB') || '/usr/share/breakfree'}/load.uc`)()('base');
+const nft_ifset = base.nft_ifset, strict_drop_rule = base.strict_drop_rule;
+
 const TPROXY_MARK = '0x00000001';
 const DIRECT_BYPASS_MARK = '0x000000fe';
 const CORE_BYPASS_MARK = '0x000000ff';
@@ -103,27 +106,20 @@ function port_match_expr(spec) {
 	return `th dport { ${spec} }`;
 }
 
-function nft_ifset(ifaces) {
-	let clean = filter(map(ifaces ?? [], (x) => replace(trim(x), /[^A-Za-z0-9_.-]/g, '')), (x) => x != '');
-	if (!length(clean))
-		return '{ "br-lan" }';
-	return `{ ${join(', ', map(clean, (x) => `"${x}"`))} }`;
-}
+// The same network is checked for several sets, and there can be tens of thousands
+let _valid_v4 = {}, _valid_v6 = {};
 
 function is_valid_ipv4_or_cidr(s) {
+	if (_valid_v4[s] != null) return _valid_v4[s];
 	let m = match(s, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(\/([0-9]{1,2}))?$/);
-	if (!m) return false;
-	for (let i = 1; i <= 4; i++)
-		if (+m[i] > 255) return false;
-	if (m[6] != null && +m[6] > 32) return false;
-	return true;
+	return _valid_v4[s] = (m != null && +m[1] <= 255 && +m[2] <= 255 && +m[3] <= 255 && +m[4] <= 255
+		&& (m[6] == null || +m[6] <= 32));
 }
 
 function is_valid_ipv6_or_cidr(s) {
+	if (_valid_v6[s] != null) return _valid_v6[s];
 	let m = match(s, /^([0-9a-f:]+)(\/([0-9]{1,3}))?$/);
-	if (!m || index(m[1], ':') < 0) return false;
-	if (m[3] != null && +m[3] > 128) return false;
-	return true;
+	return _valid_v6[s] = (m != null && index(m[1], ':') >= 0 && (m[3] == null || +m[3] <= 128));
 }
 
 function acl_src_expr(acl) {
@@ -154,6 +150,19 @@ function collect_valid_cidrs(list, validator) {
 }
 
 // Named interval sets of the guard table (kernel auto-merge, no 4096 truncation)
+// Devices whose traffic went to the core in the last 5 minutes, for the Status page. By MAC, so IPv4 and IPv6
+// of one device count once. Always a rule of its own: with a full set or an interface without MAC addresses
+// the rule does not match, and in one rule with tproxy the packet would go on to the drop rule.
+const DEVICE_SET = [
+	'  set active_devices {',
+	'    type ether_addr',
+	'    size 1024',
+	'    flags dynamic,timeout',
+	'    timeout 5m',
+	'  }'
+];
+const DEVICE_RULE = '    update @active_devices { ether saddr }';
+
 function render_guard_sets(cfg, protected_cidrs) {
 	if (cfg.killswitch.enabled != '1')
 		return '';
@@ -266,11 +275,6 @@ function render_guard_forward(cfg, lan_ifaces, fail_closed_acl_ids, protected_ci
 	]) + '\n';
 }
 
-function strict_drop_rule(lan_ifaces) {
-	let ifset = nft_ifset(lan_ifaces);
-	return `iifname ${ifset} oifname != ${ifset} counter drop comment "breakfree: strict killswitch"`;
-}
-
 // Loaded by logwrap.sh the moment the core dies
 function render_strict_drop(lan_ifaces) {
 	return `add rule inet breakfree_guard strict ${strict_drop_rule(lan_ifaces)}\n`;
@@ -373,6 +377,7 @@ function udp_steering_chains(steer, ports, families, drop_rule, cap) {
 		for (let kind in [ 'direct', 'proxy', 'block', 'fake' ])
 			push(chains,
 				`  chain udp_${kind}_${fam} {`,
+				...(kind == 'block' ? [] : [ DEVICE_RULE ]),
 				`    meta l4proto udp tproxy ${ip} to ${dst}:${ports[kind]} meta mark set ${TPROXY_MARK} ${CAPTURED_SET} accept`,
 				drop_rule,
 				'  }'
@@ -508,6 +513,7 @@ function render_tproxy_table(cfg, lan_ifaces, node_ips_v4, node_ips_v6, fail_clo
 				let name = `acl_${a.id}_${fam}_${l4}`;
 				push(acl_chains,
 					`  chain ${name} {`,
+					DEVICE_RULE,
 					`    meta l4proto ${l4} tproxy ${fam == 'v6' ? 'ip6 to [::1]' : 'ip to 127.0.0.1'}:${own_port} meta mark set ${TPROXY_MARK}${l4 == 'udp' ? ' ' + CAPTURED_SET : ''} accept`,
 					drop_rule,
 					'  }'
@@ -536,6 +542,7 @@ function render_tproxy_table(cfg, lan_ifaces, node_ips_v4, node_ips_v6, fail_clo
 	for (let fam in (ipv6 ? [ 'v4', 'v6' ] : [ 'v4' ]))
 		push(tcp_chains,
 			`  chain tproxy_${fam}_tcp {`,
+			DEVICE_RULE,
 			`    meta l4proto tcp tproxy ${fam == 'v6' ? 'ip6 to [::1]' : 'ip to 127.0.0.1'}:${tport} meta mark set ${TPROXY_MARK} accept`,
 			drop_rule,
 			'  }'
@@ -573,7 +580,12 @@ function render_tproxy_table(cfg, lan_ifaces, node_ips_v4, node_ips_v6, fail_clo
 			`    elements = { ${join(', ', cap_v6)} }`,
 			'  }'
 		] : []),
+		...DEVICE_SET,
 		...steering.sets,
+		'  chain tproxy_established {',
+		DEVICE_RULE,
+		`    meta mark set ${TPROXY_MARK} counter accept comment "breakfree: tproxy established tcp"`,
+		'  }',
 		...tcp_chains,
 		...steering.chains,
 		...acl_chains,
@@ -590,6 +602,9 @@ function render_tproxy_table(cfg, lan_ifaces, node_ips_v4, node_ips_v6, fail_clo
 		'    type filter hook output priority mangle; policy accept;',
 		`    oifname ${ifset} meta l4proto udp ct mark and ${CAPTURED_CT} == 0 fib saddr type != local ${CAPTURED_SET}`,
 		`    oifname "lo" meta l4proto udp fib saddr type != local counter drop comment "breakfree: answer for a flow with an old nat entry"`,
+		// Answers of the core to the devices. Its sockets are transparent, others are not
+		`    oifname ${ifset} meta l4proto tcp socket transparent 1 counter comment "breakfree: tproxy reply tcp"`,
+		`    oifname ${ifset} meta l4proto udp socket transparent 1 counter comment "breakfree: tproxy reply udp"`,
 		'  }',
 		'',
 		'  chain prerouting {',
@@ -597,7 +612,7 @@ function render_tproxy_table(cfg, lan_ifaces, node_ips_v4, node_ips_v6, fail_clo
 		`    iifname != ${ifset} return`,
 		`    meta mark { ${DIRECT_BYPASS_MARK}, ${CORE_BYPASS_MARK} } return`,
 		'    # Fast path for established TProxy TCP sockets (skips per-packet FIB/set/ACL lookups)',
-		`    meta l4proto tcp socket transparent 1 meta mark set ${TPROXY_MARK} accept`,
+		'    meta l4proto tcp socket transparent 1 goto tproxy_established',
 		'    fib daddr type local return',
 		`    meta l4proto { icmp, ipv6-icmp } ct mark and ${CAPTURED_CT} == ${CAPTURED_CT} counter drop comment "breakfree: icmp error of proxied udp"`,
 		'    meta l4proto { tcp, udp } th dport 53 return',
