@@ -522,6 +522,7 @@ function probe_egress(target, opts, st_mod) {
 	let awg = null;
 	let cancelled = () => opts.cancel_path != null && fs.stat(opts.cancel_path) != null;
 	let tunnels = st_mod.awg.open_for(mock_dir ? [] : [ node ], node_map, listen, st_mod.processes(), {
+		auto_wait: opts.auto_wait === true,
 		cancelled,
 		on_start: (base) => { awg = base; track_child(opts.child_path, { awg }); }
 	});
@@ -780,6 +781,7 @@ function with_ephemeral_socks(node, st_mod, cb, opts) {
 	if (node?.id && !node_map[node.id])
 		node_map[node.id] = node;
 	let tunnels = st_mod.awg.open_for([ node ], node_map, listen, st_mod.processes(), {
+		auto_wait: opts.auto_wait === true,
 		cancelled: () => opts.cancel_path != null && fs.stat(opts.cancel_path) != null,
 		on_start: (awg) => track_child(opts.child_path, { awg })
 	});
@@ -891,7 +893,7 @@ function test_node(target, method, st_mod, opts) {
 			rtt_ms: ok ? rtt : null,
 			error: ok ? null : (code ? `HTTP ${code}` : 'Timeout')
 		};
-	}, { cfg, listen, cancel_path: opts.cancel_path, child_path: opts.child_path });
+	}, { cfg, listen, auto_wait: opts.auto_wait === true, cancel_path: opts.cancel_path, child_path: opts.child_path });
 	if (!ep || ep.target == null) {
 		return {
 			ok: false,
@@ -1374,7 +1376,7 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 			write_job_state(job_path, { id: job_id, kind, status: is_canc ? 'cancelled' : (res?.ok ? 'done' : 'failed'), started, finished: time(), result: is_canc ? null : res, error: is_canc ? null : (res?.ok ? null : (res?.error || 'preview failed')) });
 		}
 		else if (kind == 'probe_node') {
-			test_done(probe_egress(params.node || '', { region: params.region === true, ...control }, st_mod));
+			test_done(probe_egress(params.node || '', { region: params.region === true, auto_wait: true, ...control }, st_mod));
 		}
 		else if (kind == 'geodata_update') {
 			let geo = load('geodata');
@@ -1387,7 +1389,7 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 			write_job_state(job_path, { id: job_id, kind, status: res?.ok ? 'done' : 'failed', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'update failed') });
 		}
 		else if (kind == 'test_node') {
-			test_done(test_node(params.target || '', params.method || 'urltest', st_mod, control));
+			test_done(test_node(params.target || '', params.method || 'urltest', st_mod, { auto_wait: true, ...control }));
 		}
 		else if (kind == 'test_balancer') {
 			test_done(test_balancer(params.id || '', params.method || 'urltest', st_mod, control));
@@ -1436,6 +1438,12 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 			write_job_state(job_path, { id: job_id, kind, status: (res?.ok || res?.partial) ? 'done' : 'failed', phase: 'done', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'Stack update failed') });
 			if (res?.rpcd_reload === true)
 				system('(sleep 1; /etc/init.d/rpcd reload >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &');
+		}
+		else if (kind == 'install_socket_module') {
+			let pkg = load('packages');
+			let cb = (phase) => write_job_state(job_path, { id: job_id, kind, status: 'running', phase, started, finished: null, result: null, error: null });
+			let res = pkg.install_socket_module(st_mod, job_id, cb);
+			write_job_state(job_path, { id: job_id, kind, status: res?.ok ? 'done' : 'failed', phase: 'done', started, finished: time(), result: res, error: res?.ok ? null : (res?.error || 'Package installation failed') });
 		}
 		else {
 			write_job_state(job_path, { id: job_id, kind, status: 'failed', started, finished: time(), error: `unknown job kind: ${kind}` });

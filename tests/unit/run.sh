@@ -139,11 +139,15 @@ else
 fi
 
 # 6. Public-repo hygiene check: ensure zero local user home paths in repo files
-if grep -rnE '/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/' \
-	"$ROOT/breakfree" "$ROOT/luci-app-breakfree" "$ROOT/scripts" "$ROOT/docs" "$ROOT/tests" "$ROOT/README.md" "$ROOT/README.ru.md" 2>/dev/null; then
+hp_rc=0
+grep -rnIE --exclude-dir=__pycache__ '/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/' \
+	"$ROOT/breakfree" "$ROOT/luci-app-breakfree" "$ROOT/scripts" "$ROOT/docs" "$ROOT/skills" "$ROOT/site" "$ROOT/tests" "$ROOT/README.md" "$ROOT/README.ru.md" "$ROOT/AGENTS.md" || hp_rc=$?
+if [ "$hp_rc" -eq 1 ]; then
+	ok "zero local home paths in public package files"
+elif [ "$hp_rc" -eq 0 ]; then
 	fail "local home directory path leaked into public repo files"
 else
-	ok "zero local home paths in public package files"
+	fail "home-path grep failed (rc=$hp_rc)"
 fi
 
 # 7. Static ucode top-level forward-reference check (ucode does NOT hoist const/function across declarations)
@@ -284,6 +288,72 @@ if grep -q "o.rmempty = false" "$ROOT/luci-app-breakfree/htdocs/luci-static/reso
 	ok "settings rmempty, keep.d server TLS cert/key, and RU xn--p1ai invariants"
 else
 	fail "missing settings rmempty, keep.d server cert/key, or xn--p1ai invariant"
+fi
+
+# 9. Agent skill validation (frontmatter, size, relative links, UCI schema option coverage)
+if python3 - "$ROOT" <<'PY'
+import os, re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+skill_dir = root / "skills" / "breakfree"
+skill_md = skill_dir / "SKILL.md"
+bad = 0
+
+if not skill_md.is_file():
+    print("missing skills/breakfree/SKILL.md", file=sys.stderr)
+    sys.exit(1)
+
+text = skill_md.read_text(encoding="utf-8")
+lines = text.splitlines()
+if len(lines) > 500:
+    print(f"SKILL.md too long: {len(lines)} lines (>500)", file=sys.stderr)
+    bad = 1
+
+fm = re.match(r"\A---\n(.*?)\n---\n", text, re.S)
+if not fm:
+    print("SKILL.md missing YAML frontmatter", file=sys.stderr)
+    bad = 1
+else:
+    nm = re.search(r"^name:\s*([a-z0-9-]+)\s*$", fm.group(1), re.M)
+    ds = re.search(r"^description:\s*\S+", fm.group(1), re.M)
+    if not nm or nm.group(1) != skill_dir.name:
+        print(f"SKILL.md frontmatter name mismatch (expected {skill_dir.name})", file=sys.stderr)
+        bad = 1
+    if not ds:
+        print("SKILL.md frontmatter missing description", file=sys.stderr)
+        bad = 1
+
+if (root / "SKILL.md").exists():
+    print("root SKILL.md would shadow skills/breakfree/SKILL.md", file=sys.stderr)
+    bad = 1
+
+for md in sorted(skill_dir.rglob("*.md")):
+    body = re.sub(r"\A---\n.*?\n---\n?", "", md.read_text(encoding="utf-8"), count=1, flags=re.S)
+    for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", body):
+        href = m.group(1).strip()
+        if re.match(r"^[a-z]+:", href) or href.startswith("#"):
+            continue
+        target = href.split("#", 1)[0]
+        if target and not (md.parent / target).resolve().is_file():
+            print(f"{md.relative_to(root)}: broken relative link {href}", file=sys.stderr)
+            bad = 1
+
+# Every option in default /etc/config/breakfree must be documented in uci-schema.md
+cfg_text = (root / "breakfree/files/etc/config/breakfree").read_text(encoding="utf-8")
+schema_text = (skill_dir / "references/uci-schema.md").read_text(encoding="utf-8")
+default_opts = sorted(set(re.findall(r"^\s*option\s+([a-z0-9_]+)\s+", cfg_text, re.M)))
+missing_opts = [o for o in default_opts if f"`{o}`" not in schema_text]
+if missing_opts:
+    print(f"uci-schema.md missing default options: {missing_opts}", file=sys.stderr)
+    bad = 1
+
+sys.exit(bad)
+PY
+then
+	ok "agent skill frontmatter, links, size, and UCI schema parity"
+else
+	fail "agent skill validation failed"
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

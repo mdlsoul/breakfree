@@ -1055,6 +1055,18 @@
 	vertical-align: middle;
 }
 
+.bf .bf-ver-cell {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0 4px;
+}
+
+.bf .bf-ver-num,
+.bf .bf-ver-size {
+	white-space: nowrap;
+}
+
 .bf .bf-updates-table .bf-col-act {
 	width: auto;
 	text-align: right;

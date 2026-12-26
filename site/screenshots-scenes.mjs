@@ -307,12 +307,12 @@ export async function scenes({ T, lang, cutAfter, open, click, set, has, shot, s
 				ok: true, mgr: 'apk', updatable_count: 2, storage: {},
 				feed: { configured: true, key_present: true, sig_ok: true, index_present: true, last_checked: Date.now() / 1000 },
 				components: [
-					c('breakfree', 'breakfree', '1.0.1-r1', '1.0.1-r1', { i18n_count: 1 }),
-					c('xray-core', 'xray-core', '26.11.9-r2', '26.12.22-r10', { can_remove: false }),
-					c('sing-box', 'sing-box', '1.13.21-r2', '1.14.11-r10'),
-					c('nfqws2', 'nfqws2', '1.0.9-r1', '1.0.9-r1', { can_remove: false }),
-					c('breakfree-awg', 'AmneziaWG (breakfree-awg)', '1.0.0-r1'),
-					c('dnscrypt-proxy2', 'dnscrypt-proxy2', '2.1.15-r2', '2.1.15-r2', { source: 'openwrt' })
+					c('breakfree', 'breakfree', '1.1.0-r1', '1.1.0-r1', { i18n_count: 1, current_installed_size: 1468006, installed_size: 1468006 }),
+					c('xray-core', 'xray-core', '26.11.9-r2', '26.12.22-r10', { can_remove: false, current_installed_size: 25165824, installed_size: 25690112 }),
+					c('sing-box', 'sing-box', '1.13.21-r2', '1.14.11-r10', { current_installed_size: 17196646, installed_size: 17616076 }),
+					c('nfqws2', 'nfqws2', '1.0.9-r1', '1.0.9-r1', { can_remove: false, current_installed_size: 350208, installed_size: 350208 }),
+					c('breakfree-awg', 'AmneziaWG (breakfree-awg)', '1.1.0-r1', '1.1.0-r1', { current_installed_size: 5452595, installed_size: 5452595 }),
+					c('dnscrypt-proxy2', 'dnscrypt-proxy2', '2.1.15-r2', '2.1.15-r2', { source: 'openwrt', current_installed_size: 5033165, installed_size: 5033165 })
 				]
 			});
 		});

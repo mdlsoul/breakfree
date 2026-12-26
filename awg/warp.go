@@ -19,9 +19,9 @@ var warpPorts = []int{2408, 500, 4500, 1701, 854}
 // The order of "auto". On networks that recognise WireGuard, "simple" connects and is cut off within a minute,
 // so it comes after "quic".
 //
-// WARP runs ordinary WireGuard servers. So only what the client alone decides may differ from WireGuard:
+// Ordinary WireGuard servers (including WARP) only accept changes that the client alone decides:
 // junk packets before the handshake, timers and padding inside the encrypted part.
-func warpMasks() []mask {
+func clientMasks() []mask {
 	quic := "Jc = 4\nJmin = 40\nJmax = 70\nI1 = <b 0x" + hex.EncodeToString(quicInitial) + ">\n"
 	return []mask{
 		{"quic", quic},
@@ -30,25 +30,55 @@ func warpMasks() []mask {
 	}
 }
 
+func validMask(name string) bool {
+	switch name {
+	case "", "auto", "quic", "simple", "strong", "none", "custom":
+		return true
+	}
+	return false
+}
+
 func (c *runConfig) expand() {
-	if !c.Warp {
-		return
-	}
-	c.Ports = []int{c.Port}
-	for _, p := range warpPorts {
-		if !slices.Contains(c.Ports, p) {
-			c.Ports = append(c.Ports, p)
+	if c.Warp {
+		c.Ports = []int{c.Port}
+		for _, p := range warpPorts {
+			if !slices.Contains(c.Ports, p) {
+				c.Ports = append(c.Ports, p)
+			}
+		}
+		if c.Keepalive == "" || c.Keepalive == "0" {
+			c.Keepalive = "22-30"
 		}
 	}
-	for _, m := range warpMasks() {
-		if c.Mask == m.Name || c.Mask == "auto" || c.Mask == "" {
-			c.Masks = append(c.Masks, m)
+	m := c.Mask
+	if m == "" {
+		if c.Warp {
+			m = "auto"
+		} else {
+			m = "custom"
 		}
 	}
-	if len(c.Masks) == 0 {
+	// Old awg.uc (<1.1.0) sent mask="auto" on every non-WARP node without client_mask=true.
+	// Keep legacy behavior (server params or plain WireGuard, no auto-masking) during separate upgrades.
+	if !c.Warp && !c.ClientMask {
+		m = "custom"
+	}
+	switch m {
+	case "auto":
+		c.Masks = clientMasks()
+		if !c.Warp {
+			c.Masks = append(c.Masks, mask{"none", ""})
+		}
+	case "quic", "simple", "strong":
+		for _, preset := range clientMasks() {
+			if preset.Name == m {
+				c.Masks = []mask{preset}
+				break
+			}
+		}
+	case "none":
+		c.Masks = []mask{{"none", ""}}
+	case "custom":
 		c.Masks = []mask{{"custom", c.Params}}
-	}
-	if c.Keepalive == "" || c.Keepalive == "0" {
-		c.Keepalive = "22-30"
 	}
 }

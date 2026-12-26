@@ -116,6 +116,7 @@ kill_checked() { # the process must have been there and must be gone, otherwise 
 node_down() { kill_checked "$(cat "/tmp/node-$1.pid")" && rm -f "/tmp/node-$1.pid"; }
 
 services() {
+	/etc/init.d/sysntpd stop >/dev/null 2>&1 || true
 	mkdir -p /tmp/www
 	echo ok > /tmp/www/ok
 	w uhttpd -f -h /tmp/www -p 10.77.0.2:8080 >/dev/null 2>&1 &
@@ -132,6 +133,7 @@ no-hosts
 user=root
 log-queries
 log-facility=/tmp/wandns.log
+address=/pool.ntp.org/
 address=/#/$U4
 EOF
 	w dnsmasq -C /tmp/wandns.conf -x /tmp/wandns.pid

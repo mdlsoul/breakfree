@@ -1105,6 +1105,26 @@ return view.extend({
 				return (kb / 1024).toFixed(1) + ' MiB';
 			};
 
+			const fmtPkgSize = (bytes) => {
+				const n = Number(bytes || 0);
+				if (!Number.isFinite(n) || n <= 0) return '';
+				if (n < 1048576) return Math.max(1, Math.round(n / 1024)) + ' KB';
+				return (n / 1048576).toFixed(1) + ' MB';
+			};
+
+			const showReloadBanner = () => {
+				dom.content(reloadSlot, [
+					E('div', { 'class': 'bf-notice bf-row bf-between', 'data-tone': 'ok' }, [
+						E('span', {}, [ bf.text(_('breakfree updated. Reload the page to use the new interface.')) ]),
+						E('button', {
+							'type': 'button',
+							'class': 'btn bf-btn-sm cbi-button-action',
+							'click': () => window.location.reload()
+						}, [ bf.text(_('Reload page')) ])
+					])
+				]);
+			};
+
 			const renderUpdates = () => {
 				const st = pkgState;
 				const feed = st?.feed || {};
@@ -1193,14 +1213,22 @@ return view.extend({
 						]));
 					}
 
+					const instSize = fmtPkgSize(c.current_installed_size);
 					const instCell = c.external
 						? E('span', { 'class': 'bf-meta' }, [ bf.text(_('Managed externally')) ])
 						: (c.installed_version
-							? E('span', { 'class': 'bf-mono' }, [ bf.text(c.installed_version) ])
+							? E('span', { 'class': 'bf-ver-cell' }, [
+								E('span', { 'class': 'bf-mono bf-ver-num' }, [ bf.text(c.installed_version) ]),
+								instSize ? E('span', { 'class': 'bf-meta bf-ver-size' }, [ bf.text(`(${instSize})`) ]) : null
+							].filter(Boolean))
 							: E('span', { 'class': 'bf-meta' }, [ bf.text(_('Not installed')) ]));
 
+					const availSize = fmtPkgSize(c.installed_size || c.file_size);
 					const availCell = c.available_version
-						? E('span', { 'class': c.status === 'update_available' ? 'bf-mono bf-ms-ok' : 'bf-mono' }, [ bf.text(c.available_version) ])
+						? E('span', { 'class': 'bf-ver-cell' }, [
+							E('span', { 'class': c.status === 'update_available' ? 'bf-mono bf-ver-num bf-ms-ok' : 'bf-mono bf-ver-num' }, [ bf.text(c.available_version) ]),
+							availSize ? E('span', { 'class': 'bf-meta bf-ver-size' }, [ bf.text(`(${availSize})`) ]) : null
+						].filter(Boolean))
 						: E('span', { 'class': 'bf-meta' }, [ bf.text('—') ]);
 
 					const actKids = [];
@@ -1222,9 +1250,6 @@ return view.extend({
 							'disabled': pkgBusy ? 'disabled' : null,
 							'click': () => confirmAndApply(c, 'install')
 						}, [ bf.text(pkgBusy && busyComp === c.id ? _('Installing...') : _('Install')) ]));
-					}
-					else if (c.status === 'up_to_date') {
-						actKids.push(bf.dot(_('Up to date'), 'ok'));
 					}
 					else if (c.status === 'installed_newer') {
 						actKids.push(E('span', { 'class': 'bf-meta' }, [ bf.text(_('Installed version is newer')) ]));
@@ -1294,18 +1319,8 @@ return view.extend({
 					pkgBusy = false;
 					busyComp = null;
 					if (res?.status) pkgState = res.status;
-					if (res?.reload_required) {
-						dom.content(reloadSlot, [
-							E('div', { 'class': 'bf-notice bf-row bf-between', 'data-tone': 'ok' }, [
-								E('span', {}, [ bf.text(_('breakfree updated. Reload the page to use the new interface.')) ]),
-								E('button', {
-									'type': 'button',
-									'class': 'btn bf-btn-sm cbi-button-action',
-									'click': () => window.location.reload()
-								}, [ bf.text(_('Reload page')) ])
-							])
-						]);
-					}
+					if (res?.reload_required)
+						showReloadBanner();
 					if (compId === '_refresh')
 						fb.textContent = _('Package index updated.');
 					else if (compId === '_all')
@@ -1322,7 +1337,14 @@ return view.extend({
 				}).catch((e) => {
 					pkgBusy = false;
 					busyComp = null;
+					if (e?.result?.reload_required)
+						showReloadBanner();
 					fb.textContent = e?.message || String(e);
+					if (e?.result?.status) {
+						pkgState = e.result.status;
+						renderUpdates();
+						return;
+					}
 					return bf.callPackagesStatus().then((s) => {
 						if (s) pkgState = s;
 						renderUpdates();

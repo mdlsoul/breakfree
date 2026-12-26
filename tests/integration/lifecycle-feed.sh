@@ -11,10 +11,23 @@ cache=${BREAKFREE_CACHE:-$HOME/.cache/breakfree}
 sdk=$(find "$cache" -path '*/staging_dir/host/bin/apk' -type f | head -1)
 [ -x "$sdk" ] || { echo 'OpenWrt SDK required (scripts/build.sh)' >&2; exit 1; }
 bin=$(dirname "$sdk")
-mkdir -p build/engine/usr/bin
+mkdir -p build/engine/usr/bin build/dnscrypt build/socket
 cp engine "build/engine/usr/bin/$core"
 printf '\nlifecycle engine release\n' >>"build/engine/usr/bin/$core"
 chmod 755 "build/engine/usr/bin/$core"
+if [ "$3" = apk ]; then
+	"$sdk" extract --allow-untrusted --no-chown --destination build/dnscrypt dnscrypt-proxy2.apk
+	"$sdk" extract --allow-untrusted --no-chown --destination build/socket ucode-mod-socket.apk
+else
+	mkdir -p build/dc_ipk build/dc_ctrl build/sock_ipk
+	tar -C build/dc_ipk -xzf dnscrypt-proxy2.ipk
+	tar -C build/dnscrypt -xzf build/dc_ipk/data.tar.gz
+	tar -C build/dc_ctrl -xzf build/dc_ipk/control.tar.gz
+	tar -C build/sock_ipk -xzf ucode-mod-socket.ipk
+	tar -C build/socket -xzf build/sock_ipk/data.tar.gz
+fi
+printf '\nlifecycle dnscrypt release\n' >>build/dnscrypt/usr/sbin/dnscrypt-proxy
+chmod 755 build/dnscrypt/usr/sbin/dnscrypt-proxy
 
 apk_pack() {
 	stage=$1 name=$2 version=$3 arch=$4
@@ -35,6 +48,9 @@ apk_feed() {
 		stage=build/$p-$rel
 		mkdir -p "$stage"
 		"$sdk" extract --allow-untrusted --no-chown --destination "$stage" "$pkg"
+		if [ "$rel" = 3 ] && [ "$p" = luci-app-breakfree ]; then
+			sed -i 's/action: read_action()/action: read_action(), fixture_rev: 3/' "$stage/usr/share/rpcd/ucode/luci.breakfree"
+		fi
 		deps=$(awk '/^  depends:/{on=1; next} /^  [a-z]/{on=0} on && /^    - /{print $2}' build/meta | xargs)
 		set -- --info "depends:$deps"
 		for hook in post-install pre-deinstall post-upgrade; do
@@ -45,6 +61,14 @@ apk_feed() {
 		apk_pack "$stage" "$p" "900-r$rel" noarch "$@"
 	done
 	[ "$rel" != 1 ] || apk_pack build/engine "$engine" 900-r1 x86_64
+	"$sdk" mkndx --keys-dir "$PWD/feed" --sign-key "$PWD/private.pem" --output "$dir/packages.adb" "$dir"/*.apk
+}
+
+apk_dist_feed() {
+	dir=feed/dist/packages/amd64
+	mkdir -p "$dir"
+	apk_pack build/dnscrypt dnscrypt-proxy2 900-r1 x86_64
+	apk_pack build/socket ucode-mod-socket 900-r1 x86_64
 	"$sdk" mkndx --keys-dir "$PWD/feed" --sign-key "$PWD/private.pem" --output "$dir/packages.adb" "$dir"/*.apk
 }
 
@@ -74,15 +98,44 @@ ipk_feed() {
 		tar -C build -xzf "$file"
 		tar -C build/ctrl -xzf build/control.tar.gz
 		sed -i "s/^Version:.*/Version: 900-r$rel/" build/ctrl/control
-		ipk_pack "$(awk '/^Package:/ {print $2}' build/ctrl/control)"
+		pkg_name=$(awk '/^Package:/ {print $2}' build/ctrl/control)
+		if [ "$rel" = 3 ] && [ "$pkg_name" = luci-app-breakfree ]; then
+			rm -rf build/data
+			mkdir build/data
+			tar -C build/data -xzf build/data.tar.gz
+			sed -i 's/action: read_action()/action: read_action(), fixture_rev: 3/' build/data/usr/share/rpcd/ucode/luci.breakfree
+			pack_tar build/data.tar.gz -C build/data .
+		fi
+		ipk_pack "$pkg_name"
 	done
 	if [ "$rel" = 1 ]; then
 		rm -rf build/ctrl
 		mkdir build/ctrl
 		pack_tar build/data.tar.gz -C build/engine .
-		printf 'Package: %s\nVersion: 900-r1\nArchitecture: all\nDescription: local engine fixture\n' "$engine" >build/ctrl/control
+		sz=$(($(du -sk build/engine | awk '{print $1}') * 1024))
+		printf 'Package: %s\nVersion: 900-r1\nArchitecture: all\nInstalled-Size: %s\nDescription: local engine fixture\n' "$engine" "$sz" >build/ctrl/control
 		ipk_pack "$engine"
 	fi
+	gzip -c "$dir/Packages" >"$dir/Packages.gz"
+	"$bin/usign" -S -m "$dir/Packages" -s private.key -x "$dir/Packages.sig"
+}
+ipk_dist_feed() {
+	rel=1
+	dir=feed/dist/opkg/amd64
+	mkdir -p "$dir"
+	for item in "dnscrypt-proxy2:build/dnscrypt" "ucode-mod-socket:build/socket"; do
+		nm=${item%%:*}
+		stg=${item#*:}
+		rm -rf build/ctrl
+		mkdir build/ctrl
+		pack_tar build/data.tar.gz -C "$stg" .
+		sz=$(($(du -sk "$stg" | awk '{print $1}') * 1024))
+		printf 'Package: %s\nVersion: 900-r1\nArchitecture: all\nInstalled-Size: %s\nDescription: local dist fixture\n' "$nm" "$sz" >build/ctrl/control
+		if [ "$nm" = dnscrypt-proxy2 ] && [ -f build/dc_ctrl/conffiles ]; then
+			cp build/dc_ctrl/conffiles build/ctrl/conffiles
+		fi
+		ipk_pack "$nm"
+	done
 	gzip -c "$dir/Packages" >"$dir/Packages.gz"
 	"$bin/usign" -S -m "$dir/Packages" -s private.key -x "$dir/Packages.sig"
 }
@@ -92,8 +145,12 @@ if [ "$3" = apk ]; then
 	openssl pkey -in private.pem -pubout -out feed/breakfree.pem
 	apk_feed 1
 	apk_feed 2
+	apk_feed 3
+	apk_dist_feed
 else
 	"$bin/usign" -G -s private.key -p feed/breakfree.pub -c 'breakfree test'
 	ipk_feed 1
 	ipk_feed 2
+	ipk_feed 3
+	ipk_dist_feed
 fi

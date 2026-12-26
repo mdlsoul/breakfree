@@ -83,9 +83,10 @@ function run_config(node, local, resolver, id) {
 		host: match(host, /^\[.*\]$/) ? substr(host, 1, length(host) - 2) : host,
 		port: +(node.port || 0),
 		keepalive: trim(node.wg_keepalive || ''),
-		params: node.awg_params || '',
+		params: (!node.awg_mask || node.awg_mask == 'custom') ? (node.awg_params || '') : '',
 		warp: node.warp == '1',
-		mask: node.awg_mask || 'auto',
+		mask: node.awg_mask || (node.warp == '1' ? 'auto' : ''),
+		client_mask: true,
 		listen: `127.0.0.1:${local.port}`,
 		user: local.user,
 		pass: local.pass,
@@ -99,7 +100,10 @@ function run_config(node, local, resolver, id) {
 function check(node) {
 	if (!installed()) return { ok: false, missing: true, error: 'AmneziaWG support is not installed' };
 	let c = run_config(node, { port: 9, user: '-', pass: '-' }, { host: '127.0.0.1', port: 53 }, 'check');
-	return with_temp(sprintf('%.J\n', c), (path) => tool('check', path));
+	let res = with_temp(sprintf('%.J\n', c), (path) => tool('check', path));
+	if (res?.ok && node.warp != '1' && index([ 'auto', 'quic', 'simple', 'strong' ], node.awg_mask) >= 0 && res.client_mask !== true)
+		return { ok: false, error: 'Update AmneziaWG (breakfree-awg) to 1.1.0 or newer to use packet presets on WireGuard nodes' };
+	return res;
 }
 
 // Ports that something listens on, or that belong to a tunnel
@@ -244,7 +248,10 @@ function open_for(nodes, node_map, resolver, procs, opts) {
 			errors[n.id] = 'AmneziaWG: another node with the same key is connected; one key works only once at a time';
 			continue;
 		}
-		let r = start_temporary(n, resolver, opts);
+		let call_opts = opts;
+		if (opts?.auto_wait === true && !opts?.wait && (n.awg_mask == 'auto' || (n.warp == '1' && !n.awg_mask)))
+			call_opts = { ...(opts || {}), wait: n.warp == '1' ? 120 : 55, one_round: true };
+		let r = start_temporary(n, resolver, call_opts);
 		push(stops, r.stop);
 		if (!r.ok) errors[n.id] = r.missing ? 'AmneziaWG support is not installed' : `AmneziaWG: ${r.error}`;
 	}
@@ -271,6 +278,8 @@ function tunnel_to_node(t) {
 	if (t.warp) {
 		n.warp = '1';
 		n.awg_mask = t.params ? 'custom' : 'auto';
+	} else {
+		n.awg_mask = t.params ? 'custom' : 'none';
 	}
 	return n;
 }

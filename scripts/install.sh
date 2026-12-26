@@ -371,7 +371,7 @@ if [ "$FORCE" -eq 0 ]; then
 	pkg_is_installed luci-app-passwall2 && conflicts="$conflicts luci-app-passwall2"
 	if [ -n "$conflicts" ]; then
 		say "conflicting packages detected:$conflicts"
-		say "passwall2 conflicts with breakfree's nftables rules and policy routing table 100."
+		say "passwall2 conflicts with breakfree's nftables rules, marks, and policy routing."
 		say "Safe migration: back up/prepare /etc/config/breakfree first, stop & remove$conflicts, then re-run (or pass --force)."
 		exit 1
 	fi
@@ -624,9 +624,9 @@ setup_dns() {
 # Smart dnscrypt-proxy2 install: on clean stock routers with no foreign DNS service,
 # install dnscrypt-proxy2 so one-click "Set up Encrypted DNS" in LuCI is immediately ready.
 # Never install or disturb routers already using https-dns-proxy, chinadns-ng, AdGuardHome,
-# smartdns, unbound, stubby, or custom dnsmasq forwarders.
+# dnsproxy, smartdns, unbound, stubby, or custom dnsmasq forwarders.
 has_foreign_dns() {
-	for svc in https-dns-proxy chinadns-ng adguardhome smartdns unbound stubby; do
+	for svc in https-dns-proxy chinadns-ng adguardhome dnsproxy smartdns unbound stubby; do
 		if [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" enabled 2>/dev/null; then
 			echo "$svc"
 			return 0

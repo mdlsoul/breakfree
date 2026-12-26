@@ -35,18 +35,19 @@ import (
 // runConfig is written by awg.uc.
 type runConfig struct {
 	Tunnel
-	Listen   string `json:"listen"`
-	User     string `json:"user"`
-	Pass     string `json:"pass"`
-	Mark     uint32 `json:"mark"`
-	Resolver string `json:"resolver"` // DNS server of the router, for the endpoint name
-	Status   string `json:"status"`   // state for the UI, no secrets
-	Choice   string `json:"choice"`   // remembers what worked, on flash
-	Mask     string `json:"mask"`     // for WARP, which also gets several ports: auto, simple, quic, strong, or custom (use params)
-	Masks    []mask `json:"-"`        // variants to try when there is no answer
-	Ports    []int  `json:"-"`
-	MemoryMB int64  `json:"memory_mb"`
-	Lifetime int    `json:"lifetime"` // seconds; only for tests of a node, then the file is removed too
+	Listen     string `json:"listen"`
+	User       string `json:"user"`
+	Pass       string `json:"pass"`
+	Mark       uint32 `json:"mark"`
+	Resolver   string `json:"resolver"`              // DNS server of the router, for the endpoint name
+	Status     string `json:"status"`                // state for the UI, no secrets
+	Choice     string `json:"choice"`                // remembers what worked, on flash
+	Mask       string `json:"mask"`                  // client-side mask preset: auto, simple, quic, strong, none, or custom (use params)
+	ClientMask bool   `json:"client_mask,omitempty"` // set by breakfree >= 1.1.0 so older awg.uc (which always sent mask="auto") stays plain/custom on non-WARP nodes
+	Masks      []mask `json:"-"`                     // variants to try when there is no answer
+	Ports      []int  `json:"-"`
+	MemoryMB   int64  `json:"memory_mb"`
+	Lifetime   int    `json:"lifetime"` // seconds; only for tests of a node, then the file is removed too
 }
 
 type mask struct {
@@ -131,6 +132,9 @@ func (c *runConfig) check() error {
 			return field("Endpoint", errors.New("has a wrong port"))
 		}
 	}
+	if !validMask(c.Mask) {
+		return field("Mask", errors.New("is unknown"))
+	}
 	for _, m := range append([]mask{{"", c.Params}}, c.Masks...) {
 		if _, err := parseParams(m.Params); err != nil {
 			return err
@@ -139,7 +143,7 @@ func (c *runConfig) check() error {
 	return nil
 }
 
-// dataPasses asks a Cloudflare address inside the tunnel for any answer (WARP only, see link.probe).
+// dataPasses asks a public Cloudflare address inside the tunnel for any answer (used when auto-selecting masks/ports, see link.probe).
 func dataPasses(ctx context.Context, n *netstack.Net, v4 bool) bool {
 	addr := "1.1.1.1:80"
 	if !v4 {
@@ -280,7 +284,7 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-		fmt.Println(`{"ok":true}`)
+		fmt.Println(`{"ok":true,"client_mask":true}`)
 	case cmd == "import":
 		in, err := io.ReadAll(io.LimitReader(os.Stdin, maxInput+1))
 		if err != nil {

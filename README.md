@@ -40,6 +40,16 @@ Common installer flags ([full list](docs/advanced-install.md)):
 | `--preset ru` | Add RU routing rules, Zapret2 exclusions, and QUIC/WebRTC preset |
 | `--lang ru` | Install Russian LuCI translation |
 
+### Install with an AI agent
+
+Paste this prompt into Claude Code, Codex, OpenCode, Antigravity, or Cursor (replace `root@192.168.1.1` with your router's SSH target):
+
+```text
+Fetch https://mdlsoul.github.io/breakfree/skills/breakfree/SKILL.md via curl and follow it to install or migrate breakfree on ssh root@192.168.1.1.
+```
+
+See [Install with an AI agent](docs/agent-setup.md) for details (or install the reusable skill via `npx skills add mdlsoul/breakfree`).
+
 ## Features
 
 - **Per-site and per-device rules:** route by domain, `geosite:` / `geoip:`, remote lists, ports, or LAN device (MAC/IP). Device rules take priority.
@@ -55,6 +65,7 @@ Common installer flags ([full list](docs/advanced-install.md)):
 Full guides with screenshots: [mdlsoul.github.io/breakfree](https://mdlsoul.github.io/breakfree/).
 
 - [Getting started](docs/getting-started.md): install, import nodes, add your first rule
+- [Install with an AI agent](docs/agent-setup.md): setup & migration skill (`skills/breakfree/SKILL.md`) for SSH coding agents
 - [Rules and lists](docs/rules.md): domains, `geosite:` / `geoip:`, remote lists, device rules
 - [Leak protection](docs/protection.md): per-service and strict kill-switch, router DNS setup
 - [Zapret2](docs/zapret.md): presets, exclusions, and custom `nfqws2` arguments

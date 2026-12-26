@@ -242,7 +242,7 @@ func TestLinkTriesAllThenRests(t *testing.T) {
 	if len(f.sets) != 4 {
 		t.Fatalf("%d variants tried, want 4", len(f.sets))
 	}
-	if !strings.Contains(f.sets[2], ":500\n") || !strings.Contains(f.sets[1], "content_padding_addition=10-100") {
+	if !strings.Contains(f.sets[1], ":500\n") || !strings.Contains(f.sets[2], "content_padding_addition=10-100") {
 		t.Fatal("wrong order of variants")
 	}
 	for _, s := range f.sets {
@@ -442,6 +442,7 @@ func TestCheck(t *testing.T) {
 		"address":    func(c *runConfig) { c.Address = nil },
 		"mtu":        func(c *runConfig) { c.MTU = 9000 },
 		"keepalive":  func(c *runConfig) { c.Keepalive = "25\nprivate_key=00" },
+		"mask name":  func(c *runConfig) { c.Mask = "bogus" },
 		"mask":       func(c *runConfig) { c.Masks = []mask{{"x", "Jc = 1\nnonsense = 1"}} },
 	} {
 		c := &runConfig{Tunnel: *tun}
@@ -458,15 +459,18 @@ func TestWarp(t *testing.T) {
 	if err != nil || !tun.Warp {
 		t.Fatal(err, tun)
 	}
-	for mask, want := range map[string]int{"auto": 15, "simple": 5, "quic": 5, "strong": 5, "custom": 5} {
+	for mask, want := range map[string]int{"auto": 15, "simple": 5, "quic": 5, "strong": 5, "none": 5, "custom": 5} {
 		c := &runConfig{Tunnel: *tun, Mask: mask}
 		c.expand()
 		if err := c.check(); err != nil {
 			t.Fatal(mask, err)
 		}
 		l := newLink(c, &fakeDevice{})
-		if len(l.variants) != want || l.variants[0].Port != 854 || l.variants[want/5].Port != 2408 {
-			t.Fatal(mask, len(l.variants))
+		if len(l.variants) != want || l.variants[0].Port != 854 || l.variants[1].Port != 2408 {
+			t.Fatal(mask, len(l.variants), l.variants)
+		}
+		if mask == "auto" && (l.variants[0].Mask != "quic" || l.variants[4].Mask != "quic" || l.variants[5].Mask != "simple" || l.variants[10].Mask != "strong") {
+			t.Fatalf("wrong auto variant order: %+v", l.variants)
 		}
 		if _, err := l.uapi(l.variants[want-1], netip.MustParseAddr("192.0.2.1")); err != nil {
 			t.Fatal(mask, err)
@@ -474,8 +478,235 @@ func TestWarp(t *testing.T) {
 	}
 }
 
+func TestNonWarpMasks(t *testing.T) {
+	priv, pub := keys(t)
+	tun, err := parseConf(conf(priv, pub, "", ""))
+	if err != nil || tun.Warp {
+		t.Fatal(err, tun)
+	}
+	for mask, want := range map[string]int{"": 1, "custom": 1, "none": 1, "quic": 1, "simple": 1, "strong": 1, "auto": 4} {
+		c := &runConfig{Tunnel: *tun, Mask: mask, ClientMask: true}
+		c.expand()
+		if err := c.check(); err != nil {
+			t.Fatal(mask, err)
+		}
+		if err := c.deviceCheck(); err != nil {
+			t.Fatal(mask, err)
+		}
+		l := newLink(c, &fakeDevice{})
+		if len(l.variants) != want {
+			t.Fatalf("%q: got %d variants, want %d", mask, len(l.variants), want)
+		}
+		for _, v := range l.variants {
+			if v.Port != 854 {
+				t.Fatalf("%q: non-WARP node must stay on its own port, got %d", mask, v.Port)
+			}
+		}
+		if mask == "auto" {
+			got := []string{l.variants[0].Mask, l.variants[1].Mask, l.variants[2].Mask, l.variants[3].Mask}
+			if strings.Join(got, ",") != "quic,simple,strong,none" {
+				t.Fatalf("wrong non-WARP auto order: %v", got)
+			}
+		}
+	}
+	// Existing AmneziaWG server config (empty mask + server params) must keep its params untouched
+	srvTun, err := parseConf(conf(priv, pub, obf, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &runConfig{Tunnel: *srvTun}
+	c.expand()
+	l := newLink(c, &fakeDevice{})
+	if len(l.variants) != 1 || l.variants[0].params != obf {
+		t.Fatalf("server params were lost: %+v", l.variants)
+	}
+	// Explicit "none" must clear obfuscation params even when stale Params are present
+	cNone := &runConfig{Tunnel: *srvTun, Mask: "none", ClientMask: true}
+	cNone.expand()
+	lNone := newLink(cNone, &fakeDevice{})
+	if len(lNone.variants) != 1 || lNone.variants[0].params != "" {
+		t.Fatalf("none mask kept stale params: %+v", lNone.variants)
+	}
+	// Separate upgrade compat: old awg.uc sends mask="auto" without client_mask on non-WARP nodes
+	cOldUc := &runConfig{Tunnel: *srvTun, Mask: "auto"}
+	cOldUc.expand()
+	lOldUc := newLink(cOldUc, &fakeDevice{})
+	if len(lOldUc.variants) != 1 || lOldUc.variants[0].params != obf {
+		t.Fatalf("old awg.uc compat lost server params: %+v", lOldUc.variants)
+	}
+	cOldPlain := &runConfig{Tunnel: *tun, Mask: "auto"}
+	cOldPlain.expand()
+	lOldPlain := newLink(cOldPlain, &fakeDevice{})
+	if len(lOldPlain.variants) != 1 || lOldPlain.variants[0].Mask != "custom" || lOldPlain.variants[0].params != "" {
+		t.Fatalf("old awg.uc compat enabled masking on plain WireGuard: %+v", lOldPlain.variants)
+	}
+}
+
+func TestImmediateDropSkipsMask(t *testing.T) {
+	l, f, now := newTestLink(t) // simple 2408, simple 500, strong 2408, strong 500
+	ctx := context.Background()
+	// simple gets handshake on :2408 but never passes data; strong works on :2408
+	works := map[int]bool{1: true, 2: true}
+	l.probe = func(context.Context) bool { return works[l.cur] }
+	for end := now.Add(20 * time.Second); now.Before(end); *now = now.Add(time.Second) {
+		f.handshake = *now
+		l.step(ctx)
+		time.Sleep(time.Millisecond)
+	}
+	if !l.up() || l.cur != 2 {
+		t.Fatalf("up %v cur %d, want strong on :2408 (variant 2) without trying simple on :500", l.up(), l.cur)
+	}
+	for _, s := range f.sets {
+		if strings.Contains(s, ":500\n") {
+			t.Fatalf("tried blocked mask on second port :500 before switching mask")
+		}
+	}
+}
+
+func TestCutMaskTriedOnOtherPortsBeforeRest(t *testing.T) {
+	l, f, now := newTestLink(t) // 0: simple 2408, 1: simple 500, 2: strong 2408, 3: strong 500
+	ctx := context.Background()
+	// simple fails on :2408 (cut), strong fails on both ports, but simple works on :500.
+	// Postponing cut masks must still try variant 1 within the same round before resting.
+	works := map[int]bool{1: true}
+	l.probe = func(context.Context) bool { return works[l.cur] }
+	for end := now.Add(40 * time.Second); now.Before(end); *now = now.Add(time.Second) {
+		f.handshake = *now
+		l.step(ctx)
+		time.Sleep(time.Millisecond)
+		if l.up() {
+			break
+		}
+	}
+	if !l.up() || l.cur != 1 || !l.resting.IsZero() {
+		t.Fatalf("up %v cur %d resting %v: postponed variant 1 (simple :500) was not tried before resting", l.up(), l.cur, l.resting)
+	}
+}
+
+func TestAllProbesFailThenRest(t *testing.T) {
+	l, f, now := newTestLink(t)
+	ctx := context.Background()
+	probes := 0
+	l.probe = func(context.Context) bool { probes++; return false }
+	step := func(d time.Duration) {
+		for end := now.Add(d); now.Before(end); *now = now.Add(time.Second) {
+			f.handshake = *now
+			l.step(ctx)
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// Exhaust all 4 variants via failed probes, stopping as soon as rest begins
+	for i := 0; i < 60 && l.resting.IsZero(); i++ {
+		f.handshake = *now
+		l.step(ctx)
+		*now = now.Add(time.Second)
+		time.Sleep(time.Millisecond)
+	}
+	if l.resting.IsZero() {
+		t.Fatal("expected link to enter resting after all variants failed data probe")
+	}
+	probesAtRest := probes
+	setsAtRest := len(f.sets)
+	// During the 2-minute rest, no further probes or connects may run
+	step(rest - 5*time.Second)
+	if probes != probesAtRest || len(f.sets) != setsAtRest {
+		t.Fatalf("probed or reconnected during rest: probes %d->%d sets %d->%d", probesAtRest, probes, setsAtRest, len(f.sets))
+	}
+	// Once rest expires, restart rotates to the next resolved address ([2001:db8::1])
+	step(10 * time.Second)
+	if len(f.sets) <= setsAtRest || !strings.Contains(f.sets[len(f.sets)-1], "endpoint=[2001:db8::1]:") {
+		t.Fatalf("did not rotate to next resolved IP after rest: %d sets", len(f.sets))
+	}
+}
+
+// A stock WireGuard server (no S1..S4/H1..H4) must accept client-only presets such as "quic".
+func TestPlainWireGuardWithClientMask(t *testing.T) {
+	sPriv, sPub := keys(t)
+	cPriv, cPub := keys(t)
+
+	stun, snet, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.9.1.1")}, nil, 1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdev := device.NewDevice(stun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	defer sdev.Close()
+	if err := sdev.IpcSet("private_key=" + hexKey(sPriv) + "\nlisten_port=0\npublic_key=" + hexKey(cPub) + "\nallowed_ip=10.9.1.2/32\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdev.Up(); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := sdev.IpcGet()
+	port := 0
+	for _, line := range strings.Split(got, "\n") {
+		fmt.Sscanf(line, "listen_port=%d", &port)
+	}
+	echo, err := snet.ListenTCP(&net.TCPAddr{Port: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(c, c); c.Close() }()
+		}
+	}()
+
+	c := &runConfig{User: "u", Pass: "p", Mask: "quic", ClientMask: true}
+	c.Tunnel = Tunnel{PrivateKey: cPriv, PublicKey: sPub, Host: "127.0.0.1", Port: port, MTU: 1280, Address: []string{"10.9.1.2"}, AllowedIPs: []string{"0.0.0.0/0"}}
+	c.expand()
+	ctun, cnet, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.9.1.2")}, nil, 1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cdev := device.NewDevice(ctun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	defer cdev.Close()
+	l := newLink(c, cdev)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.run(ctx, 50*time.Millisecond)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go (&socksServer{net: netAdapter{cnet}, v4: netip.MustParseAddr("10.9.1.2"), user: "u", pass: "p", ready: l.up}).serve(ln)
+	for i := 0; i < 100 && !l.up(); i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !l.up() {
+		t.Fatal("no handshake with stock WireGuard server using quic client mask")
+	}
+	tc, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+	tc.SetDeadline(time.Now().Add(10 * time.Second))
+	tc.Write([]byte{5, 1, 2, 1, 1, 'u', 1, 'p'})
+	b := make([]byte, 4)
+	if _, err := io.ReadFull(tc, b); err != nil || b[3] != 0 {
+		t.Fatal("auth failed", err, b)
+	}
+	tc.Write([]byte{5, 1, 0, 1, 10, 9, 1, 1, 0, 7})
+	r := make([]byte, 10)
+	if _, err := io.ReadFull(tc, r); err != nil || r[1] != 0 {
+		t.Fatal("connect failed", err, r)
+	}
+	want := []byte("plain-wg-with-quic-mask-ok")
+	tc.Write(want)
+	tc.(*net.TCPConn).CloseWrite()
+	back, err := io.ReadAll(tc)
+	if err != nil || !bytes.Equal(back, want) {
+		t.Fatalf("TCP echo failed: got %q, want %q, err %v", back, want, err)
+	}
+}
+
 func TestLinkWantsTraffic(t *testing.T) {
-	l, f, now := newTestLink(t) // simple 2408, strong 2408, simple 500, strong 500
+	l, f, now := newTestLink(t) // simple 2408, simple 500, strong 2408, strong 500
 	ctx := context.Background()
 	works, away := map[int]bool{0: true}, false
 	l.probe = func(context.Context) bool { return works[l.cur] }
@@ -492,14 +723,14 @@ func TestLinkWantsTraffic(t *testing.T) {
 	if !l.up() || l.cur != 0 || l.good != -1 {
 		t.Fatalf("up %v variant %d good %d: connected, but not proven yet", l.up(), l.cur, l.good)
 	}
-	// Cut off after a short time: its mask is not tried on other ports before the other masks are
-	works, f.tx = map[int]bool{2: true, 3: true}, 5000
+	// Cut off after a short time: its mask (simple) is skipped on :500 (variant 1) in favour of strong on :2408 (variant 2)
+	works, f.tx = map[int]bool{1: true, 2: true}, 5000
 	run(60 * time.Second)
-	if !l.up() || l.cur != 3 {
-		t.Fatalf("up %v on variant %d, want the other mask on the other port", l.up(), l.cur)
+	if !l.up() || l.cur != 2 {
+		t.Fatalf("up %v on variant %d, want strong on :2408 (variant 2)", l.up(), l.cur)
 	}
 	run(3 * time.Minute)
-	if l.good != 3 || len(l.cut) != 0 {
+	if l.good != 2 || len(l.cut) != 0 {
 		t.Fatalf("good %d: a variant that lived for minutes must be remembered", l.good)
 	}
 	// The network is away for a moment: stay with what works
@@ -507,7 +738,7 @@ func TestLinkWantsTraffic(t *testing.T) {
 	run(25 * time.Second)
 	works, away = map[int]bool{0: true, 1: true, 2: true, 3: true}, false
 	run(20 * time.Second)
-	if !l.up() || l.cur != 3 {
+	if !l.up() || l.cur != 2 {
 		t.Fatalf("up %v on variant %d after a short outage", l.up(), l.cur)
 	}
 }

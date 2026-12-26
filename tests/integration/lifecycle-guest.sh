@@ -600,16 +600,116 @@ disabled_update() {
 	traffic_stop && [ "$maintain_down" = 0 ] && [ "$saved" = "$(hash "$CFG")" ] &&
 		! bf enabled && [ -z "$(core_pid)" ] && route "$P4" blocked && route "$D4" direct
 }
+dist_feed() {
+	if command -v apk >/dev/null; then
+		echo "$URL/feed/dist/packages/amd64/packages.adb" >/etc/apk/repositories.d/distfeeds.list
+	else
+		echo "src/gz openwrt_packages $URL/feed/dist/opkg/amd64" >/etc/opkg/distfeeds.conf
+	fi
+	pkg refresh
+}
+dist_feed_clear() {
+	rm -f /etc/apk/repositories.d/distfeeds.list /etc/opkg/distfeeds.conf
+}
+pkg_sizes() {
+	ucode -e '
+		let st = loadfile("/usr/share/breakfree/status.uc")();
+		let p = loadfile("/usr/share/breakfree/packages.uc")();
+		let s = p.status(st);
+		if (!s.ok) { print("status failed\n"); exit(1); }
+		let map = {};
+		for (let c in s.components) map[c.id] = c;
+		for (let id in [ "breakfree", ARGV[0], "dnscrypt-proxy2" ]) {
+			let r = map[id];
+			if (!r || !(r.current_installed_size > 0) || !((r.installed_size || r.file_size) > 0)) {
+				print("bad sizes for ", id, ": ", sprintf("%J", r), "\n");
+				exit(1);
+			}
+		}
+		exit(0);
+	' -- "$ENGINE"
+}
+dnscrypt_upgrade() {
+	local old_pid old_hash new_pid new_hash exe
+	old_pid=$(pidof dnscrypt-proxy)
+	old_hash=$(hash /usr/sbin/dnscrypt-proxy)
+	[ -n "$old_pid" ] || { DETAIL="dnscrypt-proxy not running before update"; return 1; }
+	pkg dnscrypt-proxy2 || { DETAIL="pkg dnscrypt-proxy2 failed"; return 1; }
+	new_pid=$(pidof dnscrypt-proxy)
+	new_hash=$(hash /usr/sbin/dnscrypt-proxy)
+	exe=$(readlink "/proc/$new_pid/exe" 2>/dev/null || true)
+	DETAIL="old_pid=$old_pid new_pid=$new_pid exe=$exe ver=$(version dnscrypt-proxy2)"
+	[ "$(version dnscrypt-proxy2)" = 900-r1 ] &&
+		[ "$old_hash" != "$new_hash" ] &&
+		[ -n "$new_pid" ] && [ "$new_pid" != "$old_pid" ] &&
+		case "$exe" in *deleted*) false ;; *) true ;; esac &&
+		[ "$(hash "/proc/$new_pid/exe")" = "$new_hash" ] &&
+		answer udp "$LAN" ip4 after-dc-upgrade.example.org "$U4"
+}
+socket_install() {
+	local before after
+	[ ! -e /usr/lib/ucode/socket.so ] || { DETAIL="socket.so already present"; return 1; }
+	before=$(ucode -e 'printf("%s", loadfile("/usr/share/breakfree/status.uc")().live({ slim: true }).logging.socket_module)')
+	[ "$before" = false ] || { DETAIL="expected socket_module=false before, got $before"; return 1; }
+	ucode -e '
+		let st = loadfile("/usr/share/breakfree/status.uc")();
+		let p = loadfile("/usr/share/breakfree/packages.uc")();
+		let r = p.install_socket_module(st);
+		if (!r.ok) { print(r.error, "\n"); exit(1); }
+	' || { DETAIL="install_socket_module failed"; return 1; }
+	after=$(ucode -e 'printf("%s", loadfile("/usr/share/breakfree/status.uc")().live({ slim: true }).logging.socket_module)')
+	DETAIL="before=$before after=$after stat=$(ls -l /usr/lib/ucode/socket.so 2>&1)"
+	[ -f /usr/lib/ucode/socket.so ] && [ "$after" = true ]
+}
+partial_rpcd_reload() {
+	local rpcd_before rpcd_after rev_before rev_after rc=0
+	/etc/init.d/rpcd running || /etc/init.d/rpcd start
+	retry sh -c 'ubus call luci.breakfree action_status >/dev/null 2>&1' || { DETAIL="rpcd not ready"; return 1; }
+	rpcd_before=$(pidof rpcd)
+	rev_before=$(ubus call luci.breakfree action_status 2>/dev/null | jsonfilter -e '@.fixture_rev' 2>/dev/null || true)
+	cp -p "$CFG" /tmp/cfg.before-partial
+	# Force Phase 4 breakfree reload to fail validation while keeping live core intact (guard-only passes).
+	uci set breakfree.n1.json_mode=custom
+	uci set breakfree.n1.custom_json='{invalid'
+	commit
+	ucode -e '
+		let st = loadfile("/usr/share/breakfree/status.uc")();
+		let p = loadfile("/usr/share/breakfree/packages.uc")();
+		let r = p.apply_component("breakfree", "update", st);
+		printf("%.J\n", { ok: r.ok, rpcd_reload: r.rpcd_reload, reload_required: r.reload_required, error: r.error });
+	' >/tmp/partial-self.json
+	cp -p /tmp/cfg.before-partial "$CFG"
+	rm -f /tmp/cfg.before-partial
+	bf reload && wait_core || rc=1
+	retry sh -c 'ubus call luci.breakfree action_status >/dev/null 2>&1' || rc=1
+	rpcd_after=$(pidof rpcd)
+	rev_after=$(ubus call luci.breakfree action_status 2>/dev/null | jsonfilter -e '@.fixture_rev' 2>/dev/null || true)
+	DETAIL="before=$rpcd_before($rev_before) after=$rpcd_after($rev_after) json=$(tr '\n' ' ' </tmp/partial-self.json)"
+	[ "$rc" = 0 ] &&
+		[ "$(jsonfilter -i /tmp/partial-self.json -e '@.ok')" = false ] &&
+		[ "$(jsonfilter -i /tmp/partial-self.json -e '@.rpcd_reload')" = true ] &&
+		[ "$(jsonfilter -i /tmp/partial-self.json -e '@.reload_required')" = true ] &&
+		versions "900-r3" &&
+		[ "$rev_before" != 3 ] &&
+		[ "$rev_after" = 3 ]
+}
 packages() {
 	ENGINE=$CORE
 	[ "$CORE" != xray ] || ENGINE=xray-core
 	feed 1 || die 'signed package index'
+	dist_feed || die 'dist package index'
+	check package.sizes pkg_sizes
 	check package.corrupt maintain corrupt
 	check package.self maintain self_update 1
 	check package.engine maintain upgrade
+	check package.dnscrypt maintain dnscrypt_upgrade
+	check package.socket-module socket_install
+	dist_feed_clear
 	feed 2 || die 'second package index'
 	check package.disabled disabled_update
 	bf enable && bf start && wait_core && retry route "$P4" proxy || die 'package recovery'
+	feed 3 || die 'third package index'
+	check package.partial-rpcd maintain partial_rpcd_reload
 }
 
 backup() {

@@ -420,10 +420,11 @@ function processes() {
 
 		if (match(cmd0, /(^|\/)dnscrypt-proxy$/))
 			res.dnscrypt = true;
-		if (match(cmd0, /(^|\/)nfqws2$/))
+		let is_bf_nfqws2 = match(cmd0, /(^|\/)nfqws2$/) && argv[1] == `--qnum=${zapret_mod.QUEUE_NUM}` && substr(argv[2] || '', 0, 9) == '--fwmark=';
+		if (is_bf_nfqws2)
 			res.nfqws2 = true;
 		let rss = 0;
-		if (index(full, `${RUN}/`) >= 0 && match(cmd0, /(^|\/)(xray|sing-box|breakfree-awg)$/) || match(cmd0, /(^|\/)nfqws2$/) && index(full, `--qnum=${zapret_mod.QUEUE_NUM} `) >= 0)
+		if (index(full, `${RUN}/`) >= 0 && match(cmd0, /(^|\/)(xray|sing-box|breakfree-awg)$/) || is_bf_nfqws2)
 			rss = proc_rss_kb(e);
 		res.rss_kb += rss;
 		if (match(cmd0, /(^|\/)breakfree-awg$/)) {
@@ -1102,7 +1103,8 @@ function live(opts) {
 			level: cfg.globals.log_level || 'none',
 			max_kb: +(cfg.globals.log_max_kb || 256),
 			debug_until: (debug_until && debug_until > time()) ? debug_until : null,
-			remote_syslog: cfg.globals.remote_syslog_enabled == '1'
+			remote_syslog: cfg.globals.remote_syslog_enabled == '1',
+			socket_module: fs.stat('/usr/lib/ucode/socket.so') != null
 		},
 		counters: snap.counters,
 		memory: memory_info(proc.rss_kb),

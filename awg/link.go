@@ -62,8 +62,8 @@ type link struct {
 	reachable func(netip.Addr) bool // is there a route
 	kick      chan struct{}         // the WAN came back: connect now, starting with what worked
 	cur       int
-	good      int // the variant that worked last, -1 if none did
-	tried     int // since the last handshake
+	good      int          // the variant that worked last, -1 if none did
+	tried     map[int]bool // variants already attempted in the current round
 	since     time.Time
 	resting   time.Time
 	handshake time.Time
@@ -73,7 +73,7 @@ type link struct {
 	started   bool
 	connected atomic.Bool
 	// Some providers let the handshake through and drop everything after it. With several variants a
-	// connection counts only when data passes. An own server has one variant and nothing to choose from.
+	// connection counts only when data passes. A single-variant config has nothing to choose from.
 	probe    func(context.Context) bool
 	probed   chan bool       // result of a running check, nil if none runs
 	verified time.Time       // since when data passes, zero: it does not yet
@@ -92,7 +92,7 @@ func hexKey(v string) string {
 }
 
 func newLink(c *runConfig, dev tunnelDevice) *link {
-	l := &link{c: c, dev: dev, now: time.Now, kick: make(chan struct{}, 1), good: -1, cut: map[string]bool{}}
+	l := &link{c: c, dev: dev, now: time.Now, kick: make(chan struct{}, 1), good: -1, tried: map[int]bool{}, cut: map[string]bool{}}
 	masks, ports := c.Masks, c.Ports
 	if len(masks) == 0 {
 		masks = []mask{{"config", c.Params}}
@@ -100,9 +100,10 @@ func newLink(c *runConfig, dev tunnelDevice) *link {
 	if len(ports) == 0 {
 		ports = []int{c.Port}
 	}
-	// Providers block a kind of traffic more often than a port, so all masks come before the next port
-	for _, p := range ports {
-		for _, m := range masks {
+	// Try the preferred mask across all ports before moving to the next mask: a blocked port fails every
+	// mask, while a mask that gets cut off after the handshake is skipped across the remaining ports via l.cut.
+	for _, m := range masks {
+		for _, p := range ports {
 			l.variants = append(l.variants, variant{m.Name, p, m.Params})
 		}
 	}
@@ -277,21 +278,11 @@ func (l *link) passes(ctx context.Context) int {
 	return 0
 }
 
-// next goes on to another variant, or rests after the last one.
+// next goes on to another variant, postponing cut masks until uncut ones are tried, or rests after all.
 func (l *link) next() error {
 	n := len(l.variants)
-	l.tried++
-	left, step := n-l.tried, 0
-	for k := 1; k <= left && step == 0; k++ {
-		if !l.cut[l.variants[(l.cur+k)%n].Mask] {
-			step = k
-		}
-	}
-	if step == 0 && left > 0 { // only masks that were cut off are left: better than none
-		clear(l.cut)
-		step = 1
-	}
-	if step == 0 {
+	l.tried[l.cur] = true
+	if len(l.tried) >= n {
 		clear(l.cut)
 		// The device goes on trying the last variant during the pause
 		l.resting = l.now().Add(rest)
@@ -301,8 +292,25 @@ func (l *link) next() error {
 		l.report("no_answer", "")
 		return nil
 	}
-	l.tried += step - 1
-	l.cur = (l.cur + step) % n
+	pick := -1
+	for k := 1; k < n; k++ {
+		idx := (l.cur + k) % n
+		if !l.tried[idx] && !l.cut[l.variants[idx].Mask] {
+			pick = idx
+			break
+		}
+	}
+	if pick < 0 { // only postponed (cut) masks are left: try them before resting
+		clear(l.cut)
+		for k := 1; k < n; k++ {
+			idx := (l.cur + k) % n
+			if !l.tried[idx] {
+				pick = idx
+				break
+			}
+		}
+	}
+	l.cur = pick
 	return l.connect()
 }
 
@@ -319,6 +327,13 @@ func (l *link) step(ctx context.Context) error {
 		}
 	}
 	l.readHandshake()
+	if !l.resting.IsZero() && l.misses >= 2 {
+		if now.Before(l.resting) {
+			l.report("no_answer", "")
+			return nil
+		}
+		return l.restart(ctx, l.addr+1)
+	}
 	if !l.handshake.IsZero() && now.Sub(l.handshake) < lost {
 		switch l.passes(ctx) {
 		case 0:
@@ -329,9 +344,7 @@ func (l *link) step(ctx context.Context) error {
 			if !l.verified.IsZero() && now.Sub(l.verified) > proven {
 				return l.connect() // it did work, so the network may have been away for a moment
 			}
-			if !l.verified.IsZero() {
-				l.cut[l.variants[l.cur].Mask] = true
-			}
+			l.cut[l.variants[l.cur].Mask] = true
 			if l.good == l.cur {
 				l.good = -1
 			}
@@ -345,7 +358,8 @@ func (l *link) step(ctx context.Context) error {
 			clear(l.cut)
 			l.save()
 		}
-		l.tried, l.resting = 0, time.Time{}
+		clear(l.tried)
+		l.resting = time.Time{}
 		l.report("connected", "")
 		return nil
 	}
@@ -373,7 +387,8 @@ func (l *link) step(ctx context.Context) error {
 
 // restart begins a new round with the variant that worked last.
 func (l *link) restart(ctx context.Context, addr int) error {
-	l.resting, l.tried = time.Time{}, 0
+	l.resting = time.Time{}
+	clear(l.tried)
 	l.connected.Store(false)
 	l.addr = addr // one address for all variants of a round, the next one for the next round
 	if l.good >= 0 {
@@ -406,7 +421,7 @@ func writeFile(path string, b []byte) {
 
 func (l *link) report(state, msg string) {
 	v := l.variants[l.cur]
-	st := map[string]any{"state": state, "mask": v.Mask, "port": v.Port, "attempt": min(l.tried+1, len(l.variants)), "attempts": len(l.variants)}
+	st := map[string]any{"state": state, "mask": v.Mask, "port": v.Port, "attempt": min(len(l.tried)+1, len(l.variants)), "attempts": len(l.variants)}
 	if msg != "" {
 		st["error"] = msg
 	}

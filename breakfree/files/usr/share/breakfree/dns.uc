@@ -62,6 +62,7 @@ const FOREIGN_PROBES = [
 	{ id: 'https-dns-proxy', name: 'https-dns-proxy', proc: /(^|\/)https-dns-proxy$/, init: 'https-dns-proxy', uci: 'https-dns-proxy' },
 	{ id: 'chinadns-ng',     name: 'chinadns-ng',     proc: /(^|\/)chinadns-ng$/,     init: 'chinadns-ng',     uci: 'chinadns-ng' },
 	{ id: 'adguardhome',     name: 'AdGuard Home',    proc: /(^|\/)[Aa]d[Gg]uard[Hh]ome$/, init: 'adguardhome', uci: 'adguardhome' },
+	{ id: 'dnsproxy',        name: 'AdGuard dnsproxy', proc: /(^|\/)dnsproxy$/,       init: 'dnsproxy',        uci: 'dnsproxy' },
 	{ id: 'smartdns',        name: 'SmartDNS',        proc: /(^|\/)smartdns$/,        init: 'smartdns',        uci: 'smartdns' },
 	{ id: 'unbound',         name: 'Unbound',         proc: /(^|\/)unbound$/,         init: 'unbound',         uci: 'unbound' },
 	{ id: 'stubby',          name: 'Stubby',          proc: /(^|\/)stubby$/,          init: 'stubby',          uci: 'stubby' }

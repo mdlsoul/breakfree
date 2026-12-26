@@ -7,7 +7,7 @@ Open **Settings > Updates**.
 ![Available package updates](images/en/ui-updates.png)
 
 1. Click **Check for updates**.
-2. Click **Update** beside the program you want and confirm. **Up to date** means there is nothing to do.
+2. Click **Update** beside the program you want and confirm. If there is no **Update** button, that program is already up to date.
 
 After updating breakfree itself click **Reload page**.
 

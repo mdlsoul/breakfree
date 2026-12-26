@@ -70,11 +70,11 @@ vm ssh 'set -e; mkdir /tmp/provision; cd /tmp/provision
 retry() { for n in 1 2 3 4 5; do "$@" && return 0; sleep $((n * 5)); done; return 1; }
 if command -v apk >/dev/null; then
 	retry apk update >/tmp/update.log
-	retry apk fetch dnscrypt-proxy2 kmod-nft-socket kmod-nf-socket
-	apk add --allow-untrusted ./*.apk
+	retry apk fetch dnscrypt-proxy2 kmod-nft-socket kmod-nf-socket ucode-mod-socket
+	apk add --allow-untrusted ./dnscrypt-proxy2*.apk ./kmod-*.apk
 else
 	retry opkg update >/tmp/update.log
-	retry opkg download dnscrypt-proxy2
+	retry opkg download dnscrypt-proxy2 ucode-mod-socket
 	retry opkg install ./dnscrypt-proxy2*.ipk kmod-nft-socket
 fi
 # opkg starts the service only after it returns, so an immediate stop would come too early
@@ -90,6 +90,8 @@ send_fixtures() {
 }
 send_fixtures
 vm ssh "cat /usr/bin/$CORE" >"$TMP/engine"
+vm ssh "cat /tmp/provision/dnscrypt-proxy2*.$EXT" >"$TMP/dnscrypt-proxy2.$EXT"
+vm ssh "cat /tmp/provision/ucode-mod-socket*.$EXT" >"$TMP/ucode-mod-socket.$EXT"
 sh "$HERE/lifecycle-feed.sh" "$TMP" "$CORE" "$EXT"
 tar -C "$TMP" -cf - feed | vm ssh 'mkdir -p /tmp/www && tar -C /tmp/www -xf -'
 rc=0

@@ -697,7 +697,7 @@ switch_profile() {
 	reload_service
 }
 
-status() {
+status_service() {
 	ucode -e "printf('%.J\n', loadfile('$LIB/status.uc')().live())"
 }
 

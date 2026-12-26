@@ -686,10 +686,6 @@ msgid "Forward logs to remote syslog"
 msgstr "Отправлять журнал на удалённый Syslog"
 
 #: htdocs/luci-static/resources/view/breakfree/diagnostics.js
-msgid "Sends breakfree logs to an external syslog receiver over UDP or TCP."
-msgstr "Пересылает журнал breakfree на внешний сервер Syslog по UDP или TCP."
-
-#: htdocs/luci-static/resources/view/breakfree/diagnostics.js
 msgid "Syslog server host"
 msgstr "Адрес сервера Syslog"
 
@@ -5179,9 +5175,6 @@ msgstr "Установка..."
 msgid "Install"
 msgstr "Установить"
 
-msgid "Up to date"
-msgstr "Актуально"
-
 msgid "Installed version is newer"
 msgstr "Установлена более новая версия"
 
@@ -5561,6 +5554,9 @@ msgstr "Подписки"
 msgid "Traffic for %s is blocked: this xray-core version can send it directly when the tunnel is down. Update xray-core to 26.10.21 or newer."
 msgstr "Трафик для %s заблокирован: эта версия xray-core может отправить его напрямую, если туннель отключится. Обновите xray-core до 26.10.21 или новее."
 
+msgid "None (plain WireGuard)"
+msgstr "Без маскировки (обычный WireGuard)"
+
 msgid "Simple: random packets"
 msgstr "Простая: случайные пакеты"
 
@@ -5600,8 +5596,8 @@ msgstr "Ошибка: %s"
 msgid "Connecting"
 msgstr "Подключаемся"
 
-msgid "AmneziaWG support is not installed yet (about 3 MB to download)."
-msgstr "Поддержка AmneziaWG ещё не установлена (скачается около 3 МБ)."
+msgid "Requires the breakfree-awg package (~3 MB)."
+msgstr "Требуется пакет breakfree-awg (~3 МБ)."
 
 msgid "The config is ready, but Cloudflare did not answer on any port."
 msgstr "Конфиг готов, но Cloudflare не ответил ни на одном порту."
@@ -5633,8 +5629,8 @@ msgstr "Я принимаю"
 msgid "terms of Cloudflare WARP"
 msgstr "условия Cloudflare WARP"
 
-msgid "AmneziaWG support will be installed first (about 3 MB to download)."
-msgstr "Сначала установится поддержка AmneziaWG (скачается около 3 МБ)."
+msgid "The breakfree-awg package (~3 MB) will be installed first."
+msgstr "Сначала будет установлен пакет breakfree-awg (~3 МБ)."
 
 msgid "Cloudflare cannot be reached from the router, so no config was created. You can import a config file made on another device instead."
 msgstr "Роутер не смог связаться с Cloudflare, конфиг не создан. Можно импортировать файл конфигурации, сделанный на другом устройстве."
@@ -5683,3 +5679,33 @@ msgstr "Подключились, проверяем, идёт ли трафик
 
 msgid "Node \"%s\" is blocked: the node it goes through is off or was deleted."
 msgstr "Нода «%s» заблокирована: нода, через которую она подключается, выключена или удалена."
+
+msgid "Sends breakfree logs to an external syslog receiver over UDP or TCP. Requires the ucode-mod-socket package (OpenWrt 24.10 or newer)."
+msgstr "Отправляет журналы breakfree на внешний сервер Syslog по UDP или TCP. Требуется пакет ucode-mod-socket (OpenWrt 24.10 или новее)."
+
+msgid "Socket module"
+msgstr "Модуль сокетов"
+
+msgid "Installed (ucode-mod-socket)"
+msgstr "Установлен (ucode-mod-socket)"
+
+msgid "Not installed (ucode-mod-socket)"
+msgstr "Не установлен (ucode-mod-socket)"
+
+msgid "Install ucode-mod-socket"
+msgstr "Установить ucode-mod-socket"
+
+msgid "Installing ucode-mod-socket..."
+msgstr "Установка ucode-mod-socket..."
+
+msgid "ucode-mod-socket installed. Apply logging settings to start forwarding."
+msgstr "Пакет ucode-mod-socket установлен. Примените настройки логирования, чтобы запустить отправку."
+
+msgid "ucode-mod-socket installed, but reloading breakfree failed. Apply logging settings to retry."
+msgstr "Пакет ucode-mod-socket установлен, но перезагрузить breakfree не удалось. Примените настройки логирования повторно."
+
+msgid "Failed to install ucode-mod-socket."
+msgstr "Не удалось установить ucode-mod-socket."
+
+msgid "Required for remote syslog forwarding. Installed from the official OpenWrt repository (OpenWrt 24.10 or newer)."
+msgstr "Нужен для отправки журналов на удалённый Syslog. Устанавливается из официального репозитория OpenWrt (OpenWrt 24.10 или новее)."

@@ -390,33 +390,70 @@ function build_isolated_opkg_env(dir, mode) {
 	return { conf: conf_path, conf_dir, cmd: `OPKG_CONF_DIR=${sq(conf_dir)} opkg -f ${sq(conf_path)}` };
 }
 
-function verify_dns_after_update(st_mod, dns_was_attached, dns_was_ready) {
+function dnscrypt_pids() {
+	let pids = [];
+	for (let e in (fs.lsdir('/proc') || [])) {
+		if (!match(e, /^[0-9]+$/)) continue;
+		let cmd0 = split(fs.readfile(`/proc/${e}/cmdline`) || '', '\0', 2)[0] || '';
+		if (match(cmd0, /(^|\/)dnscrypt-proxy$/))
+			push(pids, e);
+	}
+	sort(pids);
+	return pids;
+}
+
+function has_fresh_dnscrypt_pid(old_pids) {
+	let cur = dnscrypt_pids();
+	if (!length(cur)) return false;
+	let old_set = {};
+	for (let p in (old_pids || [])) old_set[p] = true;
+	for (let p in cur) {
+		if (old_set[p]) return false;
+		let exe = fs.readlink(`/proc/${p}/exe`) || '';
+		if (exe == '' || index(exe, ' (deleted)') >= 0) return false;
+	}
+	return true;
+}
+
+function verify_dns_after_update(st_mod, dns_was_attached, dns_was_ready, dns_old_pids) {
 	if (dns_was_attached) {
 		let ar = run_cmd(`${sq(`${LIB}/dnscrypt.sh`)} attach`);
 		if (ar.code != 0)
 			return 'Updated dnscrypt-proxy2, but re-attaching breakfree DNS configuration failed.';
 	}
-	if (dns_was_ready) {
-		let ready_now = false;
-		for (let i = 0; i < 6; i++) {
-			if (st_mod.dns.detect().state == 'ready') {
-				ready_now = true;
+	let need_restart = dns_was_ready || length(dns_old_pids || []) > 0;
+	if (need_restart) {
+		// Explicitly restart so apk/opkg binary replacement never leaves an old PID with (deleted) exe.
+		run_cmd('/etc/init.d/dnscrypt-proxy restart');
+		let fresh_ok = false;
+		for (let i = 0; i < 8; i++) {
+			if (has_fresh_dnscrypt_pid(dns_old_pids) && (!dns_was_ready || st_mod.dns.detect().state == 'ready')) {
+				fresh_ok = true;
 				break;
 			}
-			if (i == 1)
+			if (i == 3)
 				run_cmd('/etc/init.d/dnscrypt-proxy restart');
 			sleep(1000);
 		}
-		if (!ready_now)
+		if (!fresh_ok) {
+			if (!has_fresh_dnscrypt_pid(dns_old_pids))
+				return 'Updated dnscrypt-proxy2, but dnscrypt-proxy did not restart with the updated binary.';
 			return 'Updated dnscrypt-proxy2, but Encrypted DNS verification did not return ready.';
+		}
+	}
+	if (dns_was_ready) {
 		let listen = st_mod.toml.parse_listen(st_mod.TOML) || { host: '127.0.0.1', port: 5353 };
-		let p_dc = st_mod.dns.dns_probe('openwrt.org', listen.host, listen.port, 3);
-		if (!p_dc?.ok) {
-			run_cmd('/etc/init.d/dnscrypt-proxy restart');
+		let p_dc = null;
+		for (let i = 0; i < 3; i++) {
 			p_dc = st_mod.dns.dns_probe('openwrt.org', listen.host, listen.port, 3);
+			if (p_dc?.ok) break;
+			if (i == 0) run_cmd('/etc/init.d/dnscrypt-proxy restart');
+			sleep(1000);
 		}
 		if (!p_dc?.ok)
 			return `Updated dnscrypt-proxy2, but live DNS probe on ${listen.host}:${listen.port} failed.`;
+		if (!has_fresh_dnscrypt_pid(dns_old_pids))
+			return 'Updated dnscrypt-proxy2, but dnscrypt-proxy did not restart with the updated binary.';
 		let p_dm = st_mod.dns.dns_probe('openwrt.org', '127.0.0.1', 53, 2);
 		if (!p_dm?.ok)
 			return 'Updated dnscrypt-proxy2, but live DNS probe via dnsmasq (127.0.0.1:53) failed.';
@@ -437,15 +474,18 @@ function official_opkg_feed_names() {
 
 function query_apk_state(feed) {
 	let installed = {};
+	let installed_sizes = {};
 	let bf_cand = {};
 	let other_cand = {};
 	let openwrt_cand = {};
 
-	let inst_arr = apk_query_json('--installed --fields name,version --match name breakfree luci-app-breakfree "luci-i18n-breakfree-*" xray-core sing-box nfqws2 breakfree-awg dnscrypt-proxy2');
+	let inst_arr = apk_query_json('--installed --fields name,version,installed-size --match name breakfree luci-app-breakfree "luci-i18n-breakfree-*" xray-core sing-box nfqws2 breakfree-awg dnscrypt-proxy2');
 	if (inst_arr) {
 		for (let it in inst_arr) {
-			if (it?.name && it?.version)
+			if (it?.name && it?.version) {
 				installed[it.name] = `${it.version}`;
+				installed_sizes[it.name] = +(it['installed-size'] || 0);
+			}
 		}
 	}
 	else {
@@ -501,7 +541,7 @@ function query_apk_state(feed) {
 		}
 	}
 
-	return { installed, bf_cand, other_cand, openwrt_cand };
+	return { installed, installed_sizes, bf_cand, other_cand, openwrt_cand };
 }
 
 function parse_opkg_stanzas(raw) {
@@ -536,8 +576,28 @@ function parse_opkg_stanzas(raw) {
 	return out;
 }
 
+function opkg_installed_size(nm) {
+	let ctrl = fs.readfile(`/usr/lib/opkg/info/${nm}.control`);
+	if (ctrl) {
+		let m = match(ctrl, /(^|\n)Installed-Size:[ \t]*([0-9]+)/);
+		if (m && +m[2] > 0) return +m[2];
+	}
+	let lst = fs.readfile(`/usr/lib/opkg/info/${nm}.list`);
+	if (!lst) return 0;
+	let total = 0;
+	for (let p in split(lst, '\n')) {
+		let path = trim(p);
+		if (path == '') continue;
+		let st = fs.stat(path);
+		if (st && st.type == 'file' && st.size > 0)
+			total += st.size;
+	}
+	return total;
+}
+
 function query_opkg_state(feed) {
 	let installed = {};
+	let installed_sizes = {};
 	let bf_cand = {};
 	let other_cand = {};
 	let openwrt_cand = {};
@@ -546,6 +606,12 @@ function query_opkg_state(feed) {
 	for (let line in split(r.out, '\n')) {
 		let m = match(trim(line), /^(breakfree|luci-app-breakfree|luci-i18n-breakfree-[A-Za-z0-9_-]+|xray-core|sing-box|nfqws2|breakfree-awg|dnscrypt-proxy2)[ \t]+-[ \t]+([^ \t]+)/);
 		if (m) installed[m[1]] = m[2];
+	}
+	let status_stanzas = parse_opkg_stanzas(fs.readfile('/usr/lib/opkg/status') || '');
+	for (let nm, _v in installed) {
+		let sz = status_stanzas[nm]?.installed_size || opkg_installed_size(nm);
+		if (sz > 0)
+			installed_sizes[nm] = sz;
 	}
 
 	let read_list = (path) => {
@@ -582,7 +648,63 @@ function query_opkg_state(feed) {
 		}
 	}
 
-	return { installed, bf_cand, other_cand, openwrt_cand };
+	return { installed, installed_sizes, bf_cand, other_cand, openwrt_cand };
+}
+
+function query_installed_self(mgr) {
+	let out = {};
+	if (mgr == 'apk') {
+		let arr = apk_query_json('--installed --fields name,version --match name breakfree luci-app-breakfree "luci-i18n-breakfree-*"');
+		if (arr) {
+			for (let it in arr)
+				if (it?.name && it?.version) out[it.name] = `${it.version}`;
+		}
+		else {
+			let r = run_cmd('apk list -I breakfree luci-app-breakfree "luci-i18n-breakfree-*"');
+			for (let line in split(r.out, '\n')) {
+				let m = match(trim(line), /^(breakfree|luci-app-breakfree|luci-i18n-breakfree-[A-Za-z0-9_-]+)-([0-9][^ ]*)[ \t]/);
+				if (m) out[m[1]] = m[2];
+			}
+		}
+	}
+	else if (mgr == 'opkg') {
+		let r = run_cmd('opkg list-installed');
+		for (let line in split(r.out, '\n')) {
+			let m = match(trim(line), /^(breakfree|luci-app-breakfree|luci-i18n-breakfree-[A-Za-z0-9_-]+)[ \t]+-[ \t]+([^ \t]+)/);
+			if (m) out[m[1]] = m[2];
+		}
+	}
+	return out;
+}
+
+function self_versions_changed(pre_vers, post_vers) {
+	let seen = {};
+	for (let k, v in (pre_vers || {})) {
+		seen[k] = true;
+		if ((post_vers || {})[k] != v) return true;
+	}
+	for (let k, v in (post_vers || {})) {
+		if (!seen[k] && v != null) return true;
+	}
+	return false;
+}
+
+function mark_self_rpcd_reload(res, mgr, self_install_attempted, self_pre_vers) {
+	let need_rpcd = (res?.rpcd_reload === true);
+	if (!need_rpcd && self_install_attempted) {
+		try {
+			need_rpcd = self_versions_changed(self_pre_vers, query_installed_self(mgr));
+		}
+		catch (e2) {
+			need_rpcd = true;
+		}
+	}
+	if (need_rpcd && res) {
+		run_cmd('rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache');
+		res.reload_required = true;
+		res.rpcd_reload = true;
+	}
+	return need_rpcd;
 }
 
 function has_external_binary(comp_id) {
@@ -759,6 +881,7 @@ function build_component_row(id, label, mgr, feed, state, usage_reason) {
 		can_update,
 		can_remove,
 		remove_blocked_reason: inst ? usage_reason : null,
+		current_installed_size: inst ? (state.installed_sizes?.[id] || 0) : 0,
 		file_size: cand?.file_size || 0,
 		installed_size: cand?.installed_size || 0,
 		conflict_source
@@ -781,6 +904,7 @@ function build_breakfree_row(mgr, feed, state) {
 	let any_update = false;
 	let any_newer = false;
 	let missing_cand = false;
+	let total_cur_inst = 0;
 	let total_file = 0;
 	let total_inst = 0;
 	let conflict_source = null;
@@ -789,6 +913,8 @@ function build_breakfree_row(mgr, feed, state) {
 		let inst = state.installed[nm] || null;
 		let cand = state.bf_cand[nm] || null;
 		let other = state.other_cand[nm] || null;
+		if (inst)
+			total_cur_inst += state.installed_sizes?.[nm] || 0;
 		if (cand) {
 			total_file += cand.file_size || 0;
 			total_inst += cand.installed_size || 0;
@@ -835,6 +961,7 @@ function build_breakfree_row(mgr, feed, state) {
 		can_update,
 		can_remove: false,
 		remove_blocked_reason: null,
+		current_installed_size: total_cur_inst,
 		file_size: total_file,
 		installed_size: total_inst,
 		packages: details,
@@ -875,6 +1002,7 @@ function build_dnscrypt_row(mgr, state) {
 		can_update,
 		can_remove: false,
 		remove_blocked_reason: 'Manage Encrypted DNS removal via Settings -> DNS.',
+		current_installed_size: state.installed_sizes?.['dnscrypt-proxy2'] || 0,
 		file_size: cand?.file_size || 0,
 		installed_size: cand?.installed_size || 0,
 		conflict_source: null
@@ -1075,6 +1203,8 @@ function apply_component(component, op, st_mod, job_id, progress_cb) {
 	let maint_set = false;
 	let tmp_dir = null;
 	let strict_guard_engaged = false;
+	let self_pre_vers = null;
+	let self_install_attempted = false;
 
 	let reconcile_strict_guard = () => {
 		if (!strict_guard_engaged) return;
@@ -1100,7 +1230,10 @@ function apply_component(component, op, st_mod, job_id, progress_cb) {
 	};
 
 	let finish = (res) => {
+		let need_rpcd = mark_self_rpcd_reload(res, mgr, self_install_attempted, self_pre_vers);
 		cleanup();
+		if (need_rpcd && !job_id)
+			run_cmd('/etc/init.d/rpcd reload');
 		return res;
 	};
 
@@ -1290,6 +1423,7 @@ function apply_component(component, op, st_mod, job_id, progress_cb) {
 		let is_self = (component == 'breakfree');
 		let dns_was_attached = is_openwrt_pkg && st_mod.toml.attached(st_mod.TOML);
 		let dns_was_ready = is_openwrt_pkg && (st_mod.dns.detect().state == 'ready');
+		let dns_old_pids = is_openwrt_pkg ? dnscrypt_pids() : [];
 
 		if (is_self)
 			backup_uci_config();
@@ -1306,6 +1440,8 @@ function apply_component(component, op, st_mod, job_id, progress_cb) {
 
 		// Defer postinst service/rpcd restarts during self-update so we perform one clean reconciliation
 		if (is_self) {
+			self_pre_vers = query_installed_self(mgr);
+			self_install_attempted = true;
 			fs.mkdir(RUN, 0o755);
 			fs.writefile(MAINT_MARKER, `${PID}\n`);
 			maint_set = true;
@@ -1343,7 +1479,6 @@ function apply_component(component, op, st_mod, job_id, progress_cb) {
 		if (progress_cb) progress_cb('restarting');
 		let activation_err = null;
 		if (is_self) {
-			run_cmd('rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache');
 			run_cmd(`ucode ${sq(`${LIB}/migrate.uc`)}`);
 			if (run_cmd('/etc/init.d/breakfree enabled').code == 0) {
 				let rl = run_cmd('/etc/init.d/breakfree reload');
@@ -1370,7 +1505,7 @@ function apply_component(component, op, st_mod, job_id, progress_cb) {
 			restart_tunnels();
 		}
 		else if (is_openwrt_pkg) {
-			activation_err = verify_dns_after_update(st_mod, dns_was_attached, dns_was_ready);
+			activation_err = verify_dns_after_update(st_mod, dns_was_attached, dns_was_ready, dns_old_pids);
 		}
 
 		let post = status(st_mod);
@@ -1401,6 +1536,8 @@ function apply_all(st_mod, job_id, progress_cb) {
 	let tmp_bf = null;
 	let tmp_dns = null;
 	let strict_guard_engaged = false;
+	let self_pre_vers = null;
+	let self_install_attempted = false;
 
 	let reconcile_strict_guard = () => {
 		if (!strict_guard_engaged) return;
@@ -1420,7 +1557,13 @@ function apply_all(st_mod, job_id, progress_cb) {
 		if (tmp_dns) { run_cmd(`rm -rf ${sq(tmp_dns)}`); tmp_dns = null; }
 		release_pkg_lock();
 	};
-	let finish = (res) => { cleanup(); return res; };
+	let finish = (res) => {
+		let need_rpcd = mark_self_rpcd_reload(res, mgr, self_install_attempted, self_pre_vers);
+		cleanup();
+		if (need_rpcd && !job_id)
+			run_cmd('/etc/init.d/rpcd reload');
+		return res;
+	};
 
 	try {
 		let _pre_red = load('redact');
@@ -1603,6 +1746,7 @@ function apply_all(st_mod, job_id, progress_cb) {
 		let is_dpi_enabled = has_dpi && (u_before.cfg.zapret?.enabled == '1' || u_before.live.zapret?.running);
 		let dns_was_attached = dns_row != null && st_mod.toml.attached(st_mod.TOML);
 		let dns_was_ready = dns_row != null && (st_mod.dns.detect().state == 'ready');
+		let dns_old_pids = dns_row != null ? dnscrypt_pids() : [];
 
 		if (has_self) backup_uci_config();
 
@@ -1616,6 +1760,8 @@ function apply_all(st_mod, job_id, progress_cb) {
 		}
 
 		if (has_self) {
+			self_pre_vers = query_installed_self(mgr);
+			self_install_attempted = true;
 			fs.mkdir(RUN, 0o755);
 			fs.writefile(MAINT_MARKER, `${PID}\n`);
 			maint_set = true;
@@ -1686,7 +1832,7 @@ function apply_all(st_mod, job_id, progress_cb) {
 		if (progress_cb) progress_cb('restarting');
 		if (length(filter(bf_rows, (c) => c.id == 'breakfree-awg'))) restart_tunnels();
 		if (dns_row && !dns_install_err) {
-			let dns_act_err = verify_dns_after_update(st_mod, dns_was_attached, dns_was_ready);
+			let dns_act_err = verify_dns_after_update(st_mod, dns_was_attached, dns_was_ready, dns_old_pids);
 			if (dns_act_err) {
 				for (let rr in results) {
 					if (rr.id == 'dnscrypt-proxy2') {
@@ -1700,7 +1846,6 @@ function apply_all(st_mod, job_id, progress_cb) {
 		}
 
 		if (has_self) {
-			run_cmd('rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache');
 			run_cmd(`ucode ${sq(`${LIB}/migrate.uc`)}`);
 			if (run_cmd('/etc/init.d/breakfree enabled').code == 0) {
 				let rcmd = has_active_engine ? '/etc/init.d/breakfree reload --force-core' : '/etc/init.d/breakfree reload';
@@ -1741,6 +1886,86 @@ function apply_all(st_mod, job_id, progress_cb) {
 	}
 }
 
+function install_socket_module(st_mod, job_id, progress_cb) {
+	if (fs.stat('/usr/lib/ucode/socket.so'))
+		return { ok: true, installed: true, already_installed: true };
+
+	let mgr = detect_mgr();
+	if (!mgr)
+		return { ok: false, error: 'No supported package manager found.' };
+	if (!acquire_pkg_lock(job_id))
+		return { ok: false, error: 'Package manager is busy. Please wait and try again.' };
+
+	let tmp_dir = null;
+	let finish = (res) => {
+		if (tmp_dir) {
+			run_cmd(`rm -rf ${sq(tmp_dir)}`);
+			tmp_dir = null;
+		}
+		release_pkg_lock();
+		return res;
+	};
+
+	try {
+		if (progress_cb) progress_cb('checking');
+		let stg = storage_info();
+		if (stg.root_avail_kb != null && stg.root_avail_kb < 512)
+			return finish({ ok: false, error: sprintf('Not enough free storage on %s.', stg.mount) });
+		if (stg.tmp_avail_kb != null && stg.tmp_avail_kb < 1024)
+			return finish({ ok: false, error: 'Not enough free space in /tmp.' });
+
+		if (mgr == 'apk') {
+			let df = '/etc/apk/repositories.d/distfeeds.list';
+			if (!fs.stat(df))
+				return finish({ ok: false, error: 'Official OpenWrt repository list (/etc/apk/repositories.d/distfeeds.list) is missing.' });
+			if (progress_cb) progress_cb('refreshing');
+			run_cmd(`apk update --repositories-file ${sq(df)}`);
+			if (progress_cb) progress_cb('checking');
+			let sim = run_cmd(`apk add --simulate --repositories-file ${sq(df)} ucode-mod-socket`);
+			if (sim.code != 0)
+				return finish({ ok: false, error: `Package check failed: ${sanitize_err_text(sim.out)}` });
+			if (match(sim.out, /\bDowngrading\b/i) ||
+				match(sim.out, /\bPurging (breakfree|luci-app-breakfree|luci-i18n-breakfree-ru|xray-core|sing-box|nfqws2|breakfree-awg|dnscrypt-proxy2|dnsmasq|firewall4)\b/i))
+				return finish({ ok: false, error: 'Refused package operation because apk planned a downgrade or removal of a required package.' });
+			if (progress_cb) progress_cb('installing');
+			let ir = run_cmd(`apk add --repositories-file ${sq(df)} ucode-mod-socket`);
+			if (ir.code != 0)
+				return finish({ ok: false, error: `Failed to install ucode-mod-socket: ${sanitize_err_text(ir.out)}` });
+		}
+		else {
+			tmp_dir = make_private_tmpdir('breakfree-opkg-sock');
+			if (!tmp_dir)
+				return finish({ ok: false, error: 'Failed to create secure temporary staging directory.' });
+			let env = build_isolated_opkg_env(tmp_dir, 'openwrt');
+			if (!env)
+				return finish({ ok: false, error: 'Official OpenWrt feed list (/etc/opkg/distfeeds.conf) is missing.' });
+			if (progress_cb) progress_cb('refreshing');
+			run_cmd(`${env.cmd} update`);
+			if (progress_cb) progress_cb('installing');
+			let ir = run_cmd(`${env.cmd} install ucode-mod-socket`);
+			if (ir.code != 0)
+				return finish({ ok: false, error: `Failed to install ucode-mod-socket: ${sanitize_err_text(ir.out)}` });
+		}
+
+		if (progress_cb) progress_cb('verifying');
+		if (!fs.stat('/usr/lib/ucode/socket.so'))
+			return finish({ ok: false, error: 'ucode-mod-socket installation finished, but /usr/lib/ucode/socket.so was not found.' });
+
+		let cfg = st_mod.load_config();
+		let reload_error = false;
+		if (cfg.globals?.remote_syslog_enabled == '1' && run_cmd('/etc/init.d/breakfree enabled').code == 0) {
+			let rl = run_cmd('/etc/init.d/breakfree reload');
+			if (rl.code != 0)
+				reload_error = true;
+		}
+
+		return finish({ ok: true, installed: true, reload_error });
+	}
+	catch (e) {
+		return finish({ ok: false, error: `Package installation error: ${sanitize_err_text(e)}` });
+	}
+}
+
 return {
 	ALLOWED_COMPONENTS,
 	MAINT_MARKER,
@@ -1752,5 +1977,6 @@ return {
 	status,
 	refresh_index,
 	apply_component,
-	apply_all
+	apply_all,
+	install_socket_module
 };

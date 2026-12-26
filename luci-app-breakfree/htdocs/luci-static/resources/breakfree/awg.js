@@ -18,14 +18,28 @@ const callImport = rpc.declare({
 // UCI options that only AmneziaWG nodes have
 const OWN_FIELDS = [ 'wg_dns', 'awg_params', 'awg_mask', 'warp' ];
 
-function masks() {
-	return [
+function masks(isWarp) {
+	const list = [
 		[ 'auto', _('Automatic') ],
 		[ 'quic', _('Like HTTP/3: random packets and a QUIC packet') ],
 		[ 'simple', _('Simple: random packets') ],
-		[ 'strong', _('Strong: also changes sizes and timing') ],
-		[ 'custom', _('Own parameters') ]
+		[ 'strong', _('Strong: also changes sizes and timing') ]
 	];
+	if (!isWarp) list.unshift([ 'none', _('None (plain WireGuard)') ]);
+	list.push([ 'custom', _('Own parameters') ]);
+	return list;
+}
+
+function isPlainWg(node) {
+	return node?.protocol === 'amneziawg' && node.warp !== '1' && !node.awg_params;
+}
+
+function maskField(sel) {
+	return E('div', { 'class': 'bf-field' }, [
+		E('label', {}, [ bf.text(_('Packet options')) ]),
+		sel,
+		bf.help(_('Changes how the packets of the tunnel look. Automatic tries the options in turn and keeps the one that works.'))
+	]);
 }
 
 function isConfig(text) {
@@ -83,7 +97,7 @@ function importError(msg) {
 
 // Says that the support is missing, with a button that installs it
 function installNotice(onDone) {
-	const text = E('span', {}, [ bf.text(_('AmneziaWG support is not installed yet (about 3 MB to download).')) ]);
+	const text = E('span', {}, [ bf.text(_('Requires the breakfree-awg package (~3 MB).')) ]);
 	const btn = E('button', {
 		'type': 'button',
 		'class': 'btn bf-btn-sm',
@@ -103,7 +117,7 @@ function openWarpDialog(stData, onNode) {
 	let jobId = null;
 	let closed = false;
 	const accept = E('input', { 'type': 'checkbox' });
-	const maskSel = E('select', {}, masks().filter(([ v ]) => v !== 'custom').map(([ v, l ]) => E('option', { 'value': v }, [ bf.text(l) ])));
+	const maskSel = E('select', {}, masks(true).filter(([ v ]) => v !== 'custom').map(([ v, l ]) => E('option', { 'value': v }, [ bf.text(l) ])));
 	const progress = E('div', { 'class': 'bf-meta', 'aria-live': 'polite' });
 	const addBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button-action', 'disabled': 'disabled' }, [ bf.text(_('Add')) ]);
 	const close = () => {
@@ -165,11 +179,7 @@ function openWarpDialog(stData, onNode) {
 			E('p', { 'class': 'bf-meta', 'style': 'margin:0;' }, [
 				bf.text(_('Instead of your address, sites see a Cloudflare address from the same country.'))
 			]),
-			E('div', { 'class': 'bf-field' }, [
-				E('label', {}, [ bf.text(_('Packet options')) ]),
-				maskSel,
-				bf.help(_('Changes how the packets of the tunnel look. Automatic tries the options in turn and keeps the one that works.'))
-			]),
+			maskField(maskSel),
 			E('label', { 'class': 'bf-check-label' }, [
 				accept,
 				E('span', {}, [
@@ -177,7 +187,7 @@ function openWarpDialog(stData, onNode) {
 					E('a', { 'href': TERMS_URL, 'target': '_blank', 'rel': 'noopener noreferrer' }, [ bf.text(_('terms of Cloudflare WARP')) ])
 				])
 			]),
-			installed ? '' : E('div', { 'class': 'bf-meta' }, [ bf.text(_('AmneziaWG support will be installed first (about 3 MB to download).')) ]),
+			installed ? '' : E('div', { 'class': 'bf-meta' }, [ bf.text(_('The breakfree-awg package (~3 MB) will be installed first.')) ]),
 			progress,
 			E('div', { 'class': 'bf-row', 'style': 'justify-content:flex-end;margin-top:4px;' }, [
 				E('button', { 'type': 'button', 'class': 'btn', 'click': close }, [ bf.text(_('Cancel')) ]),
@@ -202,5 +212,5 @@ function importConfig(text) {
 }
 
 return baseclass.extend({
-	OWN_FIELDS, masks, isConfig, installedIn, install, installNotice, stateText, openWarpDialog, importConfig
+	OWN_FIELDS, masks, isPlainWg, maskField, isConfig, installedIn, install, installNotice, stateText, openWarpDialog, importConfig
 });

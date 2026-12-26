@@ -50,7 +50,7 @@ Check storage with `df -h / /tmp` and memory with `free` over SSH. You need at l
 
 ## Why does my syslog server receive nothing?
 
-Forwarding needs the `ucode-mod-socket` package. OpenWrt 24.10 and newer have it, but do not install it by default: `apk add ucode-mod-socket`, or `opkg install ucode-mod-socket` on 24.10. Then run `/etc/init.d/breakfree restart`, so that forwarding starts, and click **Diagnostics > Send test syslog**. OpenWrt 23.05 has no such package.
+Forwarding needs the `ucode-mod-socket` package (OpenWrt 24.10 and newer; OpenWrt 23.05 has no such package). Under **Diagnostics > Logging settings**, enable **Forward logs to remote syslog** and click **Install ucode-mod-socket** (or install it over SSH with `apk add ucode-mod-socket`, or `opkg install ucode-mod-socket` on 24.10). Then save settings and click **Send test syslog**.
 
 ## Can I run Passwall2 alongside breakfree?
 

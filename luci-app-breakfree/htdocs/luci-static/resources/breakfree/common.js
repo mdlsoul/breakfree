@@ -316,8 +316,11 @@ function pollBgJob(jobId, opts) {
 		}
 		if (st.status === 'cancelled')
 			throw new Error(_('Operation cancelled.'));
-		if (st.status !== 'done')
-			throw new Error(st.result?.error || st.error || _('Background task failed.'));
+		if (st.status !== 'done') {
+			const err = new Error(st.result?.error || st.error || _('Background task failed.'));
+			if (st.result) err.result = st.result;
+			throw err;
+		}
 		return st.result || { ok: true };
 	}, (rpcErr) => {
 		// Retry ONLY transport/RPC errors (e.g. during rpcd reload), never terminal job failures

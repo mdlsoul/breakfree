@@ -69,13 +69,18 @@ return view.extend({
 		const live = stData?.live || {};
 		const root = E('div', { 'class': 'bf' });
 		const pendingFb = bf.feedback('');
+		let socketInstalled = Boolean(live.logging?.socket_module);
+		let socketInstalling = false;
+		let renderSockWidget = null;
 		const pendingBar = bf.createPendingBar(uci, {
 			status: stData,
 			feedbackEl: pendingFb,
 			onApplied: (st) => {
 				if (st?.live?.logging) {
 					live.logging = st.live.logging;
+					socketInstalled = Boolean(live.logging.socket_module);
 					updateCountdown();
+					if (renderSockWidget) renderSockWidget();
 				}
 			}
 		});
@@ -335,9 +340,80 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.Flag, 'remote_syslog_enabled', _('Forward logs to remote syslog'));
-		o.description = _('Sends breakfree logs to an external syslog receiver over UDP or TCP.');
+		o.description = _('Sends breakfree logs to an external syslog receiver over UDP or TCP. Requires the ucode-mod-socket package (OpenWrt 24.10 or newer).');
 		o.default = '0';
 		o.rmempty = false;
+
+		const sockOpt = s.option(form.DummyValue, '_syslog_socket', _('Socket module'));
+		sockOpt.rawhtml = true;
+		sockOpt.depends('remote_syslog_enabled', '1');
+		sockOpt.cfgvalue = () => '';
+		sockOpt.renderWidget = () => {
+			const box = E('div', { 'class': 'bf-stack', 'style': 'gap:6px;' });
+			const statusRow = E('div', { 'class': 'bf-row', 'style': 'gap:8px;align-items:center;flex-wrap:wrap;' });
+			const helpRow = E('div', { 'class': 'bf-help' });
+			const fb = bf.feedback('');
+
+			const PHASE_LABELS = {
+				checking: _('Checking package state...'),
+				refreshing: _('Refreshing package index...'),
+				installing: _('Installing ucode-mod-socket...'),
+				verifying: _('Verifying installation...')
+			};
+
+			renderSockWidget = () => {
+				if (socketInstalled) {
+					dom.content(statusRow, [ bf.dot(_('Installed (ucode-mod-socket)'), 'ok') ]);
+					helpRow.hidden = true;
+					helpRow.textContent = '';
+					return;
+				}
+				const installBtn = E('button', {
+					'type': 'button',
+					'class': 'btn bf-btn-sm cbi-button-action',
+					'disabled': socketInstalling ? 'disabled' : null,
+					'click': () => {
+						if (socketInstalling) return;
+						socketInstalling = true;
+						fb.textContent = PHASE_LABELS.checking;
+						renderSockWidget();
+						bf.runBgJob('install_socket_module', {}, {
+							timeoutMs: 180000,
+							onPhase: (ph) => { fb.textContent = PHASE_LABELS[ph] || ph; }
+						}).then((res) => {
+							socketInstalling = false;
+							if (res && res.ok) {
+								socketInstalled = true;
+								fb.textContent = res.reload_error
+									? _('ucode-mod-socket installed, but reloading breakfree failed. Apply logging settings to retry.')
+									: _('ucode-mod-socket installed. Apply logging settings to start forwarding.');
+							}
+							else {
+								fb.textContent = res?.error || _('Failed to install ucode-mod-socket.');
+							}
+							renderSockWidget();
+						}).catch((e) => {
+							socketInstalling = false;
+							fb.textContent = e?.message || String(e);
+							renderSockWidget();
+						});
+					}
+				}, [ bf.text(socketInstalling ? _('Installing...') : _('Install ucode-mod-socket')) ]);
+
+				dom.content(statusRow, [
+					bf.dot(_('Not installed (ucode-mod-socket)'), 'warn'),
+					installBtn
+				]);
+				helpRow.hidden = false;
+				helpRow.textContent = _('Required for remote syslog forwarding. Installed from the official OpenWrt repository (OpenWrt 24.10 or newer).');
+			};
+
+			renderSockWidget();
+			box.appendChild(statusRow);
+			box.appendChild(helpRow);
+			box.appendChild(fb);
+			return box;
+		};
 
 		o = s.option(form.Value, 'remote_syslog_host', _('Syslog server host'));
 		o.placeholder = '192.168.1.50';
@@ -479,7 +555,9 @@ return view.extend({
 						syslogFb.textContent = res.message;
 						if (st?.live?.logging) {
 							live.logging = st.live.logging;
+							socketInstalled = Boolean(live.logging.socket_module);
 							updateCountdown();
+							if (renderSockWidget) renderSockWidget();
 						}
 						return pendingBar.refresh();
 					})

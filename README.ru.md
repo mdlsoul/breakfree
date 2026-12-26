@@ -40,6 +40,16 @@ wget -qO- https://mdlsoul.github.io/breakfree/install.sh | sh -s -- --core xray 
 | `--preset ru` | Добавляет правила для России, исключения Zapret2 и пресет QUIC/WebRTC |
 | `--lang ru` | Устанавливает русский перевод LuCI |
 
+### Установка с ИИ-агентом
+
+Вставьте этот промпт в Claude Code, Codex, OpenCode, Antigravity или Cursor (подставьте свой SSH-адрес вместо `root@192.168.1.1`):
+
+```text
+Скачай через curl https://mdlsoul.github.io/breakfree/skills/breakfree/SKILL.md и следуй инструкции, чтобы установить или мигрировать breakfree на ssh root@192.168.1.1.
+```
+
+Подробности в [инструкции для ИИ-агентов](docs/ru/agent-setup.md) (при желании скилл можно установить на постоянку через `npx skills add mdlsoul/breakfree`).
+
 ## Возможности
 
 - **Правила для сайтов и устройств:** маршрутизация по доменам, `geosite:` / `geoip:`, удалённым спискам, портам и устройствам в LAN (MAC/IP). Правила устройств срабатывают первыми.
@@ -55,6 +65,7 @@ wget -qO- https://mdlsoul.github.io/breakfree/install.sh | sh -s -- --core xray 
 Подробные инструкции со скриншотами: [mdlsoul.github.io/breakfree](https://mdlsoul.github.io/breakfree/ru/).
 
 - [Установка и настройка](docs/ru/getting-started.md): первый запуск, добавление нод и правил
+- [Установка с ИИ-агентом](docs/ru/agent-setup.md): скилл (`skills/breakfree/SKILL.md`) для установки и миграции по SSH
 - [Правила и списки](docs/ru/rules.md): домены, `geosite:` / `geoip:`, удалённые списки, правила для устройств
 - [Защита от утечек](docs/ru/protection.md): выборочный и строгий режимы, настройка безопасного DNS
 - [Zapret2](docs/ru/zapret.md): пресеты, исключения и свои аргументы `nfqws2`

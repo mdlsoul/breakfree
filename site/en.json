@@ -48,6 +48,7 @@
         "faq": "Questions and problems",
         "update": "Update and uninstall",
         "migration": "From Passwall2 and others",
+        "agent-setup": "Install with an AI agent",
         "advanced-install": "Advanced install",
         "ARCHITECTURE": "Architecture"
       }
@@ -119,6 +120,9 @@
     "s4_h": "Check the routes",
     "s4_p": "Open **Overview > Where will this connection go?**, enter a domain and click **Check**. You will see the rule and the path.",
     "s4_more": "How it works",
-    "core_any": "With any engine:"
+    "core_any": "With any engine:",
+    "agent_note": "Or paste this prompt into Claude Code, Codex, or another AI agent (replace root@192.168.1.1):",
+    "agent_link": "Agent setup guide",
+    "agent_prompt": "Fetch https://mdlsoul.github.io/breakfree/skills/breakfree/SKILL.md via curl and follow it to install or migrate breakfree on ssh root@192.168.1.1."
   }
 }

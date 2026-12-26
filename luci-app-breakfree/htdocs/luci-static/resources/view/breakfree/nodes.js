@@ -374,8 +374,9 @@ return view.extend({
 
 			// AmneziaWG
 			const isWarp = cur.warp === '1';
-			const awgMaskSel = E('select', {}, awg.masks().map(([ v, l ]) => E('option', {
-				'value': v, 'selected': (cur.awg_mask || 'auto') === v ? 'selected' : null
+			const initMask = cur.awg_mask || (isWarp ? 'auto' : ((cur.awg_params || isNew) ? 'custom' : 'none'));
+			const awgMaskSel = E('select', {}, awg.masks(isWarp && initMask !== 'none').map(([ v, l ]) => E('option', {
+				'value': v, 'selected': initMask === v ? 'selected' : null
 			}, [ bf.text(l) ])));
 			const awgParamsInp = E('textarea', { 'rows': 5, 'spellcheck': 'false', 'class': 'bf-mono', 'placeholder': 'Jc = 4\nJmin = 40\nJmax = 70' });
 			awgParamsInp.value = cur.awg_params || '';
@@ -589,11 +590,7 @@ return view.extend({
 			]);
 			const fSecSel = E('div', { 'class': 'bf-field' }, [ E('label', {}, [ bf.text(_('Security')) ]), secSel ]);
 
-			const fAwgMask = E('div', { 'class': 'bf-field' }, [
-				E('label', {}, [ bf.text(_('Packet options')) ]),
-				awgMaskSel,
-				bf.help(_('Changes how the packets of the tunnel look. Automatic tries the options in turn and keeps the one that works.'))
-			]);
+			const fAwgMask = awg.maskField(awgMaskSel);
 			const fAwgParams = E('div', { 'class': 'bf-field' }, [
 				E('label', {}, [ bf.text(_('AmneziaWG parameters')) ]),
 				awgParamsInp,
@@ -864,6 +861,7 @@ return view.extend({
 
 			const buildDraft = () => {
 				const p = protoSel.value;
+				const isAwg = p === 'amneziawg';
 				const hasTr = (p === 'vless' || p === 'vmess' || p === 'trojan');
 				const hasSecChoice = (p === 'vless' || p === 'vmess' || p === 'trojan' || p === 'http');
 				const secVal = hasSecChoice ? secSel.value : '';
@@ -976,8 +974,8 @@ return view.extend({
 					wg_no_kernel_tun: wgNoKernelChk.checked ? '1' : '0',
 					wg_dns: wgDnsInp.value.trim(),
 					warp: isWarp ? '1' : '0',
-					awg_mask: isWarp ? awgMaskSel.value : '',
-					awg_params: (isWarp && awgMaskSel.value !== 'custom') ? '' : awgParamsInp.value.trim(),
+					awg_mask: isAwg ? awgMaskSel.value : '',
+					awg_params: (isAwg && awgMaskSel.value === 'custom') ? awgParamsInp.value.trim() : '',
 					json_mode: jsonSec.getMode(),
 					custom_json: jsonSec.getJson()
 				};
@@ -1067,8 +1065,8 @@ return view.extend({
 				fReality.style.display = isReality ? '' : 'none';
 				fWgEssential.style.display = isWg ? '' : 'none';
 				fAwg.style.display = isAwg ? '' : 'none';
-				fAwgMask.style.display = isWarp ? '' : 'none';
-				fAwgParams.style.display = (!isWarp || awgMaskSel.value === 'custom') ? '' : 'none';
+				fAwgMask.style.display = isAwg ? '' : 'none';
+				fAwgParams.style.display = (isAwg && awgMaskSel.value === 'custom') ? '' : 'none';
 				fWgDns.style.display = isAwg ? '' : 'none';
 
 				gTransport.style.display = (!isCustom && hasTr) ? '' : 'none';
@@ -1345,6 +1343,9 @@ return view.extend({
 			const grpInp = E('input', { 'type': 'text', 'placeholder': _('Optional group name for imported nodes') });
 			const previewBox = E('div');
 			const awgBox = E('div');
+			const importMaskSel = E('select', {}, awg.masks(false).filter(([ v ]) => v !== 'custom').map(([ v, l ]) => E('option', { 'value': v }, [ bf.text(l) ])));
+			const importMaskWrap = awg.maskField(importMaskSel);
+			importMaskWrap.style.display = 'none';
 			let fileName = '';
 			const fileInp = E('input', {
 				'type': 'file',
@@ -1372,9 +1373,11 @@ return view.extend({
 						const sid = uci.add('breakfree', 'node');
 						uci.set('breakfree', sid, 'enabled', '1');
 						if (grp) uci.set('breakfree', sid, 'group', grp);
+						const isPlainWg = awg.isPlainWg(n);
 						for (const [ k, v ] of Object.entries(n)) {
 							if (v != null && v !== '') uci.set('breakfree', sid, k, String(v));
 						}
+						if (isPlainWg) uci.set('breakfree', sid, 'awg_mask', importMaskSel.value);
 					}
 					ui.hideModal();
 					activeTab = 'nodes';
@@ -1400,10 +1403,12 @@ return view.extend({
 							parsedNodes = [];
 							const rows = [];
 							let hasNaive = false;
+							let hasPlainWg = false;
 							results.forEach((r, idx) => {
 								if (r && r.node) {
 									parsedNodes.push(r.node);
 									if (r.node.protocol === 'naive') hasNaive = true;
+									if (awg.isPlainWg(r.node)) hasPlainWg = true;
 									rows.push(E('div', { 'class': 'bf-meta' }, [
 										bf.dot((r.node.name || r.node.address) + ' (' + (PROTO_LABELS[r.node.protocol] || r.node.protocol) + ', ' + r.node.address + ':' + r.node.port + ')', 'ok')
 									]));
@@ -1414,6 +1419,7 @@ return view.extend({
 									]));
 								}
 							});
+							importMaskWrap.style.display = hasPlainWg ? '' : 'none';
 							if (hasNaive && naiveMissing) {
 								rows.unshift(E('div', { 'class': 'bf-notice', 'data-tone': 'warn', 'style': 'margin-bottom:8px;' }, [
 									bf.text(_('One or more imported links use NaiveProxy, which the currently installed sing-box binary does not support.'))
@@ -1445,6 +1451,7 @@ return view.extend({
 						fileInp
 					]),
 					awgBox,
+					importMaskWrap,
 					previewBox,
 					E('div', { 'class': 'bf-row', 'style': 'justify-content:flex-end;margin-top:4px;' }, [
 						E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, [ bf.text(_('Cancel')) ]),

@@ -74,13 +74,14 @@ def fill(template, values):
 
 
 class Page:
-    def __init__(self, lang, path, on_site=True):
+    def __init__(self, lang, path, on_site=True, text=None):
         self.lang, self.path, self.on_site = lang, path, on_site
         self.name = path.stem.lower()
         self.url = f"{LANGS[lang]['prefix']}docs/{self.name}.html"
         md = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
         self.md = md
-        self.tokens = md.parse(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8") if text is None else text
+        self.tokens = md.parse(raw)
         # GitHub draws "> [!IMPORTANT]" as a highlighted note, so does the site
         for i, tok in enumerate(self.tokens):
             if tok.type == "blockquote_open" and self.tokens[i + 2].content.startswith("[!IMPORTANT]\n"):
@@ -288,6 +289,36 @@ def main():
     for f in ("style.css", "site.js", "icon.svg", "fonts/onest-cyrillic.woff2", "fonts/onest-latin.woff2", "fonts/OFL.txt"):
         (out / "assets" / f).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SITE / f, out / "assets" / f)
+
+    # Publish the agent skill at the exact same relative path as in the repo and generate /llms.txt
+    skill_root = ROOT / "skills" / "breakfree"
+    skill_files = sorted(p for p in skill_root.rglob("*.md") if p.is_file()) if skill_root.is_dir() else []
+    for sf in skill_files:
+        raw = sf.read_text(encoding="utf-8")
+        body_no_fm = re.sub(r"\A---\n.*?\n---\n?", "", raw, count=1, flags=re.S)
+        Page("en", sf, on_site=False, text=body_no_fm).render(pages, {})
+        write(sf.relative_to(ROOT).as_posix(), raw)
+    if skill_files:
+        llms = [
+            "# breakfree",
+            "",
+            "> OpenWrt 23.05 / 24.10 / 25.12+ transparent proxy, built-in Zapret2, secure DNS, and fail-closed kill-switch suite.",
+            "",
+            "## Agent Setup & Migration Skill",
+            f"- [SKILL.md]({DEFAULT_URL}/skills/breakfree/SKILL.md): Main runbook for AI agents installing or migrating breakfree over SSH",
+            f"- [UCI Schema]({DEFAULT_URL}/skills/breakfree/references/uci-schema.md): Complete /etc/config/breakfree UCI reference",
+            f"- [Migration Reference]({DEFAULT_URL}/skills/breakfree/references/migration.md): Verified cleanup & migration steps for Podkop, Forkop, Passwall2, OpenClash, Nikki, PBR, Zapret/Zapret2, youtubeUnblock, AdGuard Home, SmartDNS, dnsproxy, https-dns-proxy, Unbound, and dnscrypt-proxy2",
+            f"- [CLI Verification]({DEFAULT_URL}/skills/breakfree/references/verification.md): SSH checks for kill-switch, secure DNS, geodata, and Zapret2",
+            "",
+            "## Key Documentation",
+            f"- [Install with an AI agent]({DEFAULT_URL}/docs/agent-setup.html)",
+            f"- [Moving from another app]({DEFAULT_URL}/docs/migration.html)",
+            f"- [Getting started]({DEFAULT_URL}/docs/getting-started.html)",
+            f"- [Leak protection]({DEFAULT_URL}/docs/protection.html)",
+            f"- [Architecture]({DEFAULT_URL}/docs/architecture.html)",
+            "",
+        ]
+        write("llms.txt", "\n".join(llms))
 
     for e in errors:
         print(f"build.py: ERROR: {e}", file=sys.stderr)

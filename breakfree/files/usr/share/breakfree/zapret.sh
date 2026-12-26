@@ -14,6 +14,13 @@ HASH_FILE="$RUN/zapret.running.hash"
 INIT="/etc/init.d/breakfree-zapret"
 
 nfqws_running() {
+	if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+		_z_info=$(ubus call service list '{"name":"breakfree-zapret"}' 2>/dev/null || true)
+		_z_run=$(printf '%s' "$_z_info" | jsonfilter -e '@["breakfree-zapret"].instances.nfqws2.running' 2>/dev/null || true)
+		_z_pid=$(printf '%s' "$_z_info" | jsonfilter -e '@["breakfree-zapret"].instances.nfqws2.pid' 2>/dev/null || true)
+		[ "$_z_run" = "true" ] && [ -n "$_z_pid" ] && kill -0 "$_z_pid" 2>/dev/null
+		return $?
+	fi
 	pidof nfqws2 >/dev/null 2>&1
 }
 

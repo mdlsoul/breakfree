@@ -142,7 +142,7 @@ function launch_bg_job(kind, params) {
 }
 
 function start_bg_job(kind, params) {
-	if (!(kind in [ 'batch_test', 'update_subscription', 'preview_subscription', 'probe_node', 'geodata_update', 'update_rule_list', 'test_node', 'test_balancer', 'warp_add', 'dns_setup', 'dns_rollback', 'dns_apply_resolvers' ]))
+	if (!(kind in [ 'batch_test', 'update_subscription', 'preview_subscription', 'probe_node', 'geodata_update', 'update_rule_list', 'test_node', 'test_balancer', 'warp_add', 'dns_setup', 'dns_rollback', 'dns_apply_resolvers', 'install_socket_module' ]))
 		return { ok: false, error: 'unsupported job kind' };
 	return launch_bg_job(kind, params);
 }
@@ -182,7 +182,7 @@ function cancel_bg_job(id) {
 	let job_path = `${RUN}/job-${id}.json`;
 	let req_path = `${RUN}/job-${id}.req.json`;
 	let existing = st.read_json(job_path);
-	if (existing?.kind == 'packages_apply' || existing?.kind == 'packages_apply_all')
+	if (existing?.kind == 'packages_apply' || existing?.kind == 'packages_apply_all' || existing?.kind == 'install_socket_module')
 		return { ok: false, error: 'cannot cancel an active package installation' };
 	// The PID in the file of a finished job may belong to another process by now
 	if (existing?.status != 'running')
