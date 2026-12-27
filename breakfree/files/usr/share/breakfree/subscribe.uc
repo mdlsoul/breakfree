@@ -52,6 +52,7 @@ function write_sub_meta(sub_id, meta) {
 	let dest = `${SUBS_DIR}/${sub_id}.meta.json`;
 	let tmp = `${SUBS_DIR}/.${sub_id}.meta.${PID}.tmp`;
 	let content = sprintf('%.J\n', meta);
+	if (fs.readfile(dest) == content) return true; // spare the flash
 	let fd = fs.open(tmp, 'w', 0o600);
 	if (!fd) return false;
 	let ok = (fd.write(content) == length(content));
@@ -70,18 +71,22 @@ function read_sub_meta(sub_id) {
 }
 
 const SUBS_LOCK_DIR = '/var/lock/breakfree-subs.lock.d';
+const SUBPROBE_LOCK_DIR = '/var/lock/breakfree-subprobe.lock.d';
 
-function acquire_subs_lock() {
+function acquire_dir_lock(ldir, max_wait_ms, cancel_path) {
 	if (!fs.stat('/var/lock')) fs.mkdir('/var/lock', 0o755);
-	for (let i = 0; i < 100; i++) { // 10 s
-		if (fs.mkdir(SUBS_LOCK_DIR, 0o700)) {
-			fs.writefile(`${SUBS_LOCK_DIR}/pid`, `${PID}\n`);
+	let tries = int((max_wait_ms || 10000) / 100);
+	if (tries < 1) tries = 1;
+	for (let i = 0; i < tries; i++) {
+		if (cancel_path && fs.stat(cancel_path)) return false;
+		if (fs.mkdir(ldir, 0o700)) {
+			fs.writefile(`${ldir}/pid`, `${PID}\n`);
 			return true;
 		}
-		let lp = trim(fs.readfile(`${SUBS_LOCK_DIR}/pid`) || '');
+		let lp = trim(fs.readfile(`${ldir}/pid`) || '');
 		if (lp != '' && (!match(lp, /^[0-9]+$/) || !fs.stat(`/proc/${lp}`))) {
-			fs.unlink(`${SUBS_LOCK_DIR}/pid`);
-			fs.rmdir(SUBS_LOCK_DIR);
+			fs.unlink(`${ldir}/pid`);
+			fs.rmdir(ldir);
 			continue;
 		}
 		sleep(100);
@@ -89,12 +94,71 @@ function acquire_subs_lock() {
 	return false;
 }
 
-function release_subs_lock() {
-	let lp = trim(fs.readfile(`${SUBS_LOCK_DIR}/pid`) || '');
+function release_dir_lock(ldir) {
+	let lp = trim(fs.readfile(`${ldir}/pid`) || '');
 	if (lp == '' || lp == PID) {
-		fs.unlink(`${SUBS_LOCK_DIR}/pid`);
-		fs.rmdir(SUBS_LOCK_DIR);
+		fs.unlink(`${ldir}/pid`);
+		fs.rmdir(ldir);
 	}
+}
+
+function acquire_subs_lock(cancel_path) {
+	return acquire_dir_lock(SUBS_LOCK_DIR, 10000, cancel_path);
+}
+
+function release_subs_lock() {
+	release_dir_lock(SUBS_LOCK_DIR);
+}
+
+function acquire_subprobe_lock(max_wait_ms, cancel_path) {
+	return acquire_dir_lock(SUBPROBE_LOCK_DIR, max_wait_ms || 5000, cancel_path);
+}
+
+function release_subprobe_lock() {
+	release_dir_lock(SUBPROBE_LOCK_DIR);
+}
+
+function delete_sub_nodes(ids) {
+	let want = {};
+	let n_want = 0;
+	for (let id in (ids || [])) {
+		if (st_mod.match.is_section(id)) {
+			want[id] = true;
+			n_want++;
+		}
+	}
+	if (n_want == 0)
+		return { ok: true, removed: 0 };
+	if (!acquire_subs_lock())
+		return { ok: false, error: 'Subscription cache lock is busy; try again.' };
+	let removed = 0;
+	for (let fn in (fs.lsdir(SUBS_DIR) || [])) {
+		if (substr(fn, -5) != '.json' || substr(fn, -10) == '.meta.json') continue;
+		let p = `${SUBS_DIR}/${fn}`;
+		let arr = st_mod.read_json(p);
+		if (type(arr) != 'array') continue;
+		let kept = filter(arr, (n) => !want[n.id]);
+		if (length(kept) != length(arr)) {
+			removed += (length(arr) - length(kept));
+			let tmp = `${p}.${PID}.tmp`;
+			let fd = fs.open(tmp, 'w', 0o600);
+			if (fd) {
+				let body = sprintf('%.J\n', kept);
+				let ok = (fd.write(body) == length(body));
+				ok = fd.close() && ok;
+				if (ok) {
+					fs.chmod(tmp, 0o600);
+					fs.rename(tmp, p);
+					fs.chmod(p, 0o600);
+				}
+				else {
+					fs.unlink(tmp);
+				}
+			}
+		}
+	}
+	release_subs_lock();
+	return { ok: true, removed };
 }
 
 function delete_subscription_cache(sub_id) {
@@ -1602,6 +1666,164 @@ function node_differs(existing, desired) {
 	return false;
 }
 
+const PROBE_FIELDS = [
+	'protocol', 'core', 'address', 'port', 'domain_strategy',
+	'uuid', 'username', 'password', 'method', 'sni', 'alpn', 'insecure', 'pin_sha256',
+	'tls_verify_name', 'ech_config', 'disable_sni',
+	'obfs_type', 'obfs_password', 'hop_ports',
+	'security', 'vmess_security', 'vmess_global_padding', 'vmess_auth_len', 'packet_encoding',
+	'transport', 'tcp_header_type', 'flow', 'vless_encryption', 'fingerprint',
+	'reality_pbk', 'reality_sid', 'reality_spx', 'reality_pqv',
+	'ws_path', 'ws_host', 'ws_max_early_data', 'ws_early_header',
+	'grpc_service', 'grpc_multi_mode', 'grpc_authority',
+	'xhttp_host', 'xhttp_path', 'xhttp_mode', 'xhttp_extra',
+	'congestion_control', 'udp_relay_mode', 'tuic_zero_rtt',
+	'naive_quic', 'naive_quic_cc', 'ss_plugin', 'ss_plugin_opts', 'udp_over_tcp', 'uot_version',
+	'socks_version', 'http_headers', 'mux', 'mux_protocol', 'tls_fragment',
+	'wg_private_key', 'wg_public_key', 'wg_preshared_key', 'wg_address', 'wg_reserved', 'wg_mtu',
+	'detour'
+];
+
+function probe_fields_differ(a, b) {
+	if (!a || !b) return true;
+	for (let k in PROBE_FIELDS) {
+		if (`${a[k] ?? ''}` != `${b[k] ?? ''}`)
+			return true;
+	}
+	return false;
+}
+
+function sanitize_preview_label(raw, max_len) {
+	let s = trim(subfilter_mod.strip_ctrl(`${raw ?? ''}`));
+	if (s == '') return '';
+	try {
+		let red = load('redact');
+		s = red.redact_text(s, []);
+	}
+	catch (e) {}
+	return (max_len && length(s) > max_len) ? substr(s, 0, max_len) : s;
+}
+
+function sub_config_sig(sec) {
+	if (type(sec) != 'object' || sec == null) return '';
+	return sprintf('%J', {
+		url: `${sec.url || ''}`,
+		liveness_method: `${sec.liveness_method || ''}`,
+		name_match: `${sec.name_match || ''}`,
+		include: subfilter_mod.to_arr(sec.include),
+		exclude: subfilter_mod.to_arr(sec.exclude),
+		filter_proto: subfilter_mod.to_arr(sec.filter_proto),
+		filter_transport: subfilter_mod.to_arr(sec.filter_transport),
+		filter_security: subfilter_mod.to_arr(sec.filter_security),
+		filter_info_nodes: `${sec.filter_info_nodes ?? ''}`
+	});
+}
+
+function extract_raw_cfg(all) {
+	let out = { profiles: [], rules: [], acls: [], servers: [], balancers: [], subscriptions: [], nodes: [] };
+	for (let id, sec in (all || {})) {
+		if (type(sec) != 'object' || sec == null) continue;
+		let item = { ...sec, id };
+		if (sec['.type'] == 'profile') push(out.profiles, item);
+		else if (sec['.type'] == 'rule') push(out.rules, item);
+		else if (sec['.type'] == 'acl') push(out.acls, item);
+		else if (sec['.type'] == 'server') push(out.servers, item);
+		else if (sec['.type'] == 'balancer') push(out.balancers, item);
+		else if (sec['.type'] == 'subscription') push(out.subscriptions, item);
+		else if (sec['.type'] == 'node') push(out.nodes, item);
+	}
+	return out;
+}
+
+function build_other_sub_nodes(raw_cfg, exclude_sub_id, uci_node_ids) {
+	let by_sub = {};
+	let all_by_id = {};
+	for (let n in raw_cfg.nodes) {
+		all_by_id[n.id] = n;
+		if (n.subscription && n.subscription != '') {
+			by_sub[n.subscription] ??= [];
+			push(by_sub[n.subscription], n);
+		}
+	}
+	for (let s in raw_cfg.subscriptions) {
+		if (s.id == exclude_sub_id || !st_mod.match.is_section(s.id)) continue;
+		by_sub[s.id] ??= [];
+		let arr = st_mod.read_json(`${SUBS_DIR}/${s.id}.json`);
+		if (type(arr) != 'array') continue;
+		let comp = subfilter_mod.compile({
+			name_match: s.name_match,
+			include: s.include,
+			exclude: s.exclude,
+			proto: s.filter_proto,
+			transport: s.filter_transport,
+			security: s.filter_security,
+			filter_info_nodes: s.filter_info_nodes
+		});
+		let lv_cfg = subfilter_mod.normalize_liveness_method(s.liveness_method);
+		let lv_m = lv_cfg.ok ? lv_cfg.method : 'off';
+		for (let cn in arr) {
+			if (type(cn) != 'object' || !cn.id || uci_node_ids[cn.id]) continue;
+			let merged = { ...cn, subscription: s.id, enabled: cn.enabled ?? '1', _from_sub_cache: true };
+			all_by_id[cn.id] = merged;
+			if (!subfilter_mod.node_visibility(merged, comp, lv_m, null).dyn_eligible) continue;
+			push(by_sub[s.id], merged);
+		}
+	}
+	return { by_sub, all_by_id };
+}
+
+function find_emptied_dynamic_balancer(raw_cfg, sub_id, prev_dyn_nodes, next_dyn_no_lv, next_dyn_with_lv, other_by_sub) {
+	let count_for = (b, sub_pool) => {
+		let bcomp = subfilter_mod.compile({
+			name_match: b.sub_name_match,
+			include: b.sub_include,
+			exclude: b.sub_exclude,
+			proto: b.sub_proto,
+			transport: b.sub_transport,
+			security: b.sub_security,
+			filter_info_nodes: false
+		});
+		let seen = {};
+		let cnt = 0;
+		for (let m in subfilter_mod.to_arr(b.member)) {
+			if (m != '' && !seen[m]) { seen[m] = true; cnt++; }
+		}
+		for (let sid in subfilter_mod.to_arr(b.source_sub)) {
+			let list = (sid == sub_id) ? sub_pool : (other_by_sub[sid] || []);
+			for (let n in list) {
+				if (n.enabled != '1' || n._liveness_protected) continue;
+				if (!bcomp.test(n).keep) continue;
+				if (!seen[n.id]) { seen[n.id] = true; cnt++; }
+			}
+		}
+		return cnt;
+	};
+
+	for (let b in raw_cfg.balancers) {
+		if (b.enabled == '0') continue;
+		let src_subs = subfilter_mod.to_arr(b.source_sub);
+		if (!(sub_id in src_subs)) continue;
+		let c_prev = count_for(b, prev_dyn_nodes);
+		if (c_prev == 0) continue;
+		let c_no_lv = count_for(b, next_dyn_no_lv);
+		if (c_no_lv == 0) continue;
+		let c_with_lv = count_for(b, next_dyn_with_lv);
+		if (c_with_lv == 0)
+			return b.name || b.id;
+	}
+	return null;
+}
+
+function classify_probe_result(r) {
+	if (!r) return 'failed';
+	if (r.ok === true) return 'passed';
+	if (r.unsupported && r.reason == 'unsupported_method') return 'skipped';
+	if (r.inconclusive && r.reason == 'dns_policy') return 'dns_policy';
+	if (r.inconclusive) return 'inconclusive';
+	if (r.unsupported) return 'unsupported_core';
+	return 'failed';
+}
+
 function update_subscription(sub_id, opts) {
 	opts ??= {};
 	if (!st_mod.match.is_section(sub_id))
@@ -1611,6 +1833,15 @@ function update_subscription(sub_id, opts) {
 	let sub = cur.get_all('breakfree', sub_id);
 	if (!sub || sub['.type'] != 'subscription')
 		return { ok: false, error: `subscription "${sub_id}" not found` };
+
+	let lv_cfg = subfilter_mod.normalize_liveness_method(sub.liveness_method);
+	let liveness_method = lv_cfg.method;
+	let emit_progress = (info) => {
+		if (type(opts.on_progress) == 'function')
+			opts.on_progress(info);
+	};
+	let is_cancelled = () => (opts.cancel_path != null && fs.stat(opts.cancel_path) != null);
+	let deadline = clock(true)[0] + +(opts.deadline_sec || 420);
 
 	let save_error = (msg, extra_meta) => {
 		if (!opts.dry_run) {
@@ -1625,10 +1856,20 @@ function update_subscription(sub_id, opts) {
 			if (extra_meta?.http_code) next_meta.http_code = extra_meta.http_code;
 			if (extra_meta?.hwid_state) next_meta.hwid_state = extra_meta.hwid_state;
 			if (extra_meta?.via) next_meta.via = extra_meta.via;
+			if (extra_meta?.liveness_last_attempt) next_meta.liveness_last_attempt = extra_meta.liveness_last_attempt;
 			write_sub_meta(sub_id, next_meta);
 		}
 		return { ok: false, error: msg };
 	};
+
+	if (!lv_cfg.ok)
+		return save_error(lv_cfg.error);
+
+	let cache_path = `${SUBS_DIR}/${sub_id}.json`;
+	let start_sig = sub_config_sig(sub);
+	let start_cache_raw = fs.readfile(cache_path);
+
+	emit_progress({ phase: 'fetch', method: liveness_method, cancellable: true });
 
 	let parsed = null;
 	let resp_meta = {};
@@ -1647,6 +1888,8 @@ function update_subscription(sub_id, opts) {
 		let cfg = st_mod.load_config();
 		let fr = fetch_and_parse_sub(sub, cfg, { cancel_path: opts.cancel_path, child_path: opts.child_path });
 		if (!fr.ok) {
+			if (is_cancelled())
+				return { ok: false, cancelled: true, error: 'Cancelled.' };
 			save_error(fr.error, { http_code: fr.meta?.http_code, hwid_state: fr.meta?.hwid_state, via: fr.via });
 			return {
 				ok: false,
@@ -1660,6 +1903,11 @@ function update_subscription(sub_id, opts) {
 		resp_meta = fr.meta || {};
 		used_via = fr.via || 'direct';
 	}
+
+	if (is_cancelled())
+		return { ok: false, cancelled: true, error: 'Cancelled.' };
+
+	emit_progress({ phase: 'parse', method: liveness_method, cancellable: true });
 
 	// Protect working cache against HTTP 200 responses that contain ONLY placeholder/info lines
 	// (e.g. HWID-rejected panels returning vless://...@0.0.0.0:1).
@@ -1678,16 +1926,20 @@ function update_subscription(sub_id, opts) {
 	// Collect existing nodes owned by this subscription (JSON cache + UCI overrides/legacy nodes)
 	// BEFORE assigning IDs so provider node renames/reorders preserve existing stable IDs.
 	let all = cur.get_all('breakfree') || {};
+	let raw_cfg = extract_raw_cfg(all);
 	let existing = {};
 	let cached_map = {};
 	let legacy_uci_ids = [];
 	let user_override_ids = {};
 	let foreign_ids = {};
+	let uci_node_ids = {};
 	for (let id, sec in all) {
-		if (type(sec) == 'object' && sec['.type'] == 'node' && sec.subscription != sub_id)
-			foreign_ids[id] = true;
+		if (type(sec) == 'object' && sec['.type'] == 'node') {
+			uci_node_ids[id] = true;
+			if (sec.subscription != sub_id)
+				foreign_ids[id] = true;
+		}
 	}
-	let cache_path = `${SUBS_DIR}/${sub_id}.json`;
 	let had_cache = fs.stat(cache_path) != null;
 	let cached_prev = st_mod.read_json(cache_path);
 	let prev_list = [];
@@ -1702,16 +1954,20 @@ function update_subscription(sub_id, opts) {
 			}
 		}
 	}
+	let uci_sub_overrides = [];
 	for (let id, sec in all) {
 		if (type(sec) == 'object' && sec['.type'] == 'node' && sec.subscription == sub_id) {
 			if (!existing[id]) {
 				existing[id] = sec;
 				push(prev_list, { ...sec, id });
 			}
-			if (had_cache || sec.user_override == '1')
+			if (had_cache || sec.user_override == '1') {
 				user_override_ids[id] = true;
-			else
+				push(uci_sub_overrides, { ...sec, id });
+			}
+			else {
 				push(legacy_uci_ids, id);
+			}
 		}
 	}
 
@@ -1790,6 +2046,10 @@ function update_subscription(sub_id, opts) {
 		for (let pk in [ 'group', 'detour', 'core' ])
 			if (prev && prev[pk] != null && `${prev[pk]}` != '')
 				rec[pk] = `${prev[pk]}`;
+		// Preserve prior matching _liveness only temporarily for non-candidate untouched records when probe fields match
+		if (liveness_method != 'off' && prev && type(prev._liveness) == 'object' && prev._liveness != null &&
+			prev._liveness.method == liveness_method && !probe_fields_differ(prev, rec))
+			rec._liveness = { method: liveness_method, state: prev._liveness.state };
 		push(next_cache, rec);
 
 		if (!prev) {
@@ -1813,21 +2073,328 @@ function update_subscription(sub_id, opts) {
 		}
 	}
 
+	// Build reference map across all UCI sections + staged nodes to protect explicitly referenced nodes
+	let other_subs = build_other_sub_nodes(raw_cfg, sub_id, uci_node_ids);
+	let ref_nodes_map = { ...other_subs.all_by_id };
+	for (let rec in next_cache)
+		if (!uci_node_ids[rec.id]) ref_nodes_map[rec.id] = { ...rec, _from_sub_cache: true };
+	let explicit_refs = subfilter_mod.collect_explicit_refs(raw_cfg, ref_nodes_map);
+
+	// Ordinary subscription filter spec (shared by liveness candidate selection and reload detection)
+	let filter_spec = {
+		name_match: sub.name_match,
+		include: sub.include,
+		exclude: sub.exclude,
+		proto: sub.filter_proto,
+		transport: sub.filter_transport,
+		security: sub.filter_security,
+		filter_info_nodes: sub.filter_info_nodes
+	};
+	let fcomp = subfilter_mod.compile(filter_spec);
+
+	// Optional liveness filtering pass
+	let liveness_stats = null;
+	if (liveness_method != 'off') {
+		if (!fcomp.ok) {
+			let emsg = `Invalid subscription filter: ${fcomp.error}`;
+			save_error(emsg, { http_code: resp_meta.http_code, via: used_via });
+			return { ok: false, error: emsg };
+		}
+
+		let candidates = [];
+		for (let rec in next_cache) {
+			if (rec.enabled == '0' || user_override_ids[rec.id]) continue;
+			if (!fcomp.test(rec).keep) continue;
+			push(candidates, rec);
+		}
+
+		let cand_n = length(candidates);
+		if (cand_n == 0) {
+			liveness_stats = {
+				method: liveness_method,
+				checked_at: time(),
+				candidates: 0,
+				tested: 0,
+				passed: 0,
+				failed: 0,
+				unsupported_core: 0,
+				skipped: 0,
+				dns_policy: 0,
+				retained_references: 0
+			};
+		}
+		else {
+			if (!opts.probe_fn && !acquire_subprobe_lock(5000, opts.cancel_path)) {
+				if (is_cancelled())
+					return { ok: false, cancelled: true, error: 'Cancelled.' };
+				return { ok: false, busy: true, error: 'Another subscription check is already in progress; try again shortly.' };
+			}
+
+			let probe_res = null;
+			try {
+				let cfg_live = st_mod.load_config();
+				let staged_node_map = {};
+				for (let n in (cfg_live.nodes || []))
+					if (n.subscription != sub_id || user_override_ids[n.id])
+						staged_node_map[n.id] = { ...n };
+				for (let rec in next_cache)
+					if (!user_override_ids[rec.id])
+						staged_node_map[rec.id] = { ...rec };
+
+				let run_probe = (node_arr, phase_name) => {
+					if (type(opts.probe_fn) == 'function')
+						return opts.probe_fn(node_arr, liveness_method, { phase: phase_name, sub_id, cfg: cfg_live, node_map: staged_node_map });
+					let probe_mod = load('probe');
+					return probe_mod.batch_probe_nodes(node_arr, liveness_method, st_mod, {
+						cfg: cfg_live,
+						node_map: staged_node_map,
+						for_sub: true,
+						deadline,
+						cancel_path: opts.cancel_path,
+						child_path: opts.child_path,
+						extra_secrets: [ sub.url || '', sub.hwid || '' ],
+						on_progress: (p) => emit_progress({
+							phase: phase_name == 'retry' ? 'retry' : (p.phase || 'probe'),
+							method: liveness_method,
+							done: p.done,
+							total: p.total,
+							passed: p.passed,
+							failed: p.failed,
+							skipped: p.skipped,
+							cancellable: true
+						})
+					});
+				};
+
+				emit_progress({ phase: 'probe', method: liveness_method, done: 0, total: cand_n, passed: 0, failed: 0, skipped: 0, cancellable: true });
+				probe_res = run_probe(candidates, 'probe');
+
+				// One bounded retry for failed network checks (prioritizing referenced nodes)
+				if (probe_res?.ok && !is_cancelled() && (deadline - clock(true)[0]) >= 15) {
+					let failed_ref = [];
+					let failed_other = [];
+					for (let rec in candidates) {
+						let cls = classify_probe_result(probe_res.results?.[rec.id]);
+						if (cls == 'failed') {
+							if (explicit_refs[rec.id]) push(failed_ref, rec);
+							else push(failed_other, rec);
+						}
+					}
+					let retry_list = [ ...failed_ref, ...failed_other ];
+					if (length(retry_list) > 32) retry_list = slice(retry_list, 0, 32);
+					if (length(retry_list) > 0) {
+						emit_progress({ phase: 'retry', method: liveness_method, done: 0, total: length(retry_list), cancellable: true });
+						if (!opts.probe_fn) {
+							for (let w = 0; w < 15 && !is_cancelled(); w++) sleep(100);
+						}
+						if (!is_cancelled() && (deadline - clock(true)[0]) >= 10) {
+							let r2 = run_probe(retry_list, 'retry');
+							if (r2?.cancelled) {
+								probe_res = r2;
+							}
+							else if (r2?.results) {
+								for (let id, rr in r2.results)
+									if (rr?.ok === true) probe_res.results[id] = rr;
+							}
+						}
+					}
+				}
+			}
+			catch (e) {
+				if (!opts.probe_fn) release_subprobe_lock();
+				let emsg = `Liveness check failed unexpectedly: ${e}`;
+				save_error(emsg, { http_code: resp_meta.http_code, via: used_via });
+				return { ok: false, error: emsg };
+			}
+			if (!opts.probe_fn) release_subprobe_lock();
+
+			if (probe_res?.cancelled || is_cancelled())
+				return { ok: false, cancelled: true, error: 'Cancelled.' };
+
+			if (!probe_res?.ok) {
+				let emsg = probe_res?.error || 'Liveness check did not complete; keeping previous cache.';
+				save_error(emsg, { http_code: resp_meta.http_code, via: used_via });
+				return { ok: false, error: emsg };
+			}
+
+			let passed = 0;
+			let failed = 0;
+			let unsupported_core = 0;
+			let skipped = 0;
+			let dns_policy = 0;
+			let inconclusive = 0;
+			let retained_references = 0;
+
+			for (let rec in candidates) {
+				let cls = classify_probe_result(probe_res.results?.[rec.id]);
+				if (cls == 'passed') {
+					passed++;
+					delete rec._liveness;
+				}
+				else if (cls == 'skipped') {
+					skipped++;
+					delete rec._liveness;
+				}
+				else if (cls == 'dns_policy') {
+					dns_policy++;
+					delete rec._liveness;
+				}
+				else if (cls == 'inconclusive') {
+					inconclusive++;
+					// Preserve prior matching _liveness verdict (if any) so a transient local DNS/check
+					// error neither hides live nodes nor resurrects previously failed ones.
+					if (rec._liveness && explicit_refs[rec.id]) retained_references++;
+				}
+				else if (cls == 'unsupported_core') {
+					unsupported_core++;
+					rec._liveness = { method: liveness_method, state: 'unsupported_core' };
+					if (explicit_refs[rec.id]) retained_references++;
+				}
+				else {
+					failed++;
+					rec._liveness = { method: liveness_method, state: 'failed' };
+					if (explicit_refs[rec.id]) retained_references++;
+				}
+			}
+
+			let tested = passed + failed;
+			let attempt_stats = {
+				method: liveness_method,
+				checked_at: time(),
+				candidates: cand_n,
+				tested,
+				passed,
+				failed,
+				unsupported_core,
+				skipped,
+				dns_policy,
+				inconclusive,
+				retained_references
+			};
+
+			// Outage & infrastructure fail-safe guards
+			if (inconclusive > 0 && passed == 0) {
+				let emsg = had_cache
+					? 'Liveness check was inconclusive due to a local check error; keeping previous cache.'
+					: 'Liveness check was inconclusive due to a local check error.';
+				save_error(emsg, { http_code: resp_meta.http_code, via: used_via, liveness_last_attempt: attempt_stats });
+				return { ok: false, liveness: attempt_stats, error: emsg };
+			}
+			if (tested > 0 && passed == 0) {
+				let emsg = had_cache
+					? `No nodes passed the liveness check (0 of ${tested}); keeping previous cache.`
+					: `No nodes passed the liveness check (0 of ${tested}). Try another method or turn checks off and update again.`;
+				save_error(emsg, { http_code: resp_meta.http_code, via: used_via, liveness_last_attempt: attempt_stats });
+				return { ok: false, liveness: attempt_stats, error: emsg };
+			}
+			if (tested == 0 && unsupported_core > 0 && skipped == 0 && dns_policy == 0) {
+				let emsg = had_cache
+					? `None of the ${unsupported_core} nodes are supported by installed proxy engines; keeping previous cache.`
+					: `None of the ${unsupported_core} nodes are supported by installed proxy engines.`;
+				save_error(emsg, { http_code: resp_meta.http_code, via: used_via, liveness_last_attempt: attempt_stats });
+				return { ok: false, liveness: attempt_stats, error: emsg };
+			}
+			if (tested == 0 && dns_policy > 0 && skipped == 0) {
+				let emsg = had_cache
+					? 'All node hostnames were blocked by DNS policy; keeping previous cache.'
+					: 'All node hostnames were blocked by DNS policy. Import with checks off first so DNS exemptions can be generated.';
+				save_error(emsg, { http_code: resp_meta.http_code, via: used_via, liveness_last_attempt: attempt_stats });
+				return { ok: false, liveness: attempt_stats, error: emsg };
+			}
+
+			// Structural partial-outage guard: never let liveness filtering alone empty a working dynamic balancer
+			if (had_cache) {
+				let to_dyn_pool = (arr, apply_lv) => {
+					let out = [ ...uci_sub_overrides ];
+					for (let cn in (arr || [])) {
+						if (type(cn) != 'object' || !cn.id || user_override_ids[cn.id]) continue;
+						let vis = subfilter_mod.node_visibility(cn, fcomp, apply_lv ? liveness_method : 'off', null);
+						if (!vis.dyn_eligible) continue;
+						push(out, { ...cn, subscription: sub_id, enabled: cn.enabled ?? '1' });
+					}
+					return out;
+				};
+				let emptied = find_emptied_dynamic_balancer(
+					raw_cfg,
+					sub_id,
+					to_dyn_pool(prev_list, true),
+					to_dyn_pool(next_cache, false),
+					to_dyn_pool(next_cache, true),
+					other_subs.by_sub
+				);
+				if (emptied) {
+					let emsg = `Liveness check would leave active balancer "${emptied}" with 0 nodes; keeping previous cache.`;
+					save_error(emsg, { http_code: resp_meta.http_code, via: used_via, liveness_last_attempt: attempt_stats });
+					return { ok: false, liveness: attempt_stats, error: emsg };
+				}
+			}
+
+			liveness_stats = attempt_stats;
+		}
+	}
+
+	// Determine effective visibility changes (separate from raw provider additions, updates, and removals)
+	let vis_set = (arr) => {
+		let m = {};
+		for (let cn in (arr || [])) {
+			if (type(cn) != 'object' || !cn.id || user_override_ids[cn.id]) continue;
+			let vis = subfilter_mod.node_visibility(cn, fcomp, liveness_method, explicit_refs);
+			if (!vis.visible) continue;
+			m[cn.id] = vis.protected_ref ? 'protected' : 'visible';
+		}
+		return m;
+	};
+	let prev_vis = vis_set(prev_list);
+	let next_vis = vis_set(next_cache);
+	let liveness_hidden_new = 0;
+	let liveness_recovered = 0;
+	let effective_vis_changed = false;
+	for (let sid, st_v in prev_vis) {
+		if (next_vis[sid] != st_v) {
+			effective_vis_changed = true;
+			if (!next_vis[sid] && desired[sid]) liveness_hidden_new++;
+		}
+	}
+	for (let sid, st_v in next_vis) {
+		if (prev_vis[sid] != st_v) {
+			effective_vis_changed = true;
+			if (!prev_vis[sid] && existing[sid]) liveness_recovered++;
+		}
+	}
+
 	let order_changed = (length(prev_order) != length(order));
 	if (!order_changed) {
 		for (let i = 0; i < length(order); i++) {
 			if (prev_order[i] != order[i]) { order_changed = true; break; }
 		}
 	}
-	let reload_needed = (added + changed + removed) > 0 || order_changed;
+	let reload_needed = (added + changed + removed) > 0 || order_changed || effective_vis_changed;
+
 	if (!opts.dry_run) {
+		emit_progress({ phase: 'save', method: liveness_method, cancellable: false });
 		// Serialize subscription cache writes with rollback.uc snapshot syncs (fail closed on lock timeout)
-		if (!acquire_subs_lock())
+		if (!acquire_subs_lock(opts.cancel_path)) {
+			if (is_cancelled())
+				return { ok: false, cancelled: true, error: 'Cancelled.' };
 			return save_error('subscription cache lock is busy; please retry');
+		}
+		if (is_cancelled()) {
+			release_subs_lock();
+			return { ok: false, cancelled: true, error: 'Cancelled.' };
+		}
+		// Reject stale commit if subscription config or cache changed concurrently while probing
+		let fresh_cur = uci.cursor();
+		let fresh_sub = fresh_cur.get_all('breakfree', sub_id);
+		let fresh_cache_raw = fs.readfile(cache_path);
+		if (!fresh_sub || fresh_sub['.type'] != 'subscription' || sub_config_sig(fresh_sub) != start_sig || fresh_cache_raw != start_cache_raw) {
+			release_subs_lock();
+			return { ok: false, stale: true, error: 'Subscription changed during update; please retry.' };
+		}
 		let wrote_ok = write_sub_cache(sub_id, next_cache);
 		release_subs_lock();
 		if (!wrote_ok)
 			return save_error('cannot write subscription cache file');
+
 		// Store runtime sync metadata in subs/<id>.meta.json (no UCI commit / spurious reload on cron ticks)
 		let pm = read_sub_meta(sub_id);
 		let next_meta = {
@@ -1840,6 +2407,16 @@ function update_subscription(sub_id, opts) {
 			http_code: resp_meta.http_code || 200,
 			hwid_state: resp_meta.hwid_state || null
 		};
+		delete next_meta.liveness_last_attempt;
+		if (liveness_stats) {
+			next_meta.liveness = {
+				...liveness_stats,
+				cache_fp: subfilter_mod.cache_fingerprint(next_cache)
+			};
+		}
+		else {
+			delete next_meta.liveness;
+		}
 		if (resp_meta.title != null) next_meta.title = resp_meta.title;
 		if (resp_meta.userinfo != null) next_meta.userinfo = resp_meta.userinfo;
 		if (resp_meta.provider_interval_hours != null) next_meta.provider_interval_hours = resp_meta.provider_interval_hours;
@@ -1857,8 +2434,10 @@ function update_subscription(sub_id, opts) {
 			fs.chmod('/etc/config/breakfree', 0o600);
 		}
 
-		if (reload_needed && opts.apply)
+		if (reload_needed && opts.apply) {
+			emit_progress({ phase: 'apply', method: liveness_method, cancellable: false });
 			system('/etc/init.d/breakfree reload </dev/null >/dev/null 2>&1');
+		}
 	}
 
 	return {
@@ -1875,6 +2454,9 @@ function update_subscription(sub_id, opts) {
 		title: resp_meta.title || null,
 		userinfo: resp_meta.userinfo || null,
 		provider_interval_hours: resp_meta.provider_interval_hours || null,
+		liveness: liveness_stats,
+		liveness_hidden_new,
+		liveness_recovered,
 		reload_needed,
 		nodes: summary_nodes
 	};
@@ -1902,17 +2484,38 @@ function make_preview_token() {
 	return `pv_${PID}_${time()}`;
 }
 
-function reduce_preview_node(n) {
-	return {
-		name: substr(subfilter_mod.strip_ctrl(`${n?.name || ''}`), 0, 200),
+function reduce_preview_node(n, lv_override, rtt_override) {
+	let out = {
+		name: sanitize_preview_label(n?.name || '', 200),
 		protocol: subfilter_mod.normalize_proto(n?.protocol),
 		transport: subfilter_mod.effective_transport(n),
 		security: subfilter_mod.effective_security(n),
 		_info: subfilter_mod.is_info_node(n).is_info
 	};
+	if (lv_override != null)
+		out.liveness = lv_override;
+	if (rtt_override != null && lv_override == 'passed')
+		out.rtt_ms = +rtt_override;
+	return out;
 }
 
-function apply_preview_filter_to_reduced(reduced_nodes, filters) {
+function apply_preview_filter_to_reduced(reduced_nodes, filters, snap_liveness_method) {
+	let lv_cfg = subfilter_mod.normalize_liveness_method(filters?.liveness_method);
+	if (!lv_cfg.ok) {
+		return {
+			ok: false,
+			field: 'liveness_method',
+			error: lv_cfg.error,
+			liveness_stale: false,
+			counts: { total: length(reduced_nodes || []), kept: 0, filtered: length(reduced_nodes || []), info_hidden: 0, truncated: false },
+			nodes: []
+		};
+	}
+	let want_lv = lv_cfg.method;
+	let snap_lv = snap_liveness_method || 'off';
+	let lv_matches = (want_lv != 'off' && want_lv == snap_lv);
+	let liveness_stale = (want_lv != 'off' && want_lv != snap_lv);
+
 	let comp = subfilter_mod.compile({
 		name_match: filters?.name_match,
 		include: filters?.include,
@@ -1926,10 +2529,19 @@ function apply_preview_filter_to_reduced(reduced_nodes, filters) {
 	let kept = 0;
 	let filtered = 0;
 	let info_hidden = 0;
+	let liveness_failed = 0;
+	let liveness_unsupported = 0;
+	let liveness_skipped = 0;
+	let liveness_dns_policy = 0;
+	let liveness_unchecked = 0;
+	let passed = 0;
 	let out_nodes = [];
+
 	for (let rn in (reduced_nodes || [])) {
 		let keep = false;
 		let reason = null;
+		let lv_state = null;
+		let rtt_ms = null;
 		if (!comp.ok) {
 			keep = false;
 			reason = 'invalid_filter';
@@ -1944,25 +2556,85 @@ function apply_preview_filter_to_reduced(reduced_nodes, filters) {
 			let tr = comp.test(rn);
 			keep = tr.keep;
 			reason = tr.reason;
-			if (keep) kept++;
-			else filtered++;
+			if (!keep) {
+				filtered++;
+			}
+			else if (want_lv != 'off') {
+				if (lv_matches) {
+					lv_state = rn.liveness || 'unchecked';
+					if (lv_state == 'failed') {
+						keep = false;
+						reason = 'liveness_failed';
+						liveness_failed++;
+					}
+					else if (lv_state == 'unsupported_core') {
+						keep = false;
+						reason = 'liveness_unsupported';
+						liveness_unsupported++;
+					}
+					else if (lv_state == 'passed') {
+						passed++;
+						kept++;
+						rtt_ms = rn.rtt_ms ?? null;
+					}
+					else if (lv_state == 'skipped') {
+						liveness_skipped++;
+						kept++;
+					}
+					else if (lv_state == 'dns_policy') {
+						liveness_dns_policy++;
+						kept++;
+					}
+					else {
+						lv_state = 'unchecked';
+						liveness_unchecked++;
+						kept++;
+					}
+				}
+				else {
+					lv_state = 'unchecked';
+					liveness_unchecked++;
+					kept++;
+				}
+			}
+			else {
+				kept++;
+			}
 		}
 		if (length(out_nodes) < 250) {
-			push(out_nodes, {
+			let item = {
 				name: rn.name,
 				protocol: rn.protocol,
 				transport: rn.transport,
 				security: rn.security,
 				keep,
 				reason
-			});
+			};
+			if (lv_state) item.liveness = lv_state;
+			if (rtt_ms != null) item.rtt_ms = rtt_ms;
+			push(out_nodes, item);
 		}
 	}
 	return {
 		ok: comp.ok,
 		field: comp.field || null,
 		error: comp.error || null,
-		counts: { total: length(reduced_nodes || []), kept, filtered, info_hidden, truncated: length(reduced_nodes || []) > 250 },
+		liveness_method: want_lv,
+		liveness_stale,
+		counts: {
+			total: length(reduced_nodes || []),
+			kept,
+			filtered,
+			info_hidden,
+			liveness_failed,
+			liveness_unsupported,
+			liveness_skipped,
+			liveness_dns_policy,
+			liveness_unchecked,
+			tested: passed + liveness_failed,
+			passed,
+			truncated: length(reduced_nodes || []) > 250
+		},
 		nodes: out_nodes
 	};
 }
@@ -1973,6 +2645,18 @@ function preview_subscription(sub_id, draft, opts) {
 	let cur = uci.cursor();
 	let saved = (sub_id && st_mod.match.is_section(sub_id)) ? cur.get_all('breakfree', sub_id) : null;
 	if (saved && saved['.type'] != 'subscription') saved = null;
+
+	let emit_progress = (info) => {
+		if (type(opts.on_progress) == 'function')
+			opts.on_progress(info);
+	};
+	let is_cancelled = () => (opts.cancel_path != null && fs.stat(opts.cancel_path) != null);
+	let deadline = clock(true)[0] + +(opts.deadline_sec || 420);
+
+	let lv_cfg = subfilter_mod.normalize_liveness_method(draft.liveness_method ?? saved?.liveness_method);
+	if (!lv_cfg.ok)
+		return { ok: false, filter_ok: false, filter_field: 'liveness_method', error: lv_cfg.error };
+	let liveness_method = lv_cfg.method;
 
 	let eff = {
 		url: trim(`${draft.url || saved?.url || ''}`),
@@ -2004,6 +2688,8 @@ function preview_subscription(sub_id, draft, opts) {
 	let meta_out = {};
 	let via_out = 'cache';
 
+	emit_progress({ phase: 'fetch', method: liveness_method, cancellable: true });
+
 	if (!opts.force_fetch && fetch_unchanged && sub_id) {
 		let cached = st_mod.read_json(`${SUBS_DIR}/${sub_id}.json`);
 		if (type(cached) == 'array' && length(cached) > 0) {
@@ -2011,7 +2697,7 @@ function preview_subscription(sub_id, draft, opts) {
 			let sm = read_sub_meta(sub_id);
 			fmt = sm.last_format || 'cached';
 			meta_out = {
-				title: sm.title || null,
+				title: sm.title ? sanitize_preview_label(sm.title, 80) : null,
 				userinfo: sm.userinfo || null,
 				provider_interval_hours: sm.provider_interval_hours || null
 			};
@@ -2021,19 +2707,118 @@ function preview_subscription(sub_id, draft, opts) {
 	if (!raw_nodes) {
 		let cfg = st_mod.load_config();
 		let fr = fetch_and_parse_sub(eff, cfg, { cancel_path: opts.cancel_path, child_path: opts.child_path });
-		if (!fr.ok)
+		if (!fr.ok) {
+			if (is_cancelled()) return { ok: false, cancelled: true, error: 'Cancelled.' };
 			return { ok: false, error: fr.error, hwid_state: fr.meta?.hwid_state || null };
+		}
 		raw_nodes = fr.parsed.nodes;
 		fmt = fr.parsed.format;
 		via_out = fr.via || 'direct';
 		meta_out = {
-			title: fr.meta?.title || null,
+			title: fr.meta?.title ? sanitize_preview_label(fr.meta.title, 80) : null,
 			userinfo: fr.meta?.userinfo || null,
 			provider_interval_hours: fr.meta?.provider_interval_hours || null
 		};
 	}
 
-	let reduced = map(raw_nodes, reduce_preview_node);
+	if (is_cancelled())
+		return { ok: false, cancelled: true, error: 'Cancelled.' };
+
+	let snap_lv_method = 'off';
+	let probe_verdicts = {};
+	let probe_rtts = {};
+
+	if (liveness_method != 'off') {
+		let comp = subfilter_mod.compile({
+			name_match: draft.name_match,
+			include: draft.include,
+			exclude: draft.exclude,
+			proto: draft.filter_proto ?? draft.proto,
+			transport: draft.filter_transport ?? draft.transport,
+			security: draft.filter_security ?? draft.security,
+			filter_info_nodes: draft.filter_info_nodes
+		});
+		if (comp.ok) {
+			let candidates = [];
+			for (let idx = 0; idx < length(raw_nodes); idx++) {
+				let rn = raw_nodes[idx];
+				if (!comp.test(rn).keep) continue;
+				let pid = `pv_${idx}`;
+				push(candidates, { ...rn, id: pid, enabled: '1' });
+			}
+			if (length(candidates) > 0) {
+				if (!opts.probe_fn && !acquire_subprobe_lock(5000, opts.cancel_path)) {
+					if (is_cancelled()) return { ok: false, cancelled: true, error: 'Cancelled.' };
+					return { ok: false, busy: true, error: 'Another subscription check is already in progress; try again shortly.' };
+				}
+				let pres = null;
+				try {
+					let cfg = st_mod.load_config();
+					let staged_map = {};
+					for (let n in (cfg.nodes || []))
+						if (n.enabled == '1') staged_map[n.id] = { ...n };
+					for (let c in candidates)
+						staged_map[c.id] = c;
+					emit_progress({ phase: 'probe', method: liveness_method, done: 0, total: length(candidates), passed: 0, failed: 0, skipped: 0, cancellable: true });
+					if (type(opts.probe_fn) == 'function') {
+						pres = opts.probe_fn(candidates, liveness_method, { phase: 'preview', cfg, node_map: staged_map });
+					}
+					else {
+						let probe_mod = load('probe');
+						pres = probe_mod.batch_probe_nodes(candidates, liveness_method, st_mod, {
+							cfg,
+							node_map: staged_map,
+							for_sub: true,
+							deadline,
+							cancel_path: opts.cancel_path,
+							child_path: opts.child_path,
+							extra_secrets: [ eff.url || '', eff.hwid || '' ],
+							on_progress: (p) => emit_progress({
+								phase: p.phase || 'probe',
+								method: liveness_method,
+								done: p.done,
+								total: p.total,
+								passed: p.passed,
+								failed: p.failed,
+								skipped: p.skipped,
+								cancellable: true
+							})
+						});
+					}
+				}
+				catch (e) {
+					if (!opts.probe_fn) release_subprobe_lock();
+					return { ok: false, error: `Liveness check failed: ${e}` };
+				}
+				if (!opts.probe_fn) release_subprobe_lock();
+
+				if (pres?.cancelled || is_cancelled())
+					return { ok: false, cancelled: true, error: 'Cancelled.' };
+				if (!pres?.ok)
+					return { ok: false, error: pres?.error || 'Liveness check failed.' };
+
+				snap_lv_method = liveness_method;
+				for (let c in candidates) {
+					let r = pres.results?.[c.id];
+					let cls = classify_probe_result(r);
+					probe_verdicts[c.id] = (cls == 'inconclusive') ? 'unchecked' : cls;
+					if (cls == 'passed' && r?.rtt_ms != null)
+						probe_rtts[c.id] = +r.rtt_ms;
+				}
+			}
+			else {
+				snap_lv_method = liveness_method;
+			}
+		}
+	}
+
+	let reduced = [];
+	for (let idx = 0; idx < length(raw_nodes); idx++) {
+		let pid = `pv_${idx}`;
+		let lv_st = (snap_lv_method != 'off') ? (probe_verdicts[pid] || 'unchecked') : null;
+		push(reduced, reduce_preview_node(raw_nodes[idx], lv_st, probe_rtts[pid]));
+	}
+
 	if (!fs.stat(st_mod.RUN)) fs.mkdir(st_mod.RUN, 0o755);
 	if (!fs.stat(PREVIEW_DIR)) fs.mkdir(PREVIEW_DIR, 0o700);
 	fs.chmod(PREVIEW_DIR, 0o700);
@@ -2043,12 +2828,20 @@ function preview_subscription(sub_id, draft, opts) {
 	let snap_path = `${PREVIEW_DIR}/${token}.json`;
 	let fd = fs.open(snap_path, 'w', 0o600);
 	if (fd) {
-		fd.write(sprintf('%.J\n', { created: time(), format: fmt, meta: meta_out, via: via_out, nodes: reduced }));
+		fd.write(sprintf('%.J\n', {
+			created: time(),
+			format: fmt,
+			meta: meta_out,
+			via: via_out,
+			liveness_method: snap_lv_method,
+			nodes: reduced
+		}));
 		fd.close();
 		fs.chmod(snap_path, 0o600);
 	}
 
-	let applied = apply_preview_filter_to_reduced(reduced, draft);
+	let eff_draft = { ...draft, liveness_method };
+	let applied = apply_preview_filter_to_reduced(reduced, eff_draft, snap_lv_method);
 	return {
 		ok: true,
 		token,
@@ -2058,6 +2851,8 @@ function preview_subscription(sub_id, draft, opts) {
 		filter_ok: applied.ok,
 		filter_field: applied.field,
 		filter_error: applied.error,
+		liveness_method: applied.liveness_method,
+		liveness_stale: applied.liveness_stale,
 		counts: applied.counts,
 		nodes: applied.nodes
 	};
@@ -2065,6 +2860,7 @@ function preview_subscription(sub_id, draft, opts) {
 
 function preview_filter(token, sub_id, filters) {
 	let reduced = null;
+	let snap_lv_method = 'off';
 	let expired = false;
 	if (type(token) == 'string' && match(token, /^pv_[A-Za-z0-9_]+$/)) {
 		let p = `${PREVIEW_DIR}/${token}.json`;
@@ -2077,21 +2873,52 @@ function preview_filter(token, sub_id, filters) {
 			}
 			else {
 				reduced = snap.nodes;
+				snap_lv_method = snap.liveness_method || 'off';
 			}
 		}
 	}
 	if (!reduced && !expired && sub_id && st_mod.match.is_section(sub_id)) {
 		let cached = st_mod.read_json(`${SUBS_DIR}/${sub_id}.json`);
-		if (type(cached) == 'array')
-			reduced = map(cached, reduce_preview_node);
+		if (type(cached) == 'array') {
+			let sm = read_sub_meta(sub_id);
+			let lv_meta = (type(sm.liveness) == 'object' && sm.liveness != null) ? sm.liveness : null;
+			let fp_ok = !!(lv_meta && (!lv_meta.cache_fp || lv_meta.cache_fp == subfilter_mod.cache_fingerprint(cached)));
+			let saved_lv = (fp_ok && lv_meta.method) ? lv_meta.method : 'off';
+			snap_lv_method = saved_lv;
+			let saved_sub = uci.cursor().get_all('breakfree', sub_id) || {};
+			let saved_comp = subfilter_mod.compile({
+				name_match: saved_sub.name_match,
+				include: saved_sub.include,
+				exclude: saved_sub.exclude,
+				proto: saved_sub.filter_proto,
+				transport: saved_sub.filter_transport,
+				security: saved_sub.filter_security,
+				filter_info_nodes: saved_sub.filter_info_nodes
+			});
+			reduced = map(cached, (cn) => {
+				let lv_st = null;
+				if (saved_lv != 'off') {
+					let cv = cn?._liveness;
+					if (type(cv) == 'object' && cv != null && cv.method == saved_lv)
+						lv_st = (cv.state == 'unsupported_core') ? 'unsupported_core' : 'failed';
+					else if (saved_comp.ok && saved_comp.test(cn).keep)
+						lv_st = (saved_lv == 'tcp' && subfilter_mod.is_udp_only_node(cn)) ? 'skipped' : 'passed';
+					else
+						lv_st = 'unchecked';
+				}
+				return reduce_preview_node(cn, lv_st, null);
+			});
+		}
 	}
 	if (!reduced)
 		return { ok: false, error: 'Preview snapshot expired; click Preview again.' };
-	let applied = apply_preview_filter_to_reduced(reduced, filters || {});
+	let applied = apply_preview_filter_to_reduced(reduced, filters || {}, snap_lv_method);
 	return {
 		ok: applied.ok,
 		field: applied.field,
 		error: applied.error,
+		liveness_method: applied.liveness_method,
+		liveness_stale: applied.liveness_stale,
 		counts: applied.counts,
 		nodes: applied.nodes
 	};
@@ -2102,8 +2929,9 @@ function update_due(opts) {
 	let cur = uci.cursor();
 	let all = cur.get_all('breakfree') || {};
 	let now = time();
-	let results = [];
-	let any_reload = false;
+	let total_budget = +(opts.budget_sec || 2700);
+	let deadline = clock(true)[0] + total_budget;
+	let due = [];
 
 	for (let id, sec in all) {
 		if (type(sec) != 'object' || sec['.type'] != 'subscription')
@@ -2118,16 +2946,48 @@ function update_due(opts) {
 		let last = +(smeta.last_updated || sec.last_updated || 0);
 		if (!opts.force && last > 0 && (now - last) < (hrs * 3600))
 			continue;
-		let r = update_subscription(id, { dry_run: opts.dry_run, apply: false });
+		push(due, { id, last });
+	}
+
+	// Process oldest-updated subscriptions first so one slow feed cannot starve others
+	sort(due, (a, b) => (a.last - b.last) || (a.id < b.id ? -1 : (a.id > b.id ? 1 : 0)));
+
+	let results = [];
+	let any_reload = false;
+	let failed = 0;
+	let deferred = 0;
+
+	for (let item in due) {
+		let rem = deadline - clock(true)[0];
+		if (length(results) > 0 && rem < 120) {
+			deferred++;
+			continue;
+		}
+		let sub_budget = (rem < 420) ? (rem > 60 ? rem : 60) : 420;
+		let r = update_subscription(item.id, { dry_run: opts.dry_run, apply: false, deadline_sec: sub_budget });
 		push(results, r);
-		if (r.ok && r.reload_needed)
-			any_reload = true;
+		if (r.ok) {
+			if (r.reload_needed) any_reload = true;
+		}
+		else if (r.busy) {
+			deferred++;
+		}
+		else {
+			failed++;
+		}
 	}
 
 	if (any_reload && opts.apply && !opts.dry_run)
 		system('/etc/init.d/breakfree reload </dev/null >/dev/null 2>&1');
 
-	return { ok: true, checked: length(results), reload_triggered: any_reload && !!opts.apply && !opts.dry_run, results };
+	return {
+		ok: true,
+		checked: length(results),
+		failed,
+		deferred,
+		reload_triggered: any_reload && !!opts.apply && !opts.dry_run,
+		results
+	};
 }
 
 if (global.BREAKFREE_SUB_LIB)
@@ -2135,7 +2995,8 @@ if (global.BREAKFREE_SUB_LIB)
 		parse_payload, resolve_user_agents, stable_id, detect_device_info,
 		url_host_scheme, resolve_redirect_url,
 		decode_profile_title, parse_userinfo_header, parse_response_headers,
-		update_subscription, preview_subscription, preview_filter, update_due, delete_subscription_cache
+		update_subscription, preview_subscription, preview_filter, update_due,
+		delete_subscription_cache, delete_sub_nodes
 	};
 
 let cmd = shift(ARGV);

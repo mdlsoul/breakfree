@@ -10,6 +10,7 @@ const LIB = getenv('BREAKFREE_LIB') || '/usr/share/breakfree';
 const RUN = getenv('BREAKFREE_RUN') || '/var/run/breakfree';
 const PID = fs.readlink('/proc/self') || `${time()}`;
 const load = loadfile(`${LIB}/load.uc`)();
+const DEFAULT_TEST_URL = 'https://www.gstatic.com/generate_204';
 
 function run_sh(cmd) {
 	let p = fs.popen(`${cmd} 2>&1`, 'r');
@@ -47,7 +48,7 @@ function track_child(child_path, info) {
 function curl_tcp_cmd(ip, port, st_mod) {
 	let ip_fmt = (index(ip, ':') >= 0) ? `[${ip}]` : ip;
 	let url = st_mod.shell_quote(`http://${ip_fmt}:${+port}/`);
-	return `curl -gs --http0.9 --connect-timeout 3 --max-time 3 -o /dev/null -w '%{time_connect} %{exitcode}' -- ${url} 2>/dev/null | ` +
+	return `curl -q -gs --globoff --noproxy '' --http0.9 --connect-timeout 3 --max-time 3 -o /dev/null -w '%{time_connect} %{exitcode}' -- ${url} 2>/dev/null | ` +
 		`awk '{ if ($1 > 0) { ms = int($1 * 1000 + 0.5); print "OK " (ms < 1 ? 1 : ms) } else print "ERR " ($2 == 28 ? "Timeout" : "Connection refused") }'`;
 }
 
@@ -754,7 +755,7 @@ function run_with_socks(node, node_map, cfg, listen, caps, socks_port, st_mod, c
 	if (!ready) {
 		let et = trim(fs.readfile(err_path) || '');
 		cleanup();
-		return { ok: false, core: pg.core, error: sanitize_err(et, 'Core failed to start') };
+		return { ok: false, core: pg.core, core_start_failed: true, error: sanitize_err(et, 'Core failed to start') };
 	}
 
 	let res = null;
@@ -775,35 +776,397 @@ function with_ephemeral_socks(node, st_mod, cb, opts) {
 	let listen = opts.listen || st_mod.toml.parse_listen(st_mod.TOML) || { host: '127.0.0.1', port: 5353 };
 	let caps = opts.caps || st_mod.core.detect_cores();
 	let socks_port = pick_free_port();
+	let probe_node = { ...node };
 	let node_map = {};
-	for (let n in cfg.nodes)
-		if (n.enabled == '1') node_map[n.id] = n;
-	if (node?.id && !node_map[node.id])
-		node_map[node.id] = node;
-	let tunnels = st_mod.awg.open_for([ node ], node_map, listen, st_mod.processes(), {
+	if (type(opts.node_map) == 'object' && opts.node_map != null) {
+		for (let k, v in opts.node_map)
+			if (type(v) == 'object' && v != null) node_map[k] = { ...v };
+	}
+	else {
+		for (let n in (cfg.nodes || []))
+			if (n.enabled == '1') node_map[n.id] = { ...n };
+	}
+	if (probe_node?.id)
+		node_map[probe_node.id] = probe_node;
+	let tunnels = st_mod.awg.open_for([ probe_node ], node_map, listen, st_mod.processes(), {
 		auto_wait: opts.auto_wait === true,
 		cancelled: () => opts.cancel_path != null && fs.stat(opts.cancel_path) != null,
 		on_start: (awg) => track_child(opts.child_path, { awg })
 	});
-	let res = tunnels.error(node) ? { ok: false, error: tunnels.error(node) } : run_with_socks(node, node_map, cfg, listen, caps, socks_port, st_mod, cb, opts);
+	let res = tunnels.error(probe_node) ? { ok: false, error: tunnels.error(probe_node) } : run_with_socks(probe_node, node_map, cfg, listen, caps, socks_port, st_mod, cb, opts);
 	tunnels.stop();
 	return res;
+}
+
+function read_mem_available_kb() {
+	let mi = fs.readfile('/proc/meminfo') || '';
+	let m = match(mi, /MemAvailable:[ \t]+([0-9]+)/);
+	return m ? +m[1] : 0;
+}
+
+function probe_limits(for_sub) {
+	let avail = read_mem_available_kb();
+	if (for_sub) {
+		if (avail > 0 && avail < 98304)
+			return { chunk_sz: 16, conc: 4, dns_conc: 4, mem_limit: '32MiB', max_fallback: 4 };
+		if (avail > 0 && avail < 196608)
+			return { chunk_sz: 32, conc: 8, dns_conc: 8, mem_limit: '32MiB', max_fallback: 4 };
+		return { chunk_sz: 64, conc: 12, dns_conc: 8, mem_limit: '48MiB', max_fallback: 4 };
+	}
+	if (avail > 0 && avail < 98304)
+		return { chunk_sz: 32, conc: 8, dns_conc: 8, mem_limit: '32MiB', max_fallback: 4 };
+	return { chunk_sz: 80, conc: 16, dns_conc: 8, mem_limit: '48MiB', max_fallback: 8 };
+}
+
+function normalize_probe_host(raw) {
+	let h = trim(`${raw ?? ''}`);
+	if (substr(h, 0, 1) == '[' && substr(h, -1) == ']')
+		h = substr(h, 1, length(h) - 2);
+	if (h == '' || index(h, '/') >= 0 || match(h, /[ \t\r\n[:cntrl:]]/))
+		return null;
+	return h;
+}
+
+function resolve_hosts_batch(raw_hosts, listen, want_v6, st_mod, opts) {
+	opts ??= {};
+	let dns_conc = opts.dns_conc || 8;
+	let cancel_path = opts.cancel_path || null;
+	let deadline = opts.deadline || 0;
+	let on_progress = (type(opts.on_progress) == 'function') ? opts.on_progress : null;
+	let cancelled = () => (cancel_path != null && fs.stat(cancel_path) != null);
+	let expired = () => (deadline > 0 && clock(true)[0] >= deadline);
+
+	let results = {};
+	let to_query = [];
+	let seen = {};
+	for (let raw in (raw_hosts || [])) {
+		let h = normalize_probe_host(raw);
+		if (!h) continue;
+		let low = lc(h);
+		if (seen[low]) continue;
+		seen[low] = true;
+		if (st_mod.match.is_ip_or_cidr(low)) {
+			let is_v6 = (index(low, ':') >= 0);
+			results[low] = {
+				status: 'literal',
+				addresses: [ low ],
+				v4: is_v6 ? [] : [ low ],
+				v6: is_v6 ? [ low ] : [],
+				blocked: false,
+				fake: false
+			};
+		}
+		else if (st_mod.match.is_domain(low)) {
+			push(to_query, { host: h, low });
+		}
+		else {
+			results[low] = { status: 'invalid', addresses: [], v4: [], v6: [], blocked: false, fake: false };
+		}
+	}
+
+	let dns_host = listen?.host || '127.0.0.1';
+	let dns_arg = listen?.port ? `-port=${+listen.port}` : '';
+	let total = length(to_query);
+	let done = 0;
+
+	for (let i = 0; i < total; i += dns_conc) {
+		if (cancelled()) return { cancelled: true, timed_out: false, results };
+		if (expired()) return { cancelled: false, timed_out: true, results };
+		let wave = slice(to_query, i, i + dns_conc);
+		let pipes = [];
+		for (let item in wave) {
+			let p = fs.popen(`nslookup -timeout=2 -retry=1 ${dns_arg} ${st_mod.shell_quote(item.host)} ${st_mod.shell_quote(dns_host)} 2>&1`, 'r');
+			push(pipes, { item, p });
+		}
+		for (let entry in pipes) {
+			let out = entry.p ? (entry.p.read('all') ?? '') : '';
+			if (entry.p) entry.p.close();
+			let v4 = [];
+			let v6 = [];
+			let blocked = false;
+			let fake = false;
+			let in_ans = false;
+			for (let line in split(out, '\n')) {
+				if (match(line, /^Name:/)) { in_ans = true; continue; }
+				if (!in_ans) continue;
+				let m = match(line, /^Address([ \t]+[0-9]+)?:[ \t]+([0-9.]+|[0-9a-fA-F:]+:[0-9a-fA-F:.]+)([ \t\r]|$)/);
+				if (!m) continue;
+				let addr = lc(m[2]);
+				if (addr == '0.0.0.0' || addr == '::' || addr == '0:0:0:0:0:0:0:0') {
+					blocked = true;
+					continue;
+				}
+				if (match(addr, /^(198\.18\.|2001:2:)/)) {
+					fake = true;
+					continue;
+				}
+				if (!st_mod.match.is_ip_or_cidr(addr)) continue;
+				if (index(addr, ':') >= 0) {
+					if (!(addr in v6)) push(v6, addr);
+				}
+				else {
+					if (!(addr in v4)) push(v4, addr);
+				}
+			}
+			let addrs = want_v6 ? [ ...v4, ...v6 ] : (length(v4) ? v4 : v6);
+			let status = 'nodata';
+			if (length(addrs) > 0) status = 'ok';
+			else if (blocked || fake) status = 'dns_policy';
+			else if (match(out, /timed out|connection refused|is unreachable|: (SERVFAIL|REFUSED)/i)) status = 'error';
+			else if (match(out, /NXDOMAIN|can't find/)) status = 'nxdomain';
+			results[entry.item.low] = { status, addresses: addrs, v4, v6, blocked, fake };
+			done++;
+		}
+		if (on_progress) on_progress({ phase: 'resolve', done, total });
+	}
+
+	return { cancelled: false, timed_out: false, results };
+}
+
+function pick_ip_for_node(dns_res, node, want_v6) {
+	if (!dns_res || !length(dns_res.addresses || []))
+		return null;
+	if (node?.domain_strategy == 'UseIPv6' && length(dns_res.v6 || []))
+		return dns_res.v6[0];
+	if (length(dns_res.v4 || []))
+		return dns_res.v4[0];
+	if (want_v6 && length(dns_res.v6 || []))
+		return dns_res.v6[0];
+	return dns_res.addresses[0];
+}
+
+function pick_node_probe_core(node, caps, pref, st_mod) {
+	let p = (node.core && node.core != 'auto') ? node.core : (pref || 'auto');
+	if (node.protocol == 'naive' && node.json_mode != 'custom')
+		return (caps['sing-box']?.installed && caps['sing-box']?.naive_outbound) ? 'sing-box' : null;
+	let req = st_mod.core.node_required_core(node, caps);
+	if (req == 'xray')
+		return caps.xray?.installed ? 'xray' : null;
+	if (req == 'sing-box')
+		return caps['sing-box']?.installed ? 'sing-box' : null;
+	if (p == 'xray' && caps.xray?.installed) return 'xray';
+	if (p == 'sing-box' && caps['sing-box']?.installed) return 'sing-box';
+	if (caps.xray?.installed) return 'xray';
+	if (caps['sing-box']?.installed) return 'sing-box';
+	return null;
+}
+
+function ping_cmd_for_ip(ip, st_mod) {
+	let qip = st_mod.shell_quote(ip);
+	if (index(ip, ':') >= 0)
+		return `(ping -6 -c 1 -W 2 ${qip} 2>&1 || ping6 -c 1 -W 2 ${qip} 2>&1)`;
+	return `ping -c 1 -W 2 ${qip} 2>&1`;
+}
+
+function parse_urltest_output(txt, exit_code, node, core_name) {
+	let target = node?.id || '';
+	let code = 0;
+	let rtt = null;
+	for (let line in split(`${txt || ''}`, '\n')) {
+		let pm = match(trim(line), /^([0-9]{3})[ \t]+([0-9.]+)$/);
+		if (pm) {
+			code = +pm[1];
+			rtt = int((+pm[2]) * 1000);
+		}
+	}
+	let ok = (exit_code == 0 && code >= 200 && code < 400);
+	return {
+		ok,
+		target,
+		node: node?.name || target,
+		method: 'urltest',
+		core: core_name,
+		http_code: code || null,
+		rtt_ms: ok ? (rtt < 1 ? 1 : rtt) : null,
+		error: ok ? null : (code ? `HTTP ${code}` : 'Timeout')
+	};
+}
+
+// Single-node probe operating directly on an in-memory node object (never reloads UCI from disk).
+function probe_single_node(node, method, ctx, st_mod, opts) {
+	opts ??= {};
+	let m = (method in [ 'urltest', 'tcp', 'icmp' ]) ? method : 'urltest';
+	let test_url = opts.test_url || DEFAULT_TEST_URL;
+	let target = node.id;
+	let cfg = ctx.cfg;
+	let listen = ctx.listen;
+	let caps = ctx.caps;
+	let want_v6 = ctx.want_v6 === true;
+	let host = normalize_probe_host(st_mod.core.effective_node_host(node));
+	let port = +node.port;
+
+	if (m == 'tcp' || m == 'icmp') {
+		if (m == 'tcp' && st_mod.subfilter.is_udp_only_node(node)) {
+			return {
+				ok: false,
+				unsupported: true,
+				reason: 'unsupported_method',
+				target,
+				node: node.name || node.id,
+				method: 'tcp',
+				error: 'UDP-only protocol (use URLTest or ICMP)'
+			};
+		}
+		if (!host)
+			return { ok: false, target, node: node.name || node.id, method: m, error: 'missing server address' };
+
+		let target_ip = opts.resolved_ip || null;
+		if (!target_ip) {
+			let dr = resolve_hosts_batch([ host ], listen, want_v6, st_mod, { dns_conc: 1, cancel_path: opts.cancel_path });
+			let dns_res = dr.results[lc(host)];
+			if (dns_res?.status == 'dns_policy') {
+				return {
+					ok: false,
+					inconclusive: true,
+					reason: 'dns_policy',
+					target,
+					node: node.name || node.id,
+					method: m,
+					error: 'Blocked by DNS policy'
+				};
+			}
+			if (dns_res?.status == 'error') {
+				return {
+					ok: false,
+					inconclusive: true,
+					reason: 'dns_error',
+					target,
+					node: node.name || node.id,
+					method: m,
+					error: 'Local DNS lookup failed'
+				};
+			}
+			target_ip = pick_ip_for_node(dns_res, node, want_v6);
+		}
+		if (!target_ip)
+			return { ok: false, target, node: node.name || node.id, method: m, error: 'DNS resolution failed' };
+
+		if (m == 'icmp') {
+			let r = run_sh(ping_cmd_for_ip(target_ip, st_mod));
+			let tm = match(r.out, /time=([0-9.]+)[ \t]*ms/);
+			return {
+				ok: r.code == 0,
+				target,
+				node: node.name || node.id,
+				method: 'icmp',
+				rtt_ms: tm ? int((+tm[1]) + 0.5) : null,
+				error: r.code == 0 ? null : 'Timeout'
+			};
+		}
+
+		if (!port || port < 1 || port > 65535)
+			return { ok: false, target, node: node.name || node.id, method: 'tcp', error: 'missing port' };
+		let t0 = clock(true);
+		let tp = tcp_connect_probe(target_ip, port, st_mod);
+		let t1 = clock(true);
+		let wall_rtt = ((t1[0] - t0[0]) * 1000) + int((t1[1] - t0[1]) / 1000000);
+		return {
+			ok: tp.ok,
+			target,
+			node: node.name || node.id,
+			method: 'tcp',
+			rtt_ms: tp.ok ? (tp.rtt_ms ?? wall_rtt) : null,
+			error: tp.ok ? null : (tp.err || 'Connection refused')
+		};
+	}
+
+	// URLTest through ephemeral proxy core (verifies real tunnel + credentials!)
+	if (st_mod.awg.is_awg(node) && !st_mod.awg.installed()) {
+		return {
+			ok: false,
+			unsupported: true,
+			reason: 'unsupported_core',
+			target,
+			node: node.name || node.id,
+			method: 'urltest',
+			error: 'breakfree-awg is not installed'
+		};
+	}
+	let chosen = pick_node_probe_core(node, caps, cfg.globals?.core || 'auto', st_mod);
+	if (!chosen) {
+		let is_naive = (node.protocol == 'naive' && node.json_mode != 'custom');
+		return {
+			ok: false,
+			unsupported: true,
+			reason: 'unsupported_core',
+			target,
+			node: node.name || node.id,
+			method: 'urltest',
+			error: is_naive ? 'sing-box lacks NaiveProxy support' : 'No compatible proxy core installed'
+		};
+	}
+
+	if (!opts.skip_dns_check && trim(`${node.detour || ''}`) == '' && host && !st_mod.match.is_ip_or_cidr(lc(host))) {
+		let dr = resolve_hosts_batch([ host ], listen, want_v6, st_mod, { dns_conc: 1, cancel_path: opts.cancel_path });
+		let dns_res = dr.results[lc(host)];
+		if (dns_res?.status == 'dns_policy') {
+			return {
+				ok: false,
+				inconclusive: true,
+				reason: 'dns_policy',
+				target,
+				node: node.name || node.id,
+				method: 'urltest',
+				error: 'Blocked by DNS policy'
+			};
+		}
+		if (dns_res?.status == 'error') {
+			return {
+				ok: false,
+				inconclusive: true,
+				reason: 'dns_error',
+				target,
+				node: node.name || node.id,
+				method: 'urltest',
+				error: 'Local DNS lookup failed'
+			};
+		}
+	}
+
+	let q_url = st_mod.shell_quote(test_url);
+	let ep = with_ephemeral_socks(node, st_mod, (sctx) => {
+		let r = run_sh(`curl -q -sS --globoff --noproxy '' --max-time 8 --socks5-hostname 127.0.0.1:${sctx.port} -w '%{http_code} %{time_starttransfer}\\n' -o /dev/null -- ${q_url}`);
+		return parse_urltest_output(r.out, r.code, node, sctx.core);
+	}, {
+		cfg,
+		node_map: ctx.node_map,
+		caps,
+		listen,
+		auto_wait: opts.auto_wait === true,
+		cancel_path: opts.cancel_path,
+		child_path: opts.child_path,
+		extra_secrets: opts.extra_secrets
+	});
+	if (!ep || ep.target == null) {
+		return {
+			ok: false,
+			unsupported: ep?.unsupported === true,
+			reason: ep?.unsupported ? 'unsupported_core' : null,
+			core_start_failed: ep?.core_start_failed === true,
+			target,
+			node: node.name || node.id,
+			method: 'urltest',
+			core: ep?.core || null,
+			error: ep?.error || 'Core failed to start'
+		};
+	}
+	return ep;
 }
 
 // Fast single-node or kernel-interface latency test: urltest (default), tcp, or icmp.
 function test_node(target, method, st_mod, opts) {
 	opts ??= {};
 	let m = (method in [ 'urltest', 'tcp', 'icmp' ]) ? method : 'urltest';
-	let test_url = opts.test_url || 'https://www.gstatic.com/generate_204';
-	let cfg = st_mod.load_config();
-	let listen = st_mod.dns.detect().direct_dns || { host: '127.0.0.1', port: 53 };
+	let test_url = opts.test_url || DEFAULT_TEST_URL;
+	let cfg = opts.cfg || st_mod.load_config();
+	let listen = opts.listen || st_mod.dns.detect().direct_dns || { host: '127.0.0.1', port: 53 };
 
 	// Support testing a system kernel interface (iface:awg0, iface:wg0)
 	let ifn = st_mod.core.parse_iface_dest(target);
 	if (ifn) {
 		if (!fs.stat(`/sys/class/net/${ifn}`))
 			return { ok: false, target, method: m, error: `interface ${ifn} not found` };
-		let r = run_sh(`curl -sS -o /dev/null --interface ${st_mod.shell_quote(ifn)} --max-time 4 -w '%{http_code} %{time_total}' ${st_mod.shell_quote(test_url)}`);
+		let r = run_sh(`curl -q -sS --globoff --noproxy '' -o /dev/null --interface ${st_mod.shell_quote(ifn)} --max-time 4 -w '%{http_code} %{time_total}' ${st_mod.shell_quote(test_url)}`);
 		let pm = match(trim(r.out), /^([0-9]{3})[ \t]+([0-9.]+)/);
 		let code = pm ? +pm[1] : 0;
 		let rtt = pm ? int((+pm[2]) * 1000) : null;
@@ -822,106 +1185,18 @@ function test_node(target, method, st_mod, opts) {
 	if (!node)
 		return { ok: false, target, method: m, error: 'node not found' };
 
-	let host = st_mod.core.effective_node_host(node);
-	let port = +node.port;
-
-	if (m == 'tcp' || m == 'icmp') {
-		if (m == 'tcp' && (node.protocol in [ 'hysteria2', 'tuic', 'wireguard', 'amneziawg' ])) {
-			return {
-				ok: false,
-				unsupported: true,
-				target,
-				node: node.name || node.id,
-				method: 'tcp',
-				error: 'UDP-only protocol (use URLTest or ICMP)'
-			};
-		}
-		if (!host)
-			return { ok: false, target, node: node.name || node.id, method: m, error: 'missing server address' };
-
-		let target_ip = st_mod.match.is_ip_or_cidr(host) ? host : (st_mod.dnscrypt_query(host, listen.host, listen.port).addresses[0] ?? null);
-		if (!target_ip)
-			return { ok: false, target, node: node.name || node.id, method: m, error: 'DNS resolution failed' };
-
-		if (m == 'icmp') {
-			let r = run_sh(`ping -c 1 -W 2 ${st_mod.shell_quote(target_ip)}`);
-			let tm = match(r.out, /time=([0-9.]+)[ \t]*ms/);
-			return {
-				ok: r.code == 0,
-				target,
-				node: node.name || node.id,
-				method: 'icmp',
-				rtt_ms: tm ? int((+tm[1]) + 0.5) : null,
-				error: r.code == 0 ? null : 'Timeout'
-			};
-		}
-
-		// Raw TCP 3-way handshake timing via ucode-mod-socket (never sends HTTP GET to TLS ports)
-		if (!port)
-			return { ok: false, target, node: node.name || node.id, method: 'tcp', error: 'missing port' };
-		let t0 = clock(true);
-		let tp = tcp_connect_probe(target_ip, port, st_mod);
-		let t1 = clock(true);
-		let wall_rtt = ((t1[0] - t0[0]) * 1000) + int((t1[1] - t0[1]) / 1000000);
-		return {
-			ok: tp.ok,
-			target,
-			node: node.name || node.id,
-			method: 'tcp',
-			rtt_ms: tp.ok ? (tp.rtt_ms ?? wall_rtt) : null,
-			error: tp.ok ? null : (tp.err || 'Connection refused')
-		};
-	}
-
-	// Default: URLTest through ephemeral proxy core (verifies real tunnel + credentials!)
-	let q_url = st_mod.shell_quote(test_url);
-	let ep = with_ephemeral_socks(node, st_mod, (ctx) => {
-		let r = run_sh(`curl -sS --max-time 8 --socks5-hostname 127.0.0.1:${ctx.port} -w '%{http_code} %{time_starttransfer}\\n' -o /dev/null -- ${q_url}`);
-		let lines = filter(split(trim(r.out), '\n'), (l) => trim(l) != '');
-		let last_line = length(lines) ? trim(lines[length(lines) - 1]) : '';
-		let pm = match(last_line, /^([0-9]{3})[ \t]+([0-9.]+)/);
-		let code = pm ? +pm[1] : 0;
-		let rtt = pm ? int((+pm[2]) * 1000) : null;
-		let ok = (r.code == 0 && code >= 200 && code < 400);
-		return {
-			ok,
-			target,
-			node: node.name || node.id,
-			method: 'urltest',
-			core: ctx.core,
-			http_code: code || null,
-			rtt_ms: ok ? rtt : null,
-			error: ok ? null : (code ? `HTTP ${code}` : 'Timeout')
-		};
-	}, { cfg, listen, auto_wait: opts.auto_wait === true, cancel_path: opts.cancel_path, child_path: opts.child_path });
-	if (!ep || ep.target == null) {
-		return {
-			ok: false,
-			unsupported: ep?.unsupported === true,
-			target,
-			node: node.name || node.id,
-			method: 'urltest',
-			core: ep?.core || null,
-			error: ep?.error || 'Core failed to start'
-		};
-	}
-	return ep;
-}
-
-function pick_node_probe_core(node, caps, pref, st_mod) {
-	let p = (node.core && node.core != 'auto') ? node.core : (pref || 'auto');
-	if (node.protocol == 'naive' && node.json_mode != 'custom')
-		return (caps['sing-box']?.installed && caps['sing-box']?.naive_outbound) ? 'sing-box' : null;
-	let req = st_mod.core.node_required_core(node, caps);
-	if (req == 'xray')
-		return caps.xray?.installed ? 'xray' : null;
-	if (req == 'sing-box')
-		return caps['sing-box']?.installed ? 'sing-box' : null;
-	if (p == 'xray' && caps.xray?.installed) return 'xray';
-	if (p == 'sing-box' && caps['sing-box']?.installed) return 'sing-box';
-	if (caps.xray?.installed) return 'xray';
-	if (caps['sing-box']?.installed) return 'sing-box';
-	return null;
+	let caps = opts.caps || st_mod.core.detect_cores();
+	let node_map = {};
+	for (let n in (cfg.nodes || []))
+		if (n.enabled == '1') node_map[n.id] = n;
+	node_map[node.id] = node;
+	return probe_single_node(node, m, {
+		cfg,
+		node_map,
+		caps,
+		listen,
+		want_v6: (cfg.globals?.ipv6 == '1')
+	}, st_mod, opts);
 }
 
 function rand_pass() {
@@ -943,138 +1218,206 @@ function write_job_state(job_path, state) {
 		fs.unlink(tmp);
 }
 
-// Fast batched multi-node latency tester:
-// - URLTest: launches 1 ephemeral core process per chunk of up to 80 nodes (single authenticated
-//   SOCKS5 inbound) and probes 16 nodes in parallel via curl, streaming live results into job_path.
-// - TCP / ICMP: resolves unique hostnames once and probes 16 targets in parallel.
-function batch_test_nodes(targets, method, st_mod, opts) {
+// Reusable in-memory multi-node probe engine (accepts staged or unsaved node objects).
+// - URLTest: launches 1 ephemeral core per chunk (authenticated SOCKS5 inbound) and probes in parallel curl waves.
+// - TCP / ICMP: resolves unique hostnames in parallel waves and probes endpoints in parallel waves.
+function batch_probe_nodes(node_list, method, st_mod, opts) {
 	opts ??= {};
 	let m = (method in [ 'urltest', 'tcp', 'icmp' ]) ? method : 'urltest';
-	let test_url = opts.test_url || 'https://www.gstatic.com/generate_204';
-	let job_path = opts.job_path || null;
+	let test_url = opts.test_url || DEFAULT_TEST_URL;
 	let cancel_path = opts.cancel_path || null;
 	let child_path = opts.child_path || null;
-	let job_id = opts.job_id || null;
-	let started = opts.started || time();
+	let deadline = +(opts.deadline || 0);
+	let for_sub = opts.for_sub === true;
+	let on_progress = (type(opts.on_progress) == 'function') ? opts.on_progress : null;
+	let limits = probe_limits(for_sub);
+	if (opts.chunk_sz > 0) limits.chunk_sz = opts.chunk_sz;
+	if (opts.conc > 0) limits.conc = opts.conc;
+	if (opts.dns_conc > 0) limits.dns_conc = opts.dns_conc;
 
 	let set_child = (info) => track_child(child_path, info);
+	let cancelled = () => (cancel_path != null && fs.stat(cancel_path) != null);
+	let expired = () => (deadline > 0 && clock(true)[0] >= deadline);
 
-	let cfg = st_mod.load_config();
-	let listen = st_mod.dns.detect().direct_dns || { host: '127.0.0.1', port: 53 };
-	let caps = st_mod.core.detect_cores();
+	let cfg = opts.cfg || st_mod.load_config();
+	let listen = opts.listen || st_mod.dns.detect().direct_dns || { host: '127.0.0.1', port: 53 };
+	let caps = opts.caps || st_mod.core.detect_cores();
+	let want_v6 = (cfg.globals?.ipv6 == '1');
+
+	// Clone all nodes and staged node_map so runtime fields (like awg.attach_running) never mutate callers' records
 	let node_map = {};
-	for (let n in (cfg.nodes || []))
-		node_map[n.id] = n;
+	if (type(opts.node_map) == 'object' && opts.node_map != null) {
+		for (let k, v in opts.node_map)
+			if (type(v) == 'object' && v != null) node_map[k] = { ...v };
+	}
+	else {
+		for (let n in (cfg.nodes || []))
+			node_map[n.id] = { ...n };
+	}
 
-	let target_list = [];
-	let seen_t = {};
-	for (let t in (targets || [])) {
-		if (type(t) == 'string' && t != '' && !seen_t[t]) {
-			seen_t[t] = true;
-			push(target_list, t);
-		}
+	let work_nodes = [];
+	let seen_id = {};
+	for (let n in (node_list || [])) {
+		if (type(n) != 'object' || !n || !n.id || seen_id[n.id]) continue;
+		seen_id[n.id] = true;
+		let cloned = { ...n };
+		node_map[cloned.id] = cloned;
+		push(work_nodes, cloned);
 	}
 
 	let results = {};
 	let done = 0;
-	let total = length(target_list);
-	let cancelled = () => (cancel_path != null && fs.stat(cancel_path) != null);
-	let flush_job = (status, err) => {
-		if (!job_path) return;
-		write_job_state(job_path, {
-			id: job_id,
-			kind: 'batch_test',
-			method: m,
-			status,
-			started,
-			finished: (status == 'running') ? null : time(),
-			done,
-			total,
-			results,
-			error: err || null
-		});
+	let passed = 0;
+	let failed = 0;
+	let skipped = 0;
+	let total = length(work_nodes);
+
+	let record_res = (id, r) => {
+		if (results[id]) return;
+		results[id] = r;
+		done++;
+		if (r.ok) passed++;
+		else if (r.unsupported || r.inconclusive) skipped++;
+		else failed++;
 	};
 
-	flush_job('running', null);
+	let notify = (phase) => {
+		if (on_progress)
+			on_progress({ phase: phase || 'probe', method: m, done, total, passed, failed, skipped, results });
+	};
 
-	// 1. Handle kernel interfaces (iface:*) directly
-	let node_targets = [];
-	for (let t in target_list) {
-		if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
-		if (st_mod.core.parse_iface_dest(t)) {
-			results[t] = test_node(t, m, st_mod, { test_url });
-			done++;
-			flush_job('running', null);
-		}
-		else if (node_map[t]) {
-			push(node_targets, node_map[t]);
-		}
-		else {
-			results[t] = { ok: false, target: t, method: m, error: 'node not found' };
-			done++;
-		}
-	}
+	let single_ctx = { cfg, node_map, caps, listen, want_v6 };
 
 	if (m == 'tcp' || m == 'icmp') {
-		// Deduplicate DNS lookups across all selected nodes
-		let dns_cache = {};
-		let pending = [];
-		for (let n in node_targets) {
-			if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
-			if (m == 'tcp' && (n.protocol in [ 'hysteria2', 'tuic', 'wireguard', 'amneziawg' ])) {
-				results[n.id] = { ok: false, unsupported: true, target: n.id, node: n.name || n.id, method: 'tcp', error: 'UDP-only protocol (use URLTest or ICMP)' };
-				done++;
+		let pre_pending = [];
+		let hosts_to_resolve = [];
+		for (let n in work_nodes) {
+			if (cancelled()) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+			if (expired()) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results };
+			if (m == 'tcp' && st_mod.subfilter.is_udp_only_node(n)) {
+				record_res(n.id, {
+					ok: false,
+					unsupported: true,
+					reason: 'unsupported_method',
+					target: n.id,
+					node: n.name || n.id,
+					method: 'tcp',
+					error: 'UDP-only protocol (use URLTest or ICMP)'
+				});
 				continue;
 			}
-			let host = st_mod.core.effective_node_host(n);
+			let host = normalize_probe_host(st_mod.core.effective_node_host(n));
 			let port = +n.port;
-			if (!host || (m == 'tcp' && !port)) {
-				results[n.id] = { ok: false, target: n.id, node: n.name || n.id, method: m, error: !host ? 'missing server address' : 'missing port' };
-				done++;
+			if (!host || (m == 'tcp' && (!port || port < 1 || port > 65535))) {
+				record_res(n.id, {
+					ok: false,
+					target: n.id,
+					node: n.name || n.id,
+					method: m,
+					error: !host ? 'missing server address' : 'missing port'
+				});
 				continue;
 			}
-			let ip = null;
-			if (st_mod.match.is_ip_or_cidr(host)) {
-				ip = host;
-			}
-			else {
-				if (!(host in dns_cache))
-					dns_cache[host] = st_mod.dnscrypt_query(host, listen.host, listen.port).addresses[0] ?? null;
-				ip = dns_cache[host];
-			}
-			if (!ip) {
-				results[n.id] = { ok: false, target: n.id, node: n.name || n.id, method: m, error: 'DNS resolution failed' };
-				done++;
-				continue;
-			}
-			push(pending, { node: n, ip, port });
+			push(hosts_to_resolve, host);
+			push(pre_pending, { node: n, host_low: lc(host), port });
 		}
-		flush_job('running', null);
 
-		// Probe in parallel sub-batches of 16
-		let batch_sz = 16;
+		let dns_out = resolve_hosts_batch(hosts_to_resolve, listen, want_v6, st_mod, {
+			dns_conc: limits.dns_conc,
+			cancel_path,
+			deadline,
+			on_progress: (p) => {
+				if (on_progress)
+					on_progress({ phase: 'resolve', method: m, done: p.done, total: p.total, passed, failed, skipped, results });
+			}
+		});
+		if (dns_out.cancelled) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+		if (dns_out.timed_out) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out during DNS resolution', done, total, results };
+
+		let pending = [];
+		for (let it in pre_pending) {
+			let n = it.node;
+			let dres = dns_out.results[it.host_low];
+			if (dres?.status == 'dns_policy') {
+				record_res(n.id, {
+					ok: false,
+					inconclusive: true,
+					reason: 'dns_policy',
+					target: n.id,
+					node: n.name || n.id,
+					method: m,
+					error: 'Blocked by DNS policy'
+				});
+				continue;
+			}
+			if (dres?.status == 'error') {
+				record_res(n.id, {
+					ok: false,
+					inconclusive: true,
+					reason: 'dns_error',
+					target: n.id,
+					node: n.name || n.id,
+					method: m,
+					error: 'Local DNS lookup failed'
+				});
+				continue;
+			}
+			let ip = pick_ip_for_node(dres, n, want_v6);
+			if (!ip) {
+				record_res(n.id, {
+					ok: false,
+					target: n.id,
+					node: n.name || n.id,
+					method: m,
+					error: 'DNS resolution failed'
+				});
+				continue;
+			}
+			push(pending, { node: n, ip, port: it.port });
+		}
+		notify('probe');
+
+		let has_ucode_socket = false;
+		try { require('socket'); has_ucode_socket = true; } catch (e) {}
+		let v6_ping_bin = (fs.stat('/bin/ping6') || fs.stat('/usr/bin/ping6')) ? 'ping6' : 'ping -6';
+		let batch_sz = limits.conc;
 		for (let off = 0; off < length(pending); off += batch_sz) {
-			if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
+			if (cancelled()) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+			if (expired()) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results };
 			let slice_items = slice(pending, off, off + batch_sz);
-			let work = `/tmp/bf-bprobe-${PID}-${off}`;
+			let work = `/tmp/bf-bprobe-${PID}-${time()}-${off}`;
+			let pids_file = `${work}/pids`;
 			fs.mkdir(work, 0o700);
-			set_child({ work_dir: work });
+			set_child({ work_dir: work, wave_pids_path: pids_file });
 			let qwork = st_mod.shell_quote(work);
-			let lines = [];
+			let qpids = st_mod.shell_quote(pids_file);
+			let lines = [ `: > ${qpids}` ];
 			for (let it in slice_items) {
 				let nid = it.node.id;
 				let qip = st_mod.shell_quote(it.ip);
 				let qf = st_mod.shell_quote(`${work}/${nid}.res`);
 				if (m == 'icmp') {
-					push(lines, `( out=$(ping -c 1 -W 2 ${qip} 2>&1); rc=$?; printf '%d\\n%s\\n' "$rc" "$out" > ${qf} ) &`);
+					let pbin = (index(it.ip, ':') >= 0) ? v6_ping_bin : 'ping';
+					push(lines, `( ${pbin} -c 1 -W 2 ${qip} > ${qf}.out 2>&1 & cp=$!; printf '%s\\t%s\\n' "$cp" ${qip} >> ${qpids}; wait "$cp"; rc=$?; printf '%d\\n' "$rc" > ${qf}; cat ${qf}.out >> ${qf} 2>/dev/null ) &`);
+				}
+				else if (has_ucode_socket) {
+					let ucode_probe = `/* ${work} */ let s = require("socket"); let t0 = clock(true); let c = s.connect("${it.ip}", ${+it.port}, { socktype: s.SOCK_STREAM }, 3000); let t1 = clock(true); let rtt = ((t1[0]-t0[0])*1000)+int((t1[1]-t0[1])/1000000); if (rtt < 1) rtt = 1; if (c) { c.close(); printf("OK %d\\n", rtt); } else { printf("ERR %s\\n", s.error() || "Timeout"); }`;
+					push(lines, `( ucode -e ${st_mod.shell_quote(ucode_probe)} > ${qf} 2>/dev/null & cp=$!; printf '%s\\t%s\\n' "$cp" ${qwork} >> ${qpids}; wait "$cp" ) &`);
 				}
 				else {
-					let ucode_probe = `let s = require("socket"); let t0 = clock(true); let c = s.connect(ARGV[0], +ARGV[1], { socktype: s.SOCK_STREAM }, 3000); let t1 = clock(true); let rtt = ((t1[0]-t0[0])*1000)+int((t1[1]-t0[1])/1000000); if (rtt < 1) rtt = 1; if (c) { c.close(); printf("OK %d\\n", rtt); } else { printf("ERR %s\\n", s.error() || "Timeout"); }`;
-					push(lines, `( ucode -e ${st_mod.shell_quote(ucode_probe)} -- ${qip} ${it.port} > ${qf} 2>/dev/null || { ${curl_tcp_cmd(it.ip, it.port, st_mod)}; } > ${qf} ) &`);
+					let ip_fmt = (index(it.ip, ':') >= 0) ? `[${it.ip}]` : it.ip;
+					let qurl = st_mod.shell_quote(`http://${ip_fmt}:${+it.port}/`);
+					push(lines, `( curl -q -gs --globoff --noproxy '' --http0.9 --connect-timeout 3 --max-time 3 --stderr ${qf}.err -o /dev/null -w '%{time_connect} %{exitcode}\\n' -- ${qurl} > ${qf}.raw & cp=$!; printf '%s\\t%s\\n' "$cp" ${qwork} >> ${qpids}; wait "$cp"; awk '{ if ($1 > 0) { ms = int($1 * 1000 + 0.5); print "OK " (ms < 1 ? 1 : ms) } else print "ERR " ($2 == 28 ? "Timeout" : "Connection refused") }' ${qf}.raw > ${qf} 2>/dev/null ) &`);
 				}
 			}
 			push(lines, 'wait');
 			run_sh(join('\n', lines));
+
+			if (cancelled()) {
+				run_sh(`rm -rf ${qwork}`);
+				set_child(null);
+				return { ok: false, cancelled: true, timed_out: false, done, total, results };
+			}
 
 			for (let it in slice_items) {
 				let n = it.node;
@@ -1083,94 +1426,199 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 					let lns = split(txt, '\n');
 					let rc = +(lns[0] ?? '1');
 					let tm = match(txt, /time=([0-9.]+)[ \t]*ms/);
-					results[n.id] = {
+					record_res(n.id, {
 						ok: rc == 0,
 						target: n.id,
 						node: n.name || n.id,
 						method: 'icmp',
 						rtt_ms: (rc == 0 && tm) ? int((+tm[1]) + 0.5) : null,
 						error: rc == 0 ? null : 'Timeout'
-					};
+					});
 				}
 				else {
 					let om = match(txt, /^OK[ \t]+([0-9]+)/);
 					if (om) {
-						results[n.id] = { ok: true, target: n.id, node: n.name || n.id, method: 'tcp', rtt_ms: +om[1], error: null };
+						record_res(n.id, { ok: true, target: n.id, node: n.name || n.id, method: 'tcp', rtt_ms: +om[1], error: null });
 					}
 					else {
 						let em = match(txt, /^ERR[ \t]+(.+)/);
 						let err_str = em ? trim(em[1]) : 'Timeout';
 						if (match(lc(err_str), /timed? ?out|again|in progress/)) err_str = 'Timeout';
-						results[n.id] = { ok: false, target: n.id, node: n.name || n.id, method: 'tcp', rtt_ms: null, error: err_str };
+						record_res(n.id, { ok: false, target: n.id, node: n.name || n.id, method: 'tcp', rtt_ms: null, error: err_str });
 					}
 				}
-				done++;
 			}
 			run_sh(`rm -rf ${qwork}`);
 			set_child(null);
-			if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
-			flush_job('running', null);
+			notify('probe');
 		}
-		flush_job('done', null);
-		return { ok: true, done, total, results };
+		return { ok: true, cancelled: false, timed_out: false, infra_error: false, done, total, results };
 	}
 
 	// URLTest mode: group nodes by compatible core (xray vs sing-box)
 	let by_core = { xray: [], 'sing-box': [] };
-	let pref = cfg.globals.core || 'auto';
-	st_mod.awg.attach_running(cfg.nodes, st_mod.processes());
-	for (let n in node_targets) {
-		let c = pick_node_probe_core(n, caps, pref, st_mod);
-		let via = st_mod.awg.is_awg(n) ? n : node_map[n.detour || ''];
-		if (c && st_mod.awg.is_awg(via) && !via.awg) {
-			// Its tunnel does not run: start it only for this node
-			if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
-			results[n.id] = test_node(n.id, 'urltest', st_mod, { test_url, cancel_path, child_path });
-			done++;
-			flush_job('running', null);
+	let queued_core = { xray: [], 'sing-box': [] };
+	let awg_single_nodes = [];
+	let url_hosts_to_check = [];
+	let pref = cfg.globals?.core || 'auto';
+	let procs = st_mod.processes();
+	let all_cloned = values(node_map);
+	st_mod.awg.attach_running(all_cloned, procs);
+
+	for (let n in work_nodes) {
+		if (cancelled()) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+		if (expired()) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results };
+		if (st_mod.awg.is_awg(n) && !st_mod.awg.installed()) {
+			record_res(n.id, { ok: false, unsupported: true, reason: 'unsupported_core', target: n.id, node: n.name || n.id, method: 'urltest', error: 'breakfree-awg is not installed' });
 			continue;
 		}
-		if (!c) {
-			results[n.id] = { ok: false, unsupported: true, target: n.id, node: n.name || n.id, method: 'urltest', error: 'No compatible proxy core installed' };
-			done++;
+		let c = pick_node_probe_core(n, caps, pref, st_mod);
+		let via = st_mod.awg.is_awg(n) ? n : node_map[n.detour || ''];
+		if (c && via && st_mod.awg.is_awg(via) && !via.awg) {
+			if (!st_mod.awg.installed()) {
+				record_res(n.id, { ok: false, unsupported: true, reason: 'unsupported_core', target: n.id, node: n.name || n.id, method: 'urltest', error: 'breakfree-awg is not installed' });
+				continue;
+			}
+			if (via.awg_key_used) {
+				record_res(n.id, { ok: false, inconclusive: true, reason: 'awg_in_use', target: n.id, node: n.name || n.id, method: 'urltest', error: 'AmneziaWG key is already in use by another tunnel' });
+				continue;
+			}
+			push(awg_single_nodes, n);
+		}
+		else if (!c) {
+			let is_naive = (n.protocol == 'naive' && n.json_mode != 'custom');
+			record_res(n.id, {
+				ok: false,
+				unsupported: true,
+				reason: 'unsupported_core',
+				target: n.id,
+				node: n.name || n.id,
+				method: 'urltest',
+				error: is_naive ? 'sing-box lacks NaiveProxy support' : 'No compatible proxy core installed'
+			});
+			continue;
 		}
 		else {
-			push(by_core[c], n);
+			push(queued_core[c], n);
+		}
+		if (trim(`${n.detour || ''}`) == '') {
+			let h = normalize_probe_host(st_mod.core.effective_node_host(n));
+			if (h && !st_mod.match.is_ip_or_cidr(lc(h)))
+				push(url_hosts_to_check, h);
 		}
 	}
-	flush_job('running', null);
 
-	let asset_dir = cfg.globals.v2ray_asset_dir || '/usr/share/v2ray';
+	// Pre-resolve non-detoured domain hosts so DNS policy blocks (kill-switch/FakeDNS) and local DNS errors
+	// are classified as inconclusive rather than permanently hiding live nodes as failed.
+	let url_dns_map = {};
+	if (length(url_hosts_to_check) > 0) {
+		let dns_out = resolve_hosts_batch(url_hosts_to_check, listen, want_v6, st_mod, {
+			dns_conc: limits.dns_conc,
+			cancel_path,
+			deadline,
+			on_progress: (p) => {
+				if (on_progress)
+					on_progress({ phase: 'resolve', method: 'urltest', done: p.done, total: p.total, passed, failed, skipped, results });
+			}
+		});
+		if (dns_out.cancelled) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+		if (dns_out.timed_out) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out during DNS resolution', done, total, results };
+		url_dns_map = dns_out.results || {};
+	}
+
+	let check_url_dns_skip = (n) => {
+		if (trim(`${n.detour || ''}`) != '') return false;
+		let h = normalize_probe_host(st_mod.core.effective_node_host(n));
+		if (!h) return false;
+		let dres = url_dns_map[lc(h)];
+		if (dres?.status == 'dns_policy') {
+			record_res(n.id, { ok: false, inconclusive: true, reason: 'dns_policy', target: n.id, node: n.name || n.id, method: 'urltest', error: 'Blocked by DNS policy' });
+			return true;
+		}
+		if (dres?.status == 'error') {
+			record_res(n.id, { ok: false, inconclusive: true, reason: 'dns_error', target: n.id, node: n.name || n.id, method: 'urltest', error: 'Local DNS lookup failed' });
+			return true;
+		}
+		return false;
+	};
+
+	for (let n in awg_single_nodes) {
+		if (cancelled()) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+		if (expired()) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results };
+		if (check_url_dns_skip(n)) continue;
+		record_res(n.id, probe_single_node(n, 'urltest', single_ctx, st_mod, { test_url, cancel_path, child_path, skip_dns_check: true, extra_secrets: opts.extra_secrets }));
+		notify('probe');
+	}
+	for (let cname in [ 'xray', 'sing-box' ]) {
+		for (let n in queued_core[cname]) {
+			if (check_url_dns_skip(n)) continue;
+			push(by_core[cname], n);
+		}
+	}
+	notify('probe');
+
+	let asset_dir = cfg.globals?.v2ray_asset_dir || '/usr/share/v2ray';
 	let q_url = st_mod.shell_quote(test_url);
-	let chunk_sz = 80;
-	let conc = 16;
+	let chunk_sz = limits.chunk_sz;
+	let conc = limits.conc;
+	let any_core_started = false;
+	let core_start_failures = 0;
 
 	for (let cname in [ 'xray', 'sing-box' ]) {
 		let group = by_core[cname];
-		for (let c_off = 0; c_off < length(group); c_off += chunk_sz) {
-			if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
-			let chunk = slice(group, c_off, c_off + chunk_sz);
+		let chunk_queue = [];
+		for (let c_off = 0; c_off < length(group); c_off += chunk_sz)
+			push(chunk_queue, { nodes: slice(group, c_off, c_off + chunk_sz), depth: 0 });
+
+		let recovery_splits = 0;
+		let seq = 0;
+		while (length(chunk_queue) > 0) {
+			if (cancelled()) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+			if (expired()) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results };
+
+			let avail_kb = read_mem_available_kb();
+			if (for_sub && avail_kb > 0 && avail_kb < 24576) {
+				return {
+					ok: false,
+					cancelled: false,
+					timed_out: false,
+					infra_error: true,
+					error: 'Insufficient free memory to run temporary proxy core.',
+					done,
+					total,
+					results
+				};
+			}
+
+			let entry = shift(chunk_queue);
+			let chunk = entry.nodes;
+			seq++;
 			let socks_port = pick_free_port();
 			let pass = rand_pass();
 			let bgen = st_mod.core.generate_batch_probe_config(cname, chunk, socks_port, listen, caps, node_map, pass);
 
 			for (let sk in (bgen.skipped || [])) {
 				let n = node_map[sk.id];
-				results[sk.id] = { ok: false, unsupported: !!sk.unsupported, target: sk.id, node: n?.name || sk.id, method: 'urltest', error: sk.error };
-				done++;
+				record_res(sk.id, {
+					ok: false,
+					unsupported: !!sk.unsupported,
+					reason: sk.unsupported ? 'unsupported_core' : null,
+					target: sk.id,
+					node: n?.name || sk.id,
+					method: 'urltest',
+					error: sk.error
+				});
 			}
 			if (bgen.error || !length(bgen.included || [])) {
 				for (let n in chunk) {
-					if (!results[n.id]) {
-						results[n.id] = { ok: false, target: n.id, node: n.name || n.id, method: 'urltest', error: bgen.error || 'Batch build failed' };
-						done++;
-					}
+					if (!results[n.id])
+						record_res(n.id, { ok: false, target: n.id, node: n.name || n.id, method: 'urltest', error: bgen.error || 'Batch build failed' });
 				}
-				flush_job('running', null);
+				notify('probe');
 				continue;
 			}
 
-			let tag = `bt-${PID}-${socks_port}`;
+			let tag = `bt-${PID}-${socks_port}-${seq}`;
 			let cfg_path = `${RUN}/.probe-${tag}.json`;
 			let pid_path = `${RUN}/.probe-${tag}.pid`;
 			let err_path = `${RUN}/.probe-${tag}.err`;
@@ -1192,45 +1640,68 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 			};
 
 			let launch = (cname == 'xray')
-				? `XRAY_LOCATION_ASSET=${st_mod.shell_quote(asset_dir)} GOMEMLIMIT=48MiB start-stop-daemon -S -b -m -p ${st_mod.shell_quote(pid_path)} -x ${st_mod.shell_quote(bgen.bin)} -- run -config ${st_mod.shell_quote(cfg_path)} </dev/null >/dev/null 2>${st_mod.shell_quote(err_path)}`
-				: `GOMEMLIMIT=48MiB start-stop-daemon -S -b -m -p ${st_mod.shell_quote(pid_path)} -x ${st_mod.shell_quote(bgen.bin)} -- run -c ${st_mod.shell_quote(cfg_path)} </dev/null >/dev/null 2>${st_mod.shell_quote(err_path)}`;
+				? `XRAY_LOCATION_ASSET=${st_mod.shell_quote(asset_dir)} GOMEMLIMIT=${limits.mem_limit} GOGC=25 start-stop-daemon -S -b -m -p ${st_mod.shell_quote(pid_path)} -x ${st_mod.shell_quote(bgen.bin)} -- run -config ${st_mod.shell_quote(cfg_path)} </dev/null >/dev/null 2>${st_mod.shell_quote(err_path)}`
+				: `GOMEMLIMIT=${limits.mem_limit} GOGC=25 start-stop-daemon -S -b -m -p ${st_mod.shell_quote(pid_path)} -x ${st_mod.shell_quote(bgen.bin)} -- run -c ${st_mod.shell_quote(cfg_path)} </dev/null >/dev/null 2>${st_mod.shell_quote(err_path)}`;
 			system(launch);
 
 			let ready = false;
 			for (let i = 0; i < 100; i++) {
-				if (cancelled()) { cleanup(); flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
+				if (cancelled()) { cleanup(); return { ok: false, cancelled: true, timed_out: false, done, total, results }; }
+				if (expired()) { cleanup(); return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results }; }
 				if (tcp_port_in_use(socks_port)) { ready = true; break; }
 				let cp = trim(fs.readfile(pid_path) || '');
-				// The PID file appears a moment after the start
 				if (i > 4 && (!match(cp, /^[0-9]+$/) || !fs.stat(`/proc/${cp}`))) break;
 				sleep(100);
 			}
 
 			if (!ready) {
-				// One broken node in chunk prevented core startup; fall back to individual test_node so valid nodes still pass
 				cleanup();
-				for (let nid in bgen.included) {
-					if (cancelled()) { flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
-					results[nid] = test_node(nid, 'urltest', st_mod, { test_url, cancel_path, child_path });
-					done++;
-					flush_job('running', null);
+				core_start_failures++;
+				let inc_nodes = filter(map(bgen.included, (id) => node_map[id]), (x) => x != null);
+				// Isolate a single malformed node via bounded binary split instead of 80 sequential core starts
+				if (length(inc_nodes) > limits.max_fallback && entry.depth < 3 && recovery_splits < 6) {
+					recovery_splits++;
+					let mid = int(length(inc_nodes) / 2);
+					unshift(chunk_queue, { nodes: slice(inc_nodes, mid), depth: entry.depth + 1 });
+					unshift(chunk_queue, { nodes: slice(inc_nodes, 0, mid), depth: entry.depth + 1 });
+					continue;
 				}
+				if (length(inc_nodes) <= limits.max_fallback) {
+					for (let n in inc_nodes) {
+						if (cancelled()) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+						if (expired()) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results };
+						let sr = probe_single_node(n, 'urltest', single_ctx, st_mod, { test_url, cancel_path, child_path, skip_dns_check: true, extra_secrets: opts.extra_secrets });
+						if (!sr.core_start_failed) any_core_started = true;
+						record_res(n.id, sr);
+						notify('probe');
+					}
+					continue;
+				}
+				// Bounded recovery exhausted: treat remaining nodes as inconclusive infrastructure error
+				for (let n in inc_nodes)
+					record_res(n.id, { ok: false, inconclusive: true, reason: 'core_start_failed', target: n.id, node: n.name || n.id, method: 'urltest', error: 'Temporary proxy core failed to start' });
+				notify('probe');
 				continue;
 			}
 
+			any_core_started = true;
+
 			// Run parallel curls in waves of `conc` against the single warm SOCKS5 inbound
 			for (let w_off = 0; w_off < length(bgen.included); w_off += conc) {
-				if (cancelled()) { cleanup(); flush_job('cancelled', null); return { ok: false, cancelled: true, results }; }
+				if (cancelled()) { cleanup(); return { ok: false, cancelled: true, timed_out: false, done, total, results }; }
+				if (expired()) { cleanup(); return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results }; }
 				let wave = slice(bgen.included, w_off, w_off + conc);
-				let work = `/tmp/bf-burl-${PID}-${w_off}`;
+				let work = `/tmp/bf-burl-${PID}-${seq}-${w_off}`;
+				let pids_file = `${work}/pids`;
 				fs.mkdir(work, 0o700);
-				set_child({ pid_path, cfg_path, err_path, work_dir: work });
+				set_child({ pid_path, cfg_path, err_path, work_dir: work, wave_pids_path: pids_file });
 				let qwork = st_mod.shell_quote(work);
-				let lines = [];
+				let qpids = st_mod.shell_quote(pids_file);
+				let lines = [ `: > ${qpids}` ];
 				for (let nid in wave) {
 					let qf = st_mod.shell_quote(`${work}/${nid}.res`);
 					let qauth = st_mod.shell_quote(`${nid}:${pass}`);
-					push(lines, `( curl -sS --max-time 6 --socks5-hostname 127.0.0.1:${socks_port} --proxy-user ${qauth} -w '%{http_code} %{time_starttransfer}\\n' -o /dev/null -- ${q_url} > ${qf} 2>/dev/null; echo "RC=$?" >> ${qf} ) &`);
+					push(lines, `( curl -q -sS --globoff --noproxy '' --max-time 6 --socks5-hostname 127.0.0.1:${socks_port} --proxy-user ${qauth} -w '%{http_code} %{time_starttransfer}\\n' -o /dev/null -- ${q_url} > ${qf} 2>/dev/null & cp=$!; printf '%s\\t127.0.0.1:%d\\n' "$cp" ${socks_port} >> ${qpids}; wait "$cp"; echo "RC=$?" >> ${qf} ) &`);
 				}
 				push(lines, 'wait');
 				run_sh(join('\n', lines));
@@ -1238,41 +1709,137 @@ function batch_test_nodes(targets, method, st_mod, opts) {
 				if (cancelled()) {
 					run_sh(`rm -rf ${qwork}`);
 					cleanup();
-					flush_job('cancelled', null);
-					return { ok: false, cancelled: true, results };
+					return { ok: false, cancelled: true, timed_out: false, done, total, results };
 				}
 
 				for (let nid in wave) {
-					let n = node_map[nid];
+					let n = node_map[nid] || { id: nid };
 					let txt = fs.readfile(`${work}/${nid}.res`) || '';
 					let rcm = match(txt, /RC=([0-9]+)/);
 					let crc = rcm ? +rcm[1] : 28;
-					let pm = match(txt, /^([0-9]{3})[ \t]+([0-9.]+)/);
-					let code = pm ? +pm[1] : 0;
-					let rtt = pm ? int((+pm[2]) * 1000) : null;
-					let ok = (crc == 0 && code >= 200 && code < 400);
-					results[nid] = {
-						ok,
-						target: nid,
-						node: n?.name || nid,
-						method: 'urltest',
-						core: cname,
-						http_code: code || null,
-						rtt_ms: ok ? (rtt < 1 ? 1 : rtt) : null,
-						error: ok ? null : (code ? `HTTP ${code}` : 'Timeout')
-					};
-					done++;
+					record_res(nid, parse_urltest_output(txt, crc, n, cname));
 				}
 				run_sh(`rm -rf ${qwork}`);
-				flush_job('running', null);
+				notify('probe');
 			}
 
 			cleanup();
 		}
 	}
 
-	flush_job('done', null);
-	return { ok: true, done, total, results };
+	let total_attempted_cores = length(by_core.xray) + length(by_core['sing-box']);
+	if (for_sub && total_attempted_cores > 0 && !any_core_started && core_start_failures > 0) {
+		return {
+			ok: false,
+			cancelled: false,
+			timed_out: false,
+			infra_error: true,
+			error: 'Temporary proxy core failed to start for liveness checks.',
+			done,
+			total,
+			results
+		};
+	}
+
+	return { ok: true, cancelled: false, timed_out: false, infra_error: false, done, total, results };
+}
+
+// Fast batched multi-node latency tester for saved nodes & kernel interfaces:
+// preserves the batch_test job_path streaming contract used by LuCI Nodes view.
+function batch_test_nodes(targets, method, st_mod, opts) {
+	opts ??= {};
+	let m = (method in [ 'urltest', 'tcp', 'icmp' ]) ? method : 'urltest';
+	let test_url = opts.test_url || DEFAULT_TEST_URL;
+	let job_path = opts.job_path || null;
+	let cancel_path = opts.cancel_path || null;
+	let child_path = opts.child_path || null;
+	let job_id = opts.job_id || null;
+	let started = opts.started || time();
+
+	let cfg = st_mod.load_config();
+	let listen = st_mod.dns.detect().direct_dns || { host: '127.0.0.1', port: 53 };
+	let caps = st_mod.core.detect_cores();
+	let node_map = {};
+	for (let n in (cfg.nodes || []))
+		node_map[n.id] = n;
+
+	let target_list = [];
+	let seen_t = {};
+	for (let t in (targets || [])) {
+		if (type(t) == 'string' && t != '' && !seen_t[t]) {
+			seen_t[t] = true;
+			push(target_list, t);
+		}
+	}
+
+	let results = {};
+	let pre_done = 0;
+	let total = length(target_list);
+	let cancelled = () => (cancel_path != null && fs.stat(cancel_path) != null);
+	let flush_job = (status, err, extra_done) => {
+		if (!job_path) return;
+		write_job_state(job_path, {
+			id: job_id,
+			kind: 'batch_test',
+			method: m,
+			status,
+			started,
+			finished: (status == 'running') ? null : time(),
+			done: pre_done + (extra_done || 0),
+			total,
+			results,
+			error: err || null
+		});
+	};
+
+	flush_job('running', null, 0);
+
+	// 1. Handle kernel interfaces (iface:*) and missing targets directly
+	let node_targets = [];
+	for (let t in target_list) {
+		if (cancelled()) { flush_job('cancelled', null, 0); return { ok: false, cancelled: true, results }; }
+		if (st_mod.core.parse_iface_dest(t)) {
+			results[t] = test_node(t, m, st_mod, { test_url, cfg, listen, caps });
+			pre_done++;
+			flush_job('running', null, 0);
+		}
+		else if (node_map[t]) {
+			push(node_targets, node_map[t]);
+		}
+		else {
+			results[t] = { ok: false, target: t, method: m, error: 'node not found' };
+			pre_done++;
+		}
+	}
+	flush_job('running', null, 0);
+
+	let bres = batch_probe_nodes(node_targets, m, st_mod, {
+		test_url,
+		cfg,
+		node_map,
+		caps,
+		listen,
+		cancel_path,
+		child_path,
+		on_progress: (info) => {
+			for (let k, v in (info.results || {}))
+				results[k] = v;
+			flush_job('running', null, length(keys(info.results || {})));
+		}
+	});
+	for (let k, v in (bres.results || {}))
+		results[k] = v;
+
+	if (bres.cancelled || cancelled()) {
+		flush_job('cancelled', null, bres.done || 0);
+		return { ok: false, cancelled: true, results };
+	}
+	if (!bres.ok) {
+		flush_job('failed', bres.error || 'Batch test failed', bres.done || 0);
+		return { ok: false, done: pre_done + (bres.done || 0), total, results, error: bres.error };
+	}
+	flush_job('done', null, bres.done || 0);
+	return { ok: true, done: pre_done + (bres.done || 0), total, results };
 }
 
 function test_balancer(bal_id, method, st_mod, opts) {
@@ -1320,8 +1887,10 @@ function test_balancer(bal_id, method, st_mod, opts) {
 
 if (global.BREAKFREE_PROBE_LIB || length(ARGV) == 0) {
 	return {
+		DEFAULT_TEST_URL,
 		parse_cloudflare, parse_maxmind, parse_google_yt, summarize_regions,
-		build_geo_curl_script, with_ephemeral_socks, probe_egress, test_node, batch_test_nodes, test_balancer
+		build_geo_curl_script, with_ephemeral_socks, probe_egress,
+		resolve_hosts_batch, probe_single_node, test_node, batch_probe_nodes, batch_test_nodes, test_balancer
 	};
 }
 
@@ -1364,15 +1933,53 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 		}
 		else if (kind == 'update_subscription') {
 			let sub = load('subscribe');
-			let res = sub.update_subscription(params.id || '', { apply: params.apply !== false, cancel_path, child_path });
-			// A cancel that came after the download is too late: the new nodes are saved
-			let is_canc = !res?.ok && fs.stat(cancel_path) != null;
+			let on_progress = (info) => {
+				write_job_state(job_path, {
+					id: job_id,
+					kind,
+					status: 'running',
+					phase: info?.phase || null,
+					method: info?.method || null,
+					done: +(info?.done || 0),
+					total: +(info?.total || 0),
+					passed: +(info?.passed || 0),
+					failed: +(info?.failed || 0),
+					skipped: +(info?.skipped || 0),
+					cancellable: info?.cancellable !== false,
+					started,
+					finished: null,
+					result: null,
+					error: null
+				});
+			};
+			let res = sub.update_subscription(params.id || '', { apply: params.apply !== false, cancel_path, child_path, on_progress });
+			// A cancel that came after the commit boundary is too late: the new nodes are saved
+			let is_canc = (res?.cancelled === true) || (!res?.ok && fs.stat(cancel_path) != null);
 			write_job_state(job_path, { id: job_id, kind, status: is_canc ? 'cancelled' : (res?.ok ? 'done' : 'failed'), started, finished: time(), result: is_canc ? null : res, error: is_canc ? null : (res?.ok ? null : (res?.error || 'update failed')) });
 		}
 		else if (kind == 'preview_subscription') {
 			let sub = load('subscribe');
-			let res = sub.preview_subscription(params.id || '', params.draft || {}, { force_fetch: params.force_fetch === true, cancel_path, child_path });
-			let is_canc = fs.stat(cancel_path) != null;
+			let on_progress = (info) => {
+				write_job_state(job_path, {
+					id: job_id,
+					kind,
+					status: 'running',
+					phase: info?.phase || null,
+					method: info?.method || null,
+					done: +(info?.done || 0),
+					total: +(info?.total || 0),
+					passed: +(info?.passed || 0),
+					failed: +(info?.failed || 0),
+					skipped: +(info?.skipped || 0),
+					cancellable: true,
+					started,
+					finished: null,
+					result: null,
+					error: null
+				});
+			};
+			let res = sub.preview_subscription(params.id || '', params.draft || {}, { force_fetch: params.force_fetch === true, cancel_path, child_path, on_progress });
+			let is_canc = (res?.cancelled === true) || fs.stat(cancel_path) != null;
 			write_job_state(job_path, { id: job_id, kind, status: is_canc ? 'cancelled' : (res?.ok ? 'done' : 'failed'), started, finished: time(), result: is_canc ? null : res, error: is_canc ? null : (res?.ok ? null : (res?.error || 'preview failed')) });
 		}
 		else if (kind == 'probe_node') {

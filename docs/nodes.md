@@ -18,6 +18,14 @@ Click the star beside a node and **Apply**. Rules using **Profile default** now 
 
 ## If some subscription servers are missing
 
-Open **Nodes > Subscriptions**. Beside the subscription, choose **⋯ > Edit**, then **Filters & preview > Preview**. Check name and protocol filters. Save, then click **Update**.
+Open **Nodes > Subscriptions**. Beside the subscription, choose **⋯ > Edit**, then **Filters & preview > Preview**. Check name, protocol, and **Node availability** filters. Save, then click **Update**.
+
+**Node availability** is off by default. Unlike **Test all** (a one-time check in the **Nodes** tab), it runs automatically during preview and every manual or scheduled subscription update:
+
+- **URLTest** checks each tunnel and credentials; works with every protocol, including UDP-only protocols such as Hysteria2, TUIC, and WireGuard.
+- **TCP ping** checks whether the TCP port answers; UDP-only nodes are kept without a check.
+- **ICMP ping** sends echo requests; some working VPN servers block ICMP.
+
+If all checks fail during an update (for example during a brief outage) or filtering would leave an active dynamic subscription balancer empty, breakfree keeps the previous working nodes. Nodes pinned directly by a profile, rule, device, server, or static balancer stay available even if a check fails; dynamic subscription balancers skip failed nodes and pick healthy ones.
 
 To download the subscription through a server, choose it under **Download route**. Check whether direct fallback is allowed. Enable **Device identification (HWID)** only if your provider requires it.

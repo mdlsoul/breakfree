@@ -133,7 +133,7 @@ function cached_sub_nodes(id, comp, spec) {
 	let list = (type(raw) == 'array')
 		? map(filter(raw, (n) => type(n) == 'object' && n.id), (node) => ({ node, verdict: comp.test(node) }))
 		: null;
-	hit = { stamp, list, total: list ? length(raw) : 0 };
+	hit = { stamp, list, total: list ? length(raw) : 0, fp: list ? subfilter_mod.cache_fingerprint(raw) : '' };
 	_sub_cache[id] = hit;
 	return hit;
 }
@@ -205,13 +205,16 @@ function load_config(config_dir) {
 		}
 		let sub_exists = {};
 		let sub_nodes_map = {};
+		let all_nodes_for_refs = {};
 		// Include explicit UCI nodes belonging to a subscription first (they bypass sub filters)
 		for (let n in nodes) {
+			all_nodes_for_refs[n.id] = n;
 			if (n.subscription && n.subscription != '') {
 				sub_nodes_map[n.subscription] ??= [];
 				push(sub_nodes_map[n.subscription], n);
 			}
 		}
+		let sub_prepped = [];
 		for (let sub in subscriptions) {
 			if (!match_mod.is_section(sub.id)) continue;
 			sub_exists[sub.id] = true;
@@ -229,6 +232,8 @@ function load_config(config_dir) {
 				if (sm.http_code != null) sub._http_code = +(sm.http_code || 0);
 				if (sm.hwid_state) sub._hwid_state = sm.hwid_state;
 				if (sm.via) sub._via = sm.via;
+				if (type(sm.liveness) == 'object') sub._liveness = sm.liveness;
+				if (type(sm.liveness_last_attempt) == 'object') sub._liveness_last_attempt = sm.liveness_last_attempt;
 			}
 			let spec = {
 				name_match: sub.name_match,
@@ -240,8 +245,36 @@ function load_config(config_dir) {
 				filter_info_nodes: sub.filter_info_nodes
 			};
 			let comp = subfilter_mod.compile(spec);
+			let lv_cfg = subfilter_mod.normalize_liveness_method(sub.liveness_method);
 			let cached = cached_sub_nodes(sub.id, comp, spec);
-			let st_counts = { total: 0, shown: 0, filtered: 0, info_hidden: 0, filter_error: comp.ok ? null : comp.error };
+			if (cached.list) {
+				for (let item in cached.list) {
+					if (!all_nodes_for_refs[item.node.id])
+						all_nodes_for_refs[item.node.id] = { ...item.node, _from_sub_cache: true };
+				}
+			}
+			if (sub._liveness && sub._liveness.cache_fp && cached.fp && sub._liveness.cache_fp != cached.fp)
+				sub._liveness_fp_mismatch = true;
+			push(sub_prepped, { sub, comp, lv_cfg, cached });
+		}
+
+		let explicit_refs = subfilter_mod.collect_explicit_refs(
+			{ profiles, rules, acls, servers, balancers, subscriptions },
+			all_nodes_for_refs
+		);
+
+		for (let entry in sub_prepped) {
+			let sub = entry.sub;
+			let comp = entry.comp;
+			let lv_cfg = entry.lv_cfg;
+			let cached = entry.cached;
+			let lv_method = lv_cfg.ok ? lv_cfg.method : 'off';
+			let f_err = comp.ok ? (lv_cfg.ok ? null : lv_cfg.error) : comp.error;
+			let st_counts = {
+				total: 0, shown: 0, filtered: 0, info_hidden: 0,
+				liveness_hidden: 0, liveness_protected: 0, liveness_method: lv_method,
+				filter_error: f_err
+			};
 			if (cached.list) {
 				st_counts.total = cached.total;
 				for (let item in cached.list) {
@@ -250,15 +283,19 @@ function load_config(config_dir) {
 						st_counts.shown++;
 						continue;
 					}
-					let tr = item.verdict;
-					if (!tr.keep) {
-						if (tr.reason == 'info') st_counts.info_hidden++;
+					let vis = subfilter_mod.node_visibility(cn, comp, lv_method, explicit_refs, item.verdict);
+					if (!vis.visible) {
+						if (vis.reason == 'info') st_counts.info_hidden++;
+						else if (vis.reason == 'liveness_failed' || vis.reason == 'liveness_unsupported') st_counts.liveness_hidden++;
 						else st_counts.filtered++;
 						continue;
 					}
+					if (vis.protected_ref)
+						st_counts.liveness_protected++;
 					st_counts.shown++;
 					node_by_id[cn.id] = true;
 					let merged = { ...cn, subscription: sub.id, enabled: cn.enabled ?? '1', _from_sub_cache: true };
+					if (vis.protected_ref) merged._liveness_protected = true;
 					push(nodes, merged);
 					push(sub_nodes_map[sub.id], merged);
 				}
@@ -311,6 +348,7 @@ function load_config(config_dir) {
 				}
 				for (let n in (sub_nodes_map[sid] || [])) {
 					if (n.enabled != '1') continue;
+					if (n._liveness_protected) continue;
 					if (!bcomp.test(n).keep) continue;
 					matched++;
 					if (seen[n.id]) continue;
@@ -1102,6 +1140,12 @@ function live(opts) {
 					shown: +(fs_st.shown || 0),
 					filtered: +(fs_st.filtered || 0),
 					info_hidden: +(fs_st.info_hidden || 0),
+					liveness_method: fs_st.liveness_method || 'off',
+					liveness_hidden: +(fs_st.liveness_hidden || 0),
+					liveness_protected: +(fs_st.liveness_protected || 0),
+					liveness: s._liveness_fp_mismatch ? null : (s._liveness || null),
+					liveness_last_attempt: s._liveness_last_attempt || null,
+					liveness_fp_mismatch: !!s._liveness_fp_mismatch,
 					filter_error: fs_st.filter_error || null
 				};
 			}

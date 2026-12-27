@@ -287,6 +287,14 @@ assert_eval "Nodes: Add subscription modal shows core fields and collapsible adv
 	if (!m) return "sub_modal_missing";
 	const uaVisible = Array.from(m.querySelectorAll("select")).some((s) => !s.closest("details") && Array.from(s.options).some((o) => o.value === "auto"));
 	const detCount = m.querySelectorAll("details").length;
+	const lvSel = Array.from(m.querySelectorAll("select")).find((s) => Array.from(s.options).some((o) => o.value === "urltest"));
+	if (!lvSel || lvSel.value !== "off") return "bad_liveness_default:" + (lvSel ? lvSel.value : "missing");
+	const helps = lvSel.closest(".bf-field") ? lvSel.closest(".bf-field").querySelectorAll(".bf-help") : [];
+	if (helps.length < 2 || !helps[1].hidden) return "bad_liveness_help_off";
+	const offHint = helps[0].textContent;
+	lvSel.value = "tcp";
+	lvSel.dispatchEvent(new Event("change", { bubbles: true }));
+	if (helps[1].hidden || helps[0].textContent === offHint) return "liveness_hint_did_not_update";
 	return (uaVisible && detCount >= 3) ? "OK" : ("bad_sub_modal:ua=" + uaVisible + ",det=" + detCount);
 })()
 '

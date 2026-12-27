@@ -282,7 +282,7 @@ ensure_cron() {
 
 	local want_subs=""
 	if uci -q show breakfree 2>/dev/null | grep -q "=subscription"; then
-		want_subs="17 * * * * flock /var/lock/breakfree-sub.lock ucode ${LIB}/subscribe.uc update-due --apply >/dev/null 2>&1 # breakfree-subs"
+		want_subs="17 * * * * flock -n /var/lock/breakfree-sub.lock ucode ${LIB}/subscribe.uc update-due --apply >/dev/null 2>&1 # breakfree-subs"
 	fi
 	sync_cron_entry '# breakfree-subs' "$want_subs"
 

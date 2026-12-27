@@ -5725,3 +5725,108 @@ msgstr "Не удалось установить ucode-mod-socket."
 
 msgid "Required for remote syslog forwarding. Installed from the official OpenWrt repository (OpenWrt 24.10 or newer)."
 msgstr "Нужен для отправки журналов на удалённый Syslog. Устанавливается из официального репозитория OpenWrt (OpenWrt 24.10 или новее)."
+
+msgid "Node availability"
+msgstr "Доступность нод"
+
+msgid "Keep all nodes that match the filters."
+msgstr "Оставлять все ноды, подходящие под фильтры."
+
+msgid "Open a test page through each node. Checks the tunnel and credentials. Takes longer."
+msgstr "Открывать тестовую страницу через каждую ноду. Проверяет туннель и данные подключения. Занимает больше времени."
+
+msgid "Check whether the TCP port answers. UDP-only nodes are kept without a check. Contacts server endpoints directly."
+msgstr "Проверять доступность TCP-порта. Ноды, работающие только по UDP, остаются без проверки. Роутер обращается к серверам напрямую."
+
+msgid "Check whether the server answers ping. Some working servers block ICMP. Contacts server endpoints directly."
+msgstr "Проверять, отвечает ли сервер на ping. Некоторые работающие серверы блокируют ICMP. Роутер обращается к серверам напрямую."
+
+msgid "Checks run during preview and updates. If all checks fail, the previous nodes are kept."
+msgstr "Проверка выполняется при предпросмотре и обновлении. Если все проверки завершатся ошибкой, прежние ноды сохранятся."
+
+msgid "%s · Not checked yet"
+msgstr "%s · Ещё не проверялась"
+
+msgid "%d of %d passed"
+msgstr "прошли %d из %d"
+
+msgid "0 testable"
+msgstr "нет проверяемых"
+
+msgid "0 matching nodes"
+msgstr "нет подходящих нод"
+
+msgid "%d unsupported"
+msgstr "не поддерживаются: %d"
+
+msgid "%d skipped (UDP-only)"
+msgstr "пропущено (UDP): %d"
+
+msgid "%d blocked by DNS"
+msgstr "заблокировано DNS: %d"
+
+msgid "%d kept (in use)"
+msgstr "сохранено (используются): %d"
+
+msgid "Working..."
+msgstr "Выполняется..."
+
+msgid "Downloading subscription..."
+msgstr "Загрузка подписки..."
+
+msgid "Parsing subscription..."
+msgstr "Разбор подписки..."
+
+msgid "Resolving hosts (%d of %d)..."
+msgstr "Определение адресов (%d из %d)..."
+
+msgid "Resolving hosts..."
+msgstr "Определение адресов..."
+
+msgid "Checking availability (%d of %d, %s)..."
+msgstr "Проверка доступности (%d из %d, %s)..."
+
+msgid "Checking availability (%s)..."
+msgstr "Проверка доступности (%s)..."
+
+msgid "Retrying failed nodes (%d of %d)..."
+msgstr "Повторная проверка (%d из %d)..."
+
+msgid "Retrying failed nodes..."
+msgstr "Повторная проверка..."
+
+msgid "%s: cancelling..."
+msgstr "%s: отмена..."
+
+msgid "%s: %d of %d passed."
+msgstr "%s: прошли %d из %d."
+
+msgid "%s: update cancelled."
+msgstr "%s: обновление отменено."
+
+msgid "unreachable"
+msgstr "недоступна"
+
+msgid "unsupported engine"
+msgstr "движок не поддерживается"
+
+msgid "Click Preview to check availability"
+msgstr "Нажмите «Предпросмотр», чтобы проверить доступность"
+
+msgid "%d not checked"
+msgstr "не проверено: %d"
+
+msgid "UDP-only"
+msgstr "только UDP"
+
+msgid "DNS policy"
+msgstr "правило DNS"
+
+msgid "not checked"
+msgstr "не проверена"
+
+msgid "Preview cancelled."
+msgstr "Предпросмотр отменён."
+
+msgid "Failed last availability check (kept because it is in use)"
+msgstr "Не прошла последнюю проверку доступности (сохранена, так как используется)"
