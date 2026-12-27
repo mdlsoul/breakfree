@@ -1716,10 +1716,6 @@ msgid "No healthy members · Traffic blocked"
 msgstr "Нет исправных нод · Трафик заблокирован"
 
 #: htdocs/luci-static/resources/view/breakfree/nodes.js
-msgid "No members"
-msgstr "Нет нод"
-
-#: htdocs/luci-static/resources/view/breakfree/nodes.js
 msgid "Test health"
 msgstr "Проверить доступность"
 
@@ -5103,6 +5099,9 @@ msgstr "Ещё %d"
 
 msgid "Show less"
 msgstr "Свернуть"
+
+msgid "Active node"
+msgstr "Активная нода"
 
 msgid "Updates"
 msgstr "Обновления"

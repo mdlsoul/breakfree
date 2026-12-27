@@ -977,6 +977,67 @@ function pill(label, tone) {
 	}, [ text(label) ]);
 }
 
+// "N more" / "Show less" button under a list that is cut to its first lines.
+// onToggle draws the list again: the keyboard focus moves to the new button at the same place.
+function renderMoreButton(expanded, hidden, onToggle) {
+	return E('button', {
+		'type': 'button',
+		'class': 'bf-cell-link bf-bal-more',
+		'aria-expanded': expanded ? 'true' : 'false',
+		'click': (ev) => {
+			const root = ev.currentTarget.closest('.bf');
+			const buttons = () => Array.from(root?.querySelectorAll('.bf-bal-more') || []);
+			const idx = buttons().indexOf(ev.currentTarget);
+			onToggle();
+			// Without a scroll: a long list would jump to its end
+			buttons()[idx]?.focus({ preventScroll: true });
+		}
+	}, [
+		E('span', { 'class': 'bf-bal-arrow', 'aria-hidden': 'true' }, [ text(expanded ? '▾' : '▸') ]),
+		text(expanded ? _('Show less') : _('%d more').format(hidden))
+	]);
+}
+
+// Nodes of a balancer, one per line, with the results of its last test (res).
+// opts: { label(member), res, strategy, expanded, onToggle }
+function renderBalancerMembers(members, opts) {
+	if (!members.length)
+		return E('div', { 'class': 'bf-bal-members' }, [
+			E('div', { 'class': 'bf-bal-member' }, [ dot(_('No matching nodes, traffic blocked'), 'bad') ])
+		]);
+
+	const { res, expanded } = opts;
+	const results = {};
+	for (const mr of (res?.members || []))
+		results[mr.target || mr.id] = mr;
+	// Load balance uses all healthy nodes, so none of them is the active one
+	const active = (res?.healthy > 0 && (res.strategy || opts.strategy) !== 'load_balance')
+		? (res.active_member?.target || null) : null;
+
+	// The active node stays visible in the short list
+	const short = members.filter((m, i) => i < 3 || m === active);
+	const rows = (expanded ? members : short).map((m) => {
+		const mr = results[m];
+		let badge = null;
+		if (mr?.ok) {
+			const ms = mr.rtt_ms;
+			const cls = (ms == null || ms < 150) ? 'bf-ms-ok' : (ms < 350 ? 'bf-ms-warn' : 'bf-ms-bad');
+			badge = E('span', { 'class': 'bf-bal-member-ms ' + cls }, [ text(ms != null ? _('%d ms').format(ms) : _('Healthy')) ]);
+		}
+		else if (mr) {
+			badge = E('span', { 'class': 'bf-bal-member-err bf-ms-bad' }, [ text(mr.error ? _(mr.error) : _('Failed')) ]);
+		}
+		return E('div', { 'class': 'bf-bal-member' + (m === active ? ' bf-bal-member-active' : '') }, [
+			E('span', { 'class': 'bf-bal-member-name' }, [ text(opts.label(m)) ]),
+			badge,
+			m === active ? pill(_('Active node'), 'ok') : null
+		].filter(Boolean));
+	});
+	if (members.length > short.length)
+		rows.push(renderMoreButton(expanded, members.length - short.length, opts.onToggle));
+	return E('div', { 'class': 'bf-bal-members' }, rows);
+}
+
 function svgIcon(kind) {
 	const NS = 'http://www.w3.org/2000/svg';
 	const svg = document.createElementNS(NS, 'svg');
@@ -2739,7 +2800,7 @@ return baseclass.extend({
 	callSystemInterfaces, callUpdateRuleList, callInspectRuleList, callTestNode, callTestBalancer,
 	commitUci, stageUci, revertUci, createPendingBar, createRollbackBar, waitActionDone, describeApplyResult, allNodes, setNodeLatency, setNodeLatencies, pollVisible, getNodeLatency, formatProfileName,
 	BALANCER_STRATEGY_LABELS, formatDestinationLabel, formatNodeSpec, formatNodeProtocolParts, buildDestinationSelect,
-	loadCss, text, dot, pill, svgIcon, help, section, card, kv, table, feedback, link, killSwitchDocsUrl, uninstallDocsUrl, feedDocsUrl,
+	loadCss, text, dot, pill, renderMoreButton, renderBalancerMembers, svgIcon, help, section, card, kv, table, feedback, link, killSwitchDocsUrl, uninstallDocsUrl, feedDocsUrl,
 	copyText, countryName, countryFlag, fmtCountryWithFlag, coreDisplayName, fmtShort, fmtRelative, fmtBytes, fmtRate, fmtCount, fmtExactCount, countTitle, fmtUptime, formatSubUserinfo, formatSubLivenessMethod, buildSubFilterPayload, formatSubLivenessSummary, formatSubJobProgress,
 	computeUsedNodes, computeHealth, warningText, filterOverviewWarnings, renderRegionStack, renderRegionPanel,
 	renderGeoviewLookup, buildJsonConfigSection, openDnsSetupModal, openDnsRollbackModal

@@ -544,6 +544,10 @@
 	grid-template-columns: minmax(0, 1fr) auto;
 }
 
+.bf .bf-item.bf-item-top {
+	align-items: start;
+}
+
 .bf .bf-item.bf-item-disabled {
 	opacity: .62;
 }
@@ -857,8 +861,23 @@
 	vertical-align: top;
 }
 
+.bf .bf-used-table .bf-col-node {
+	min-width: 170px;
+}
+
 .bf .bf-used-table .bf-col-act {
 	width: auto;
+}
+
+/* Two buttons side by side do not fit here: put them one under the other */
+@media (min-width: 800px) and (max-width: 900px) {
+	.bf .bf-used-table :is(th, td) {
+		padding-inline: 7px;
+	}
+
+	.bf .bf-used-table .bf-item-actions {
+		flex-wrap: wrap;
+	}
 }
 
 .bf .bf-used-table .bf-col-rules {
@@ -886,15 +905,55 @@
 
 .bf .bf-bal-member {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: baseline;
-	gap: 8px;
+	gap: 2px 8px;
 	font-size: 0.88em;
 	line-height: 1.35;
 	color: var(--bf-muted);
 }
 
 .bf .bf-bal-member-name {
+	min-width: 0;
+	overflow-wrap: anywhere;
 	color: var(--bf-title);
+}
+
+.bf .bf-bal-member-ms {
+	flex: none;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+/* A long error wraps between words, not inside them */
+.bf .bf-bal-member-err {
+	min-width: 0;
+	overflow-wrap: break-word;
+}
+
+/* Node picked by the last test: green mark on the line at the left */
+.bf .bf-bal-member-active {
+	position: relative;
+}
+
+.bf .bf-bal-member-active::before {
+	content: "";
+	position: absolute;
+	left: -12px;
+	top: 0;
+	bottom: 0;
+	width: 3px;
+	border-radius: 2px;
+	background: var(--bf-ok);
+}
+
+.bf .bf-bal-member-active .bf-bal-member-name {
+	font-weight: 600;
+}
+
+.bf .bf-bal-member-active .bf-pill {
+	flex: none;
+	padding-block: 0;
 }
 
 .bf .bf-cell-center {
@@ -1662,6 +1721,14 @@
 		padding-top: 2px;
 	}
 
+	.bf .bf-item-mid:empty {
+		display: none;
+	}
+
+	.bf .bf-item-mid:empty + .bf-item-actions {
+		grid-row: 2;
+	}
+
 	.bf .bf-item.bf-item-no-check .bf-item-mid,
 	.bf .bf-item.bf-item-no-check .bf-item-actions {
 		padding-inline-start: 0;
@@ -1768,6 +1835,7 @@
 	.bf .bf-nodes-table .bf-col-node {
 		grid-column: 2;
 		grid-row: 1;
+		min-width: 0;
 	}
 
 	.bf .bf-nodes-table .bf-col-proto,

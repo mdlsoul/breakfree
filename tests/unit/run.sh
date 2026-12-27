@@ -132,6 +132,12 @@ if [ -f "$ROOT/tests/unit/test_sub_ui.js" ]; then
 	fi
 fi
 
+if node "$ROOT/tests/unit/test_balancer_ui.js"; then
+	ok "common.js balancer node list: short list, results, active node"
+else
+	fail "test_balancer_ui.js failed"
+fi
+
 if sh "$ROOT/tests/unit/test_tproxy_stats.sh"; then
 	ok "tproxy.sh resets the traffic totals only for a new core"
 else
