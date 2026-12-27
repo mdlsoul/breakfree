@@ -283,28 +283,19 @@ function load_config(config_dir) {
 						st_counts.shown++;
 						continue;
 					}
-					let tr = item.verdict;
-					if (!tr.keep) {
-						if (tr.reason == 'info') st_counts.info_hidden++;
+					let vis = subfilter_mod.node_visibility(cn, comp, lv_method, explicit_refs, item.verdict);
+					if (!vis.visible) {
+						if (vis.reason == 'info') st_counts.info_hidden++;
+						else if (vis.reason == 'liveness_failed' || vis.reason == 'liveness_unsupported') st_counts.liveness_hidden++;
 						else st_counts.filtered++;
 						continue;
 					}
-					let lv = subfilter_mod.liveness_verdict(cn, lv_method);
-					let protected_ref = false;
-					if (!lv.keep) {
-						if (explicit_refs[cn.id]) {
-							protected_ref = true;
-							st_counts.liveness_protected++;
-						}
-						else {
-							st_counts.liveness_hidden++;
-							continue;
-						}
-					}
+					if (vis.protected_ref)
+						st_counts.liveness_protected++;
 					st_counts.shown++;
 					node_by_id[cn.id] = true;
 					let merged = { ...cn, subscription: sub.id, enabled: cn.enabled ?? '1', _from_sub_cache: true };
-					if (protected_ref) merged._liveness_protected = true;
+					if (vis.protected_ref) merged._liveness_protected = true;
 					push(nodes, merged);
 					push(sub_nodes_map[sub.id], merged);
 				}

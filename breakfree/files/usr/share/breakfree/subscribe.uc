@@ -1765,8 +1765,7 @@ function build_other_sub_nodes(raw_cfg, exclude_sub_id, uci_node_ids) {
 			if (type(cn) != 'object' || !cn.id || uci_node_ids[cn.id]) continue;
 			let merged = { ...cn, subscription: s.id, enabled: cn.enabled ?? '1', _from_sub_cache: true };
 			all_by_id[cn.id] = merged;
-			if (!comp.ok || !comp.test(cn).keep) continue;
-			if (!subfilter_mod.liveness_verdict(cn, lv_m).keep) continue;
+			if (!subfilter_mod.node_visibility(merged, comp, lv_m, null).dyn_eligible) continue;
 			push(by_sub[s.id], merged);
 		}
 	}
@@ -1868,7 +1867,7 @@ function update_subscription(sub_id, opts) {
 
 	let cache_path = `${SUBS_DIR}/${sub_id}.json`;
 	let start_sig = sub_config_sig(sub);
-	let start_cache_stamp = st_mod.files_stamp([ cache_path ]);
+	let start_cache_raw = fs.readfile(cache_path);
 
 	emit_progress({ phase: 'fetch', method: liveness_method, cancellable: true });
 
@@ -2103,12 +2102,10 @@ function update_subscription(sub_id, opts) {
 		}
 
 		let candidates = [];
-		let cand_map = {};
 		for (let rec in next_cache) {
 			if (rec.enabled == '0' || user_override_ids[rec.id]) continue;
 			if (!fcomp.test(rec).keep) continue;
 			push(candidates, rec);
-			cand_map[rec.id] = rec;
 		}
 
 		let cand_n = length(candidates);
@@ -2244,7 +2241,9 @@ function update_subscription(sub_id, opts) {
 				}
 				else if (cls == 'inconclusive') {
 					inconclusive++;
-					delete rec._liveness;
+					// Preserve prior matching _liveness verdict (if any) so a transient local DNS/check
+					// error neither hides live nodes nor resurrects previously failed ones.
+					if (rec._liveness && explicit_refs[rec.id]) retained_references++;
 				}
 				else if (cls == 'unsupported_core') {
 					unsupported_core++;
@@ -2269,6 +2268,7 @@ function update_subscription(sub_id, opts) {
 				unsupported_core,
 				skipped,
 				dns_policy,
+				inconclusive,
 				retained_references
 			};
 
@@ -2308,8 +2308,8 @@ function update_subscription(sub_id, opts) {
 					let out = [ ...uci_sub_overrides ];
 					for (let cn in (arr || [])) {
 						if (type(cn) != 'object' || !cn.id || user_override_ids[cn.id]) continue;
-						if (cn.enabled == '0' || !fcomp.test(cn).keep) continue;
-						if (apply_lv && !subfilter_mod.liveness_verdict(cn, liveness_method).keep) continue;
+						let vis = subfilter_mod.node_visibility(cn, fcomp, apply_lv ? liveness_method : 'off', null);
+						if (!vis.dyn_eligible) continue;
 						push(out, { ...cn, subscription: sub_id, enabled: cn.enabled ?? '1' });
 					}
 					return out;
@@ -2338,10 +2338,9 @@ function update_subscription(sub_id, opts) {
 		let m = {};
 		for (let cn in (arr || [])) {
 			if (type(cn) != 'object' || !cn.id || user_override_ids[cn.id]) continue;
-			if (fcomp.ok && !fcomp.test(cn).keep) continue;
-			let lv = subfilter_mod.liveness_verdict(cn, liveness_method);
-			if (!lv.keep && !explicit_refs[cn.id]) continue;
-			m[cn.id] = (!lv.keep && explicit_refs[cn.id]) ? 'protected' : 'visible';
+			let vis = subfilter_mod.node_visibility(cn, fcomp, liveness_method, explicit_refs);
+			if (!vis.visible) continue;
+			m[cn.id] = vis.protected_ref ? 'protected' : 'visible';
 		}
 		return m;
 	};
@@ -2386,8 +2385,8 @@ function update_subscription(sub_id, opts) {
 		// Reject stale commit if subscription config or cache changed concurrently while probing
 		let fresh_cur = uci.cursor();
 		let fresh_sub = fresh_cur.get_all('breakfree', sub_id);
-		let fresh_stamp = st_mod.files_stamp([ cache_path ]);
-		if (!fresh_sub || fresh_sub['.type'] != 'subscription' || sub_config_sig(fresh_sub) != start_sig || fresh_stamp != start_cache_stamp) {
+		let fresh_cache_raw = fs.readfile(cache_path);
+		if (!fresh_sub || fresh_sub['.type'] != 'subscription' || sub_config_sig(fresh_sub) != start_sig || fresh_cache_raw != start_cache_raw) {
 			release_subs_lock();
 			return { ok: false, stale: true, error: 'Subscription changed during update; please retry.' };
 		}
@@ -2882,7 +2881,9 @@ function preview_filter(token, sub_id, filters) {
 		let cached = st_mod.read_json(`${SUBS_DIR}/${sub_id}.json`);
 		if (type(cached) == 'array') {
 			let sm = read_sub_meta(sub_id);
-			let saved_lv = (type(sm.liveness) == 'object' && sm.liveness != null && sm.liveness.method) ? sm.liveness.method : 'off';
+			let lv_meta = (type(sm.liveness) == 'object' && sm.liveness != null) ? sm.liveness : null;
+			let fp_ok = !!(lv_meta && (!lv_meta.cache_fp || lv_meta.cache_fp == subfilter_mod.cache_fingerprint(cached)));
+			let saved_lv = (fp_ok && lv_meta.method) ? lv_meta.method : 'off';
 			snap_lv_method = saved_lv;
 			let saved_sub = uci.cursor().get_all('breakfree', sub_id) || {};
 			let saved_comp = subfilter_mod.compile({

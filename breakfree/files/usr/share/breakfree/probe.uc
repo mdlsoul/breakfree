@@ -845,13 +845,13 @@ function resolve_hosts_batch(raw_hosts, listen, want_v6, st_mod, opts) {
 		let low = lc(h);
 		if (seen[low]) continue;
 		seen[low] = true;
-		if (st_mod.match.is_ip_or_cidr(h)) {
-			let is_v6 = (index(h, ':') >= 0);
+		if (st_mod.match.is_ip_or_cidr(low)) {
+			let is_v6 = (index(low, ':') >= 0);
 			results[low] = {
 				status: 'literal',
-				addresses: [ h ],
-				v4: is_v6 ? [] : [ h ],
-				v6: is_v6 ? [ h ] : [],
+				addresses: [ low ],
+				v4: is_v6 ? [] : [ low ],
+				v6: is_v6 ? [ low ] : [],
 				blocked: false,
 				fake: false
 			};
@@ -958,6 +958,30 @@ function ping_cmd_for_ip(ip, st_mod) {
 	return `ping -c 1 -W 2 ${qip} 2>&1`;
 }
 
+function parse_urltest_output(txt, exit_code, node, core_name) {
+	let target = node?.id || '';
+	let code = 0;
+	let rtt = null;
+	for (let line in split(`${txt || ''}`, '\n')) {
+		let pm = match(trim(line), /^([0-9]{3})[ \t]+([0-9.]+)$/);
+		if (pm) {
+			code = +pm[1];
+			rtt = int((+pm[2]) * 1000);
+		}
+	}
+	let ok = (exit_code == 0 && code >= 200 && code < 400);
+	return {
+		ok,
+		target,
+		node: node?.name || target,
+		method: 'urltest',
+		core: core_name,
+		http_code: code || null,
+		rtt_ms: ok ? (rtt < 1 ? 1 : rtt) : null,
+		error: ok ? null : (code ? `HTTP ${code}` : 'Timeout')
+	};
+}
+
 // Single-node probe operating directly on an in-memory node object (never reloads UCI from disk).
 function probe_single_node(node, method, ctx, st_mod, opts) {
 	opts ??= {};
@@ -999,6 +1023,17 @@ function probe_single_node(node, method, ctx, st_mod, opts) {
 					node: node.name || node.id,
 					method: m,
 					error: 'Blocked by DNS policy'
+				};
+			}
+			if (dns_res?.status == 'error') {
+				return {
+					ok: false,
+					inconclusive: true,
+					reason: 'dns_error',
+					target,
+					node: node.name || node.id,
+					method: m,
+					error: 'Local DNS lookup failed'
 				};
 			}
 			target_ip = pick_ip_for_node(dns_res, node, want_v6);
@@ -1061,25 +1096,37 @@ function probe_single_node(node, method, ctx, st_mod, opts) {
 		};
 	}
 
+	if (!opts.skip_dns_check && trim(`${node.detour || ''}`) == '' && host && !st_mod.match.is_ip_or_cidr(lc(host))) {
+		let dr = resolve_hosts_batch([ host ], listen, want_v6, st_mod, { dns_conc: 1, cancel_path: opts.cancel_path });
+		let dns_res = dr.results[lc(host)];
+		if (dns_res?.status == 'dns_policy') {
+			return {
+				ok: false,
+				inconclusive: true,
+				reason: 'dns_policy',
+				target,
+				node: node.name || node.id,
+				method: 'urltest',
+				error: 'Blocked by DNS policy'
+			};
+		}
+		if (dns_res?.status == 'error') {
+			return {
+				ok: false,
+				inconclusive: true,
+				reason: 'dns_error',
+				target,
+				node: node.name || node.id,
+				method: 'urltest',
+				error: 'Local DNS lookup failed'
+			};
+		}
+	}
+
 	let q_url = st_mod.shell_quote(test_url);
 	let ep = with_ephemeral_socks(node, st_mod, (sctx) => {
 		let r = run_sh(`curl -q -sS --globoff --noproxy '' --max-time 8 --socks5-hostname 127.0.0.1:${sctx.port} -w '%{http_code} %{time_starttransfer}\\n' -o /dev/null -- ${q_url}`);
-		let lines = filter(split(trim(r.out), '\n'), (l) => trim(l) != '');
-		let last_line = length(lines) ? trim(lines[length(lines) - 1]) : '';
-		let pm = match(last_line, /^([0-9]{3})[ \t]+([0-9.]+)/);
-		let code = pm ? +pm[1] : 0;
-		let rtt = pm ? int((+pm[2]) * 1000) : null;
-		let ok = (r.code == 0 && code >= 200 && code < 400);
-		return {
-			ok,
-			target,
-			node: node.name || node.id,
-			method: 'urltest',
-			core: sctx.core,
-			http_code: code || null,
-			rtt_ms: ok ? (rtt < 1 ? 1 : rtt) : null,
-			error: ok ? null : (code ? `HTTP ${code}` : 'Timeout')
-		};
+		return parse_urltest_output(r.out, r.code, node, sctx.core);
 	}, {
 		cfg,
 		node_map: ctx.node_map,
@@ -1274,7 +1321,6 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 			push(hosts_to_resolve, host);
 			push(pre_pending, { node: n, host_low: lc(host), port });
 		}
-		notify('resolve');
 
 		let dns_out = resolve_hosts_batch(hosts_to_resolve, listen, want_v6, st_mod, {
 			dns_conc: limits.dns_conc,
@@ -1301,6 +1347,18 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 					node: n.name || n.id,
 					method: m,
 					error: 'Blocked by DNS policy'
+				});
+				continue;
+			}
+			if (dres?.status == 'error') {
+				record_res(n.id, {
+					ok: false,
+					inconclusive: true,
+					reason: 'dns_error',
+					target: n.id,
+					node: n.name || n.id,
+					method: m,
+					error: 'Local DNS lookup failed'
 				});
 				continue;
 			}
@@ -1340,16 +1398,16 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 				let qf = st_mod.shell_quote(`${work}/${nid}.res`);
 				if (m == 'icmp') {
 					let pbin = (index(it.ip, ':') >= 0) ? v6_ping_bin : 'ping';
-					push(lines, `( ${pbin} -c 1 -W 2 ${qip} > ${qf}.out 2>&1 & cp=$!; echo "$cp" >> ${qpids}; wait "$cp"; rc=$?; printf '%d\\n' "$rc" > ${qf}; cat ${qf}.out >> ${qf} 2>/dev/null ) &`);
+					push(lines, `( ${pbin} -c 1 -W 2 ${qip} > ${qf}.out 2>&1 & cp=$!; printf '%s\\t%s\\n' "$cp" ${qip} >> ${qpids}; wait "$cp"; rc=$?; printf '%d\\n' "$rc" > ${qf}; cat ${qf}.out >> ${qf} 2>/dev/null ) &`);
 				}
 				else if (has_ucode_socket) {
-					let ucode_probe = `let s = require("socket"); let t0 = clock(true); let c = s.connect("${it.ip}", ${+it.port}, { socktype: s.SOCK_STREAM }, 3000); let t1 = clock(true); let rtt = ((t1[0]-t0[0])*1000)+int((t1[1]-t0[1])/1000000); if (rtt < 1) rtt = 1; if (c) { c.close(); printf("OK %d\\n", rtt); } else { printf("ERR %s\\n", s.error() || "Timeout"); }`;
-					push(lines, `( ucode -e ${st_mod.shell_quote(ucode_probe)} > ${qf} 2>/dev/null & cp=$!; echo "$cp" >> ${qpids}; wait "$cp" ) &`);
+					let ucode_probe = `/* ${work} */ let s = require("socket"); let t0 = clock(true); let c = s.connect("${it.ip}", ${+it.port}, { socktype: s.SOCK_STREAM }, 3000); let t1 = clock(true); let rtt = ((t1[0]-t0[0])*1000)+int((t1[1]-t0[1])/1000000); if (rtt < 1) rtt = 1; if (c) { c.close(); printf("OK %d\\n", rtt); } else { printf("ERR %s\\n", s.error() || "Timeout"); }`;
+					push(lines, `( ucode -e ${st_mod.shell_quote(ucode_probe)} > ${qf} 2>/dev/null & cp=$!; printf '%s\\t%s\\n' "$cp" ${qwork} >> ${qpids}; wait "$cp" ) &`);
 				}
 				else {
 					let ip_fmt = (index(it.ip, ':') >= 0) ? `[${it.ip}]` : it.ip;
 					let qurl = st_mod.shell_quote(`http://${ip_fmt}:${+it.port}/`);
-					push(lines, `( curl -q -gs --globoff --noproxy '' --http0.9 --connect-timeout 3 --max-time 3 -o /dev/null -w '%{time_connect} %{exitcode}\\n' -- ${qurl} > ${qf}.raw 2>/dev/null & cp=$!; echo "$cp" >> ${qpids}; wait "$cp"; awk '{ if ($1 > 0) { ms = int($1 * 1000 + 0.5); print "OK " (ms < 1 ? 1 : ms) } else print "ERR " ($2 == 28 ? "Timeout" : "Connection refused") }' ${qf}.raw > ${qf} 2>/dev/null ) &`);
+					push(lines, `( curl -q -gs --globoff --noproxy '' --http0.9 --connect-timeout 3 --max-time 3 --stderr ${qf}.err -o /dev/null -w '%{time_connect} %{exitcode}\\n' -- ${qurl} > ${qf}.raw & cp=$!; printf '%s\\t%s\\n' "$cp" ${qwork} >> ${qpids}; wait "$cp"; awk '{ if ($1 > 0) { ms = int($1 * 1000 + 0.5); print "OK " (ms < 1 ? 1 : ms) } else print "ERR " ($2 == 28 ? "Timeout" : "Connection refused") }' ${qf}.raw > ${qf} 2>/dev/null ) &`);
 				}
 			}
 			push(lines, 'wait');
@@ -1399,6 +1457,9 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 
 	// URLTest mode: group nodes by compatible core (xray vs sing-box)
 	let by_core = { xray: [], 'sing-box': [] };
+	let queued_core = { xray: [], 'sing-box': [] };
+	let awg_single_nodes = [];
+	let url_hosts_to_check = [];
 	let pref = cfg.globals?.core || 'auto';
 	let procs = st_mod.processes();
 	let all_cloned = values(node_map);
@@ -1422,11 +1483,9 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 				record_res(n.id, { ok: false, inconclusive: true, reason: 'awg_in_use', target: n.id, node: n.name || n.id, method: 'urltest', error: 'AmneziaWG key is already in use by another tunnel' });
 				continue;
 			}
-			record_res(n.id, probe_single_node(n, 'urltest', single_ctx, st_mod, { test_url, cancel_path, child_path, extra_secrets: opts.extra_secrets }));
-			notify('probe');
-			continue;
+			push(awg_single_nodes, n);
 		}
-		if (!c) {
+		else if (!c) {
 			let is_naive = (n.protocol == 'naive' && n.json_mode != 'custom');
 			record_res(n.id, {
 				ok: false,
@@ -1437,9 +1496,63 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 				method: 'urltest',
 				error: is_naive ? 'sing-box lacks NaiveProxy support' : 'No compatible proxy core installed'
 			});
+			continue;
 		}
 		else {
-			push(by_core[c], n);
+			push(queued_core[c], n);
+		}
+		if (trim(`${n.detour || ''}`) == '') {
+			let h = normalize_probe_host(st_mod.core.effective_node_host(n));
+			if (h && !st_mod.match.is_ip_or_cidr(lc(h)))
+				push(url_hosts_to_check, h);
+		}
+	}
+
+	// Pre-resolve non-detoured domain hosts so DNS policy blocks (kill-switch/FakeDNS) and local DNS errors
+	// are classified as inconclusive rather than permanently hiding live nodes as failed.
+	let url_dns_map = {};
+	if (length(url_hosts_to_check) > 0) {
+		let dns_out = resolve_hosts_batch(url_hosts_to_check, listen, want_v6, st_mod, {
+			dns_conc: limits.dns_conc,
+			cancel_path,
+			deadline,
+			on_progress: (p) => {
+				if (on_progress)
+					on_progress({ phase: 'resolve', method: 'urltest', done: p.done, total: p.total, passed, failed, skipped, results });
+			}
+		});
+		if (dns_out.cancelled) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+		if (dns_out.timed_out) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out during DNS resolution', done, total, results };
+		url_dns_map = dns_out.results || {};
+	}
+
+	let check_url_dns_skip = (n) => {
+		if (trim(`${n.detour || ''}`) != '') return false;
+		let h = normalize_probe_host(st_mod.core.effective_node_host(n));
+		if (!h) return false;
+		let dres = url_dns_map[lc(h)];
+		if (dres?.status == 'dns_policy') {
+			record_res(n.id, { ok: false, inconclusive: true, reason: 'dns_policy', target: n.id, node: n.name || n.id, method: 'urltest', error: 'Blocked by DNS policy' });
+			return true;
+		}
+		if (dres?.status == 'error') {
+			record_res(n.id, { ok: false, inconclusive: true, reason: 'dns_error', target: n.id, node: n.name || n.id, method: 'urltest', error: 'Local DNS lookup failed' });
+			return true;
+		}
+		return false;
+	};
+
+	for (let n in awg_single_nodes) {
+		if (cancelled()) return { ok: false, cancelled: true, timed_out: false, done, total, results };
+		if (expired()) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results };
+		if (check_url_dns_skip(n)) continue;
+		record_res(n.id, probe_single_node(n, 'urltest', single_ctx, st_mod, { test_url, cancel_path, child_path, skip_dns_check: true, extra_secrets: opts.extra_secrets }));
+		notify('probe');
+	}
+	for (let cname in [ 'xray', 'sing-box' ]) {
+		for (let n in queued_core[cname]) {
+			if (check_url_dns_skip(n)) continue;
+			push(by_core[cname], n);
 		}
 	}
 	notify('probe');
@@ -1557,7 +1670,7 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 					for (let n in inc_nodes) {
 						if (cancelled()) return { ok: false, cancelled: true, timed_out: false, done, total, results };
 						if (expired()) return { ok: false, cancelled: false, timed_out: true, error: 'Liveness check timed out', done, total, results };
-						let sr = probe_single_node(n, 'urltest', single_ctx, st_mod, { test_url, cancel_path, child_path, extra_secrets: opts.extra_secrets });
+						let sr = probe_single_node(n, 'urltest', single_ctx, st_mod, { test_url, cancel_path, child_path, skip_dns_check: true, extra_secrets: opts.extra_secrets });
 						if (!sr.core_start_failed) any_core_started = true;
 						record_res(n.id, sr);
 						notify('probe');
@@ -1588,7 +1701,7 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 				for (let nid in wave) {
 					let qf = st_mod.shell_quote(`${work}/${nid}.res`);
 					let qauth = st_mod.shell_quote(`${nid}:${pass}`);
-					push(lines, `( curl -q -sS --globoff --noproxy '' --max-time 6 --socks5-hostname 127.0.0.1:${socks_port} --proxy-user ${qauth} -w '%{http_code} %{time_starttransfer}\\n' -o /dev/null -- ${q_url} > ${qf} 2>/dev/null & cp=$!; echo "$cp" >> ${qpids}; wait "$cp"; echo "RC=$?" >> ${qf} ) &`);
+					push(lines, `( curl -q -sS --globoff --noproxy '' --max-time 6 --socks5-hostname 127.0.0.1:${socks_port} --proxy-user ${qauth} -w '%{http_code} %{time_starttransfer}\\n' -o /dev/null -- ${q_url} > ${qf} 2>/dev/null & cp=$!; printf '%s\\t127.0.0.1:%d\\n' "$cp" ${socks_port} >> ${qpids}; wait "$cp"; echo "RC=$?" >> ${qf} ) &`);
 				}
 				push(lines, 'wait');
 				run_sh(join('\n', lines));
@@ -1600,24 +1713,11 @@ function batch_probe_nodes(node_list, method, st_mod, opts) {
 				}
 
 				for (let nid in wave) {
-					let n = node_map[nid];
+					let n = node_map[nid] || { id: nid };
 					let txt = fs.readfile(`${work}/${nid}.res`) || '';
 					let rcm = match(txt, /RC=([0-9]+)/);
 					let crc = rcm ? +rcm[1] : 28;
-					let pm = match(txt, /^([0-9]{3})[ \t]+([0-9.]+)/);
-					let code = pm ? +pm[1] : 0;
-					let rtt = pm ? int((+pm[2]) * 1000) : null;
-					let ok = (crc == 0 && code >= 200 && code < 400);
-					record_res(nid, {
-						ok,
-						target: nid,
-						node: n?.name || nid,
-						method: 'urltest',
-						core: cname,
-						http_code: code || null,
-						rtt_ms: ok ? (rtt < 1 ? 1 : rtt) : null,
-						error: ok ? null : (code ? `HTTP ${code}` : 'Timeout')
-					});
+					record_res(nid, parse_urltest_output(txt, crc, n, cname));
 				}
 				run_sh(`rm -rf ${qwork}`);
 				notify('probe');

@@ -495,6 +495,19 @@ function liveness_verdict(node, method) {
 	return { keep: true, reason: null };
 }
 
+function node_visibility(node, comp, lv_method, explicit_refs, pre_verdict) {
+	let tr = pre_verdict || ((comp && comp.ok) ? comp.test(node) : { keep: true, reason: null });
+	if (!tr.keep)
+		return { visible: false, protected_ref: false, dyn_eligible: false, reason: tr.reason };
+	let lv = liveness_verdict(node, lv_method);
+	if (!lv.keep) {
+		if (explicit_refs && explicit_refs[node?.id])
+			return { visible: true, protected_ref: true, dyn_eligible: false, reason: lv.reason };
+		return { visible: false, protected_ref: false, dyn_eligible: false, reason: lv.reason };
+	}
+	return { visible: true, protected_ref: false, dyn_eligible: (node?.enabled != '0'), reason: null };
+}
+
 function collect_explicit_refs(cfg_like, all_nodes_by_id) {
 	let refs = {};
 	let add_dest = (d) => {
@@ -584,6 +597,7 @@ return {
 	normalize_liveness_method,
 	is_udp_only_node,
 	liveness_verdict,
+	node_visibility,
 	collect_explicit_refs,
 	cache_fingerprint
 };

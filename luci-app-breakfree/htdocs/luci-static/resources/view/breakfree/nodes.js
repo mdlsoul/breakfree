@@ -299,8 +299,9 @@ return view.extend({
 			let cancelling = false;
 
 			const renderSubProgress = (text, canCancel) => {
+				if (cancelling) return;
 				const kids = [ bf.text(`${subLabel}: ${text}`) ];
-				if (activeJobId && canCancel && !cancelling) {
+				if (activeJobId && canCancel) {
 					kids.push(E('button', {
 						'type': 'button',
 						'class': 'bf-link-btn',
@@ -322,9 +323,14 @@ return view.extend({
 				cancelOnTimeout: true,
 				onStart: (job) => {
 					activeJobId = job.id;
+					if (cancelling) {
+						bf.callJobCancel(job.id).catch(() => {});
+						return;
+					}
 					renderSubProgress(_('Downloading subscription...'), true);
 				},
 				onProgress: (st) => {
+					if (cancelling) return;
 					renderSubProgress(bf.formatSubJobProgress(st, _('Updating...')), st.cancellable !== false);
 				}
 			}).then((res) => {
@@ -349,10 +355,13 @@ return view.extend({
 					feedbackEl.textContent = _('%s: update cancelled.').format(subLabel);
 				else
 					feedbackEl.textContent = e.message || String(e);
-			}).then(() => Promise.all([ uci.load('breakfree'), bf.callStatus() ]).then(([ , fresh ]) => {
-				if (fresh) stData = fresh;
-				renderAll();
-			}).catch(() => {})).finally(() => {
+			}).then(() => {
+				updatingSubs.delete(sid);
+				return Promise.all([ uci.load('breakfree'), bf.callStatus() ]).then(([ , fresh ]) => {
+					if (fresh) stData = fresh;
+					renderAll();
+				}).catch(() => {});
+			}).finally(() => {
 				updatingSubs.delete(sid);
 				if (btnEl) btnEl.disabled = false;
 			});
@@ -1585,29 +1594,20 @@ return view.extend({
 				E('option', { 'value': 'icmp', 'selected': curLiveness === 'icmp' ? 'selected' : null }, [ bf.text(_('ICMP ping')) ])
 			]);
 			const livenessHintEl = E('div', { 'class': 'bf-help' });
-			const livenessFootEl = E('div', { 'class': 'bf-help' });
+			const livenessFootEl = E('div', { 'class': 'bf-help' }, [
+				bf.text(_('Checks run during preview and updates. If all checks fail, the previous nodes are kept.'))
+			]);
 			const syncLivenessHint = () => {
 				const v = livenessSel.value;
-				if (v === 'urltest') {
+				if (v === 'urltest')
 					livenessHintEl.textContent = _('Open a test page through each node. Checks the tunnel and credentials. Takes longer.');
-					livenessFootEl.textContent = _('Checks run during preview and updates. If all checks fail, the previous nodes are kept.');
-					livenessFootEl.hidden = false;
-				}
-				else if (v === 'tcp') {
+				else if (v === 'tcp')
 					livenessHintEl.textContent = _('Check whether the TCP port answers. UDP-only nodes are kept without a check. Contacts server endpoints directly.');
-					livenessFootEl.textContent = _('Checks run during preview and updates. If all checks fail, the previous nodes are kept.');
-					livenessFootEl.hidden = false;
-				}
-				else if (v === 'icmp') {
+				else if (v === 'icmp')
 					livenessHintEl.textContent = _('Check whether the server answers ping. Some working servers block ICMP. Contacts server endpoints directly.');
-					livenessFootEl.textContent = _('Checks run during preview and updates. If all checks fail, the previous nodes are kept.');
-					livenessFootEl.hidden = false;
-				}
-				else {
+				else
 					livenessHintEl.textContent = _('Keep all nodes that match the filters.');
-					livenessFootEl.textContent = '';
-					livenessFootEl.hidden = true;
-				}
+				livenessFootEl.hidden = (v === 'off');
 			};
 			livenessSel.addEventListener('change', syncLivenessHint);
 			syncLivenessHint();
@@ -1623,6 +1623,7 @@ return view.extend({
 			let previewToken = '';
 			let previewTimer = null;
 			let previewJobId = null;
+			let previewRunning = false;
 			let previewSeq = 0;
 			let filterSeq = 0;
 			const previewSummaryEl = E('div', { 'class': 'bf-meta' });
@@ -1720,11 +1721,11 @@ return view.extend({
 			};
 
 			const runLiveFilterPreview = () => {
-				if (!previewToken && !sid) return;
+				if (previewRunning || previewJobId || (!previewToken && !sid)) return;
 				const seq = ++filterSeq;
 				const payload = bf.buildSubFilterPayload(collectDraft());
 				bf.callSubPreviewFilter(previewToken || '', sid || '', payload).then((res) => {
-					if (seq !== filterSeq || !res) return;
+					if (seq !== filterSeq || previewRunning || !res) return;
 					if (res.ok === false && !res.counts) {
 						previewErrEl.textContent = res.error || '';
 						return;
@@ -1734,7 +1735,7 @@ return view.extend({
 			};
 
 			const scheduleFilterPreview = () => {
-				if (!previewToken && !sid) return;
+				if (previewRunning || previewJobId || (!previewToken && !sid)) return;
 				if (previewTimer) clearTimeout(previewTimer);
 				previewTimer = setTimeout(runLiveFilterPreview, 300);
 			};
@@ -1755,6 +1756,8 @@ return view.extend({
 
 			const cancelRunningPreview = () => {
 				previewSeq++;
+				filterSeq++;
+				previewRunning = false;
 				if (previewTimer) {
 					clearTimeout(previewTimer);
 					previewTimer = null;
@@ -1764,6 +1767,10 @@ return view.extend({
 					previewJobId = null;
 					bf.callJobCancel(jid).catch(() => {});
 				}
+				previewBtn.disabled = false;
+				refetchBtn.disabled = false;
+				cancelPreviewBtn.hidden = true;
+				cancelPreviewBtn.disabled = false;
 			};
 
 			const runFullPreview = (forceFetch) => {
@@ -1771,6 +1778,8 @@ return view.extend({
 				if (!d.url) { previewErrEl.textContent = _('Enter a subscription URL first.'); return; }
 				cancelRunningPreview();
 				const seq = ++previewSeq;
+				filterSeq++;
+				previewRunning = true;
 				previewBtn.disabled = true;
 				refetchBtn.disabled = true;
 				cancelPreviewBtn.disabled = false;
@@ -1794,6 +1803,7 @@ return view.extend({
 					}
 				}).then((res) => {
 					if (seq !== previewSeq) return;
+					filterSeq++;
 					if (!res?.ok) {
 						previewSummaryEl.textContent = '';
 						previewErrEl.textContent = res?.error || _('Preview failed.');
@@ -1808,6 +1818,7 @@ return view.extend({
 					previewErrEl.textContent = e?.cancelled ? _('Preview cancelled.') : (e.message || String(e));
 				}).finally(() => {
 					if (seq !== previewSeq) return;
+					previewRunning = false;
 					previewJobId = null;
 					previewBtn.disabled = false;
 					refetchBtn.disabled = false;
@@ -1886,7 +1897,15 @@ return view.extend({
 			fetchViaSel.addEventListener('change', syncVia);
 			syncVia();
 
-			const invalidatePreviewToken = () => { previewToken = ''; };
+			const invalidatePreviewToken = () => {
+				const wasRunning = previewRunning || previewJobId != null;
+				cancelRunningPreview();
+				if (wasRunning) previewSummaryEl.textContent = '';
+				previewToken = '';
+				refetchBtn.hidden = true;
+			};
+			for (const el of [ urlSec.inp, customUaInp, hwidSec.inp, devOsInp, devVerInp, devModelInp ])
+				el.addEventListener('input', invalidatePreviewToken);
 			for (const el of [ urlSec.inp, uaSel, customUaInp, sendHwidChk, hwidSec.inp, devOsInp, devVerInp, devModelInp, fetchViaSel, fetchFbChk ])
 				el.addEventListener('change', invalidatePreviewToken);
 
@@ -2511,6 +2530,7 @@ return view.extend({
 					const updBtn = E('button', {
 						'type': 'button',
 						'class': 'btn bf-btn-sm',
+						'disabled': updatingSubs.has(subId) ? 'disabled' : null,
 						'click': () => triggerSubUpdate(subObj, updBtn)
 					}, [ bf.text(_('Update')) ]);
 					frag.push(E('div', { 'class': 'bf-sub-banner' }, [
@@ -3125,6 +3145,7 @@ return view.extend({
 				const updBtn = E('button', {
 					'type': 'button',
 					'class': 'btn bf-btn-sm',
+					'disabled': updatingSubs.has(sid) ? 'disabled' : null,
 					'click': () => triggerSubUpdate(s, updBtn)
 				}, [ bf.text(_('Update')) ]);
 

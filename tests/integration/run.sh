@@ -2657,7 +2657,7 @@ check "T18.1 subfilter liveness helpers, UDP-only classification, explicit refs,
 		if (!sf.is_udp_only_node({ protocol: p })) exit(4);
 	if (!sf.is_udp_only_node({ protocol: \"naive\", naive_quic: \"1\" })) exit(5);
 	if (sf.is_udp_only_node({ protocol: \"naive\" }) || sf.is_udp_only_node({ protocol: \"vless\" })) exit(6);
-	let dead = { id: \"n1\", _liveness: { method: \"tcp\", state: \"failed\" } };
+	let dead = { id: \"n1\", address: \"198.51.100.1\", port: \"443\", _liveness: { method: \"tcp\", state: \"failed\" } };
 	if (!sf.liveness_verdict(dead, \"off\").keep) exit(7);
 	if (sf.liveness_verdict(dead, \"tcp\").keep || sf.liveness_verdict(dead, \"tcp\").reason != \"liveness_failed\") exit(8);
 	if (!sf.liveness_verdict(dead, \"urltest\").keep) exit(9);
@@ -2681,6 +2681,10 @@ check "T18.1 subfilter liveness helpers, UDP-only classification, explicit refs,
 	let fp1 = sf.cache_fingerprint([ { id: \"a\", enabled: \"1\" } ]);
 	let fp2 = sf.cache_fingerprint([ { id: \"a\", enabled: \"1\", _liveness: { method: \"tcp\", state: \"failed\" } } ]);
 	if (!fp1 || fp1 == fp2) exit(13);
+	let comp_all = sf.compile({});
+	let v_hide = sf.node_visibility(dead, comp_all, \"tcp\", {});
+	let v_prot = sf.node_visibility(dead, comp_all, \"tcp\", { n1: true });
+	if (v_hide.visible || !v_prot.visible || !v_prot.protected_ref || v_prot.dyn_eligible) exit(14);
 "'
 
 check "T18.2 subscription liveness update (Model B cache, UDP skip, protected refs, 0-passed & emptied-balancer fail-safes)" sh -c '
@@ -2782,6 +2786,56 @@ U
 		});
 		if (!r_retry.ok || r_retry.liveness?.passed != 2 || attempt != 2) exit(13);
 
+		// Inconclusive probe result (e.g. local DNS error) preserves prior verdict instead of hiding live nodes
+		let r_inc_alive = sub.update_subscription(\"sub_lv\", {
+			file: \"/tmp/bf/sub-lv.txt\",
+			apply: false,
+			probe_fn: (nodes, m) => {
+				let results = {};
+				for (let n in nodes) {
+					if (n.name == \"NL Dead\") results[n.id] = { ok: false, inconclusive: true, reason: \"dns_error\", method: m };
+					else if (n.protocol == \"hysteria2\") results[n.id] = { ok: false, unsupported: true, reason: \"unsupported_method\", method: m };
+					else results[n.id] = { ok: true, method: m, rtt_ms: 15 };
+				}
+				return { ok: true, results };
+			}
+		});
+		let raw_inc1 = json(fs.readfile(\"/etc/breakfree/subs/sub_lv.json\"));
+		let nd_inc1 = filter(raw_inc1, (n) => n.name == \"NL Dead\")[0];
+		if (!r_inc_alive.ok || nd_inc1?._liveness != null) exit(16);
+
+		// Mark NL Dead failed again, then verify inconclusive does not falsely resurrect it
+		let r_mark_fail = sub.update_subscription(\"sub_lv\", {
+			file: \"/tmp/bf/sub-lv.txt\",
+			apply: false,
+			probe_fn: (nodes, m) => {
+				let results = {};
+				for (let n in nodes) {
+					if (n.name == \"NL Dead\") results[n.id] = { ok: false, method: m, error: \"Timeout\" };
+					else if (n.protocol == \"hysteria2\") results[n.id] = { ok: false, unsupported: true, reason: \"unsupported_method\", method: m };
+					else results[n.id] = { ok: true, method: m, rtt_ms: 15 };
+				}
+				return { ok: true, results };
+			}
+		});
+		if (!r_mark_fail.ok) exit(17);
+		let r_inc_dead = sub.update_subscription(\"sub_lv\", {
+			file: \"/tmp/bf/sub-lv.txt\",
+			apply: false,
+			probe_fn: (nodes, m) => {
+				let results = {};
+				for (let n in nodes) {
+					if (n.name == \"NL Dead\") results[n.id] = { ok: false, inconclusive: true, reason: \"dns_error\", method: m };
+					else if (n.protocol == \"hysteria2\") results[n.id] = { ok: false, unsupported: true, reason: \"unsupported_method\", method: m };
+					else results[n.id] = { ok: true, method: m, rtt_ms: 15 };
+				}
+				return { ok: true, results };
+			}
+		});
+		let raw_inc2 = json(fs.readfile(\"/etc/breakfree/subs/sub_lv.json\"));
+		let nd_inc2 = filter(raw_inc2, (n) => n.name == \"NL Dead\")[0];
+		if (!r_inc_dead.ok || nd_inc2?._liveness?.state != \"failed\") exit(18);
+
 		// Dynamic balancer emptied fail-safe preserves cache when Alive fails
 		system(\"uci -q batch <<U\\nset breakfree.bal_lv_only=balancer\\nset breakfree.bal_lv_only.name=BalLvOnly\\nset breakfree.bal_lv_only.enabled=1\\nadd_list breakfree.bal_lv_only.source_sub=sub_lv\\nadd_list breakfree.bal_lv_only.sub_include=Alive\\nU\\nuci commit breakfree\");
 		let r_emp = sub.update_subscription(\"sub_lv\", {
@@ -2847,6 +2901,19 @@ U
 		if (!pf3.ok || pf3.counts?.kept != 3) exit(5);
 		fs.unlink(\"/var/run/breakfree/sub-preview/\" + prev.token + \".json\");
 
+		// preview_filter fallback on saved cache detects mismatched cache_fp as liveness_stale
+		fs.mkdir(\"/etc/breakfree/subs\", 0o700);
+		fs.writefile(\"/etc/breakfree/subs/sub_lvp.json\", sprintf(\"%.J\\n\", [
+			{ id: \"n_lvp1\", name: \"NL Alive\", protocol: \"vless\", address: \"127.0.0.1\", port: \"18443\" }
+		]));
+		fs.writefile(\"/etc/breakfree/subs/sub_lvp.meta.json\", sprintf(\"%.J\\n\", {
+			liveness: { method: \"tcp\", cache_fp: \"00000000deadbeef\" }
+		}));
+		let pf_mis = sub.preview_filter(\"\", \"sub_lvp\", { liveness_method: \"tcp\" });
+		fs.unlink(\"/etc/breakfree/subs/sub_lvp.json\");
+		fs.unlink(\"/etc/breakfree/subs/sub_lvp.meta.json\");
+		if (!pf_mis.ok || !pf_mis.liveness_stale) exit(13);
+
 		// Batch probe config catch-all reject on both cores + schema validation
 		let caps = st.core.detect_cores();
 		let n = { id: \"n_p1\", name: \"P1\", protocol: \"socks\", address: \"198.51.100.1\", port: \"1080\" };
@@ -2877,6 +2944,53 @@ U
 	uci -q delete breakfree.sub_lvp; uci commit breakfree
 	rm -f /tmp/bf/sub-lv-prev.txt /tmp/bf/bp-sb.json /tmp/bf/bp-xr.json
 	[ "$rc" -eq 0 ] || echo "T18.3 failed with code $rc"
+	exit $rc
+'
+
+check "T18.4 probe DNS regressions: uppercase IPv6 literal, local DNS error -> inconclusive, and urltest dns_policy" sh -c '
+	rc=0
+	dnsmasq -k -p 18446 -a 127.0.0.1 -z -R -h -C /dev/null -x /tmp/bf/dns18.pid --address=/t18-blk.example.test/0.0.0.0 >/dev/null 2>&1 &
+	dm_pid=$!
+	i=0; while [ $i -lt 30 ] && ! grep -q ":480E " /proc/net/udp 2>/dev/null; do ucode -e "sleep(100)"; i=$((i + 1)); done
+
+	ucode -e "
+		let load = loadfile(\"/usr/share/breakfree/load.uc\")();
+		let st = load(\"status\");
+		let pr = load(\"probe\");
+
+		// Uppercase IPv6 literals must resolve as literal (not invalid)
+		let v6 = pr.resolve_hosts_batch([ \"2A01:4F8::1\", \"[2001:DB8::1]\" ], { host: \"127.0.0.1\", port: 53 }, true, st);
+		if (v6.results[\"2a01:4f8::1\"]?.status != \"literal\" || v6.results[\"2a01:4f8::1\"]?.v6?.[0] != \"2a01:4f8::1\") exit(1);
+		if (v6.results[\"2001:db8::1\"]?.status != \"literal\" || v6.results[\"2001:db8::1\"]?.v6?.[0] != \"2001:db8::1\") exit(2);
+
+		// Local DNS error (closed DNS port) must yield inconclusive dns_error on both tcp and urltest (batch + single)
+		let cfg = st.load_config();
+		let caps = st.core.detect_cores();
+		let bad_dns = { host: \"127.0.0.1\", port: 18445 };
+		let n_dom = { id: \"n_dnserr\", name: \"DomErr\", enabled: \"1\", protocol: \"socks\", address: \"node.example.test\", port: \"1080\" };
+		let ctx_bad = { cfg, node_map: { n_dnserr: n_dom }, caps, listen: bad_dns, want_v6: false };
+		let bt_tcp = pr.batch_probe_nodes([ n_dom ], \"tcp\", st, { cfg, listen: bad_dns, caps });
+		if (!bt_tcp.ok || !bt_tcp.results?.n_dnserr?.inconclusive || bt_tcp.results?.n_dnserr?.reason != \"dns_error\") exit(3);
+		let sg_tcp = pr.probe_single_node(n_dom, \"tcp\", ctx_bad, st);
+		if (!sg_tcp.inconclusive || sg_tcp.reason != \"dns_error\") exit(4);
+		let bt_url = pr.batch_probe_nodes([ n_dom ], \"urltest\", st, { cfg, listen: bad_dns, caps });
+		if (!bt_url.ok || !bt_url.results?.n_dnserr?.inconclusive || bt_url.results?.n_dnserr?.reason != \"dns_error\") exit(5);
+		let sg_url = pr.probe_single_node(n_dom, \"urltest\", ctx_bad, st);
+		if (!sg_url.inconclusive || sg_url.reason != \"dns_error\") exit(6);
+
+		// urltest must classify kill-switch blocked domains (0.0.0.0) as dns_policy (not failed)
+		let blk_dns = { host: \"127.0.0.1\", port: 18446 };
+		let n_blk = { id: \"n_blk\", name: \"BlkDom\", enabled: \"1\", protocol: \"socks\", address: \"t18-blk.example.test\", port: \"1080\" };
+		let ctx_blk = { cfg, node_map: { n_blk }, caps, listen: blk_dns, want_v6: false };
+		let bt_pol = pr.batch_probe_nodes([ n_blk ], \"urltest\", st, { cfg, listen: blk_dns, caps });
+		if (!bt_pol.ok || !bt_pol.results?.n_blk?.inconclusive || bt_pol.results?.n_blk?.reason != \"dns_policy\") exit(7);
+		let sg_pol = pr.probe_single_node(n_blk, \"urltest\", ctx_blk, st);
+		if (!sg_pol.inconclusive || sg_pol.reason != \"dns_policy\") exit(8);
+	" || rc=$?
+
+	kill "$dm_pid" 2>/dev/null; wait "$dm_pid" 2>/dev/null || true
+	rm -f /tmp/bf/dns18.pid
+	[ "$rc" -eq 0 ] || echo "T18.4 failed with code $rc"
 	exit $rc
 '
 

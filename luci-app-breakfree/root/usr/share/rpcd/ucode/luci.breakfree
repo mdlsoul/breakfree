@@ -198,10 +198,16 @@ function cancel_bg_job(id) {
 	}
 	if (child?.wave_pids_path && substr(child.wave_pids_path, 0, 8) == '/tmp/bf-') {
 		for (let line in split(fs.readfile(child.wave_pids_path) || '', '\n')) {
-			let wp = trim(line);
-			if (!match(wp, /^[0-9]+$/)) continue;
+			let l = trim(line);
+			if (l == '') continue;
+			let parts = split(l, /[ \t]+/);
+			let wp = parts[0] || '';
+			let wmark = parts[1] || '';
+			if (!match(wp, /^[0-9]+$/) || wmark == '') continue;
 			let wcmd = fs.readfile(`/proc/${wp}/cmdline`) || '';
-			if (wcmd != '' && (match(wcmd, /(curl|ping|ping6|ucode)/) || (child.work_dir && index(wcmd, child.work_dir) >= 0)))
+			if (wcmd == '') continue;
+			let argv0 = split(wcmd, chr(0))[0] || '';
+			if (match(argv0, /(^|\/)(curl|ping|ping6|ucode)$/) && index(wcmd, wmark) >= 0)
 				system(`kill ${wp} 2>/dev/null || true`);
 		}
 	}
@@ -235,10 +241,16 @@ function cancel_bg_job(id) {
 			if (c) {
 				if (c.wave_pids_path && substr(c.wave_pids_path, 0, 8) == "/tmp/bf-") {
 					for (let line in split(fs.readfile(c.wave_pids_path) || "", "\\n")) {
-						let wp = trim(line);
-						if (!match(wp, /^[0-9]+$/)) continue;
+						let l = trim(line);
+						if (l == "") continue;
+						let parts = split(l, /[ \\t]+/);
+						let wp = parts[0] || "";
+						let wmark = parts[1] || "";
+						if (!match(wp, /^[0-9]+$/) || wmark == "") continue;
 						let wcmd = fs.readfile("/proc/" + wp + "/cmdline") || "";
-						if (wcmd != "" && (match(wcmd, /(curl|ping|ping6|ucode)/) || (c.work_dir && index(wcmd, c.work_dir) >= 0)))
+						if (wcmd == "") continue;
+						let argv0 = split(wcmd, chr(0))[0] || "";
+						if (match(argv0, /(^|\\/)(curl|ping|ping6|ucode)$/) && index(wcmd, wmark) >= 0)
 							system("kill -9 " + wp + " 2>/dev/null || true");
 					}
 					fs.unlink(c.wave_pids_path);

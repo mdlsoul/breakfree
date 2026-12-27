@@ -26,6 +26,6 @@ Open **Nodes > Subscriptions**. Beside the subscription, choose **⋯ > Edit**, 
 - **TCP ping** checks whether the TCP port answers; UDP-only nodes are kept without a check.
 - **ICMP ping** sends echo requests; some working VPN servers block ICMP.
 
-If all checks fail during an update (for example during a brief outage), breakfree keeps the previous working nodes. Nodes pinned directly by a profile, rule, device, server, or static balancer stay available even if a check fails; dynamic subscription balancers skip failed nodes and pick healthy ones.
+If all checks fail during an update (for example during a brief outage) or filtering would leave an active dynamic subscription balancer empty, breakfree keeps the previous working nodes. Nodes pinned directly by a profile, rule, device, server, or static balancer stay available even if a check fails; dynamic subscription balancers skip failed nodes and pick healthy ones.
 
 To download the subscription through a server, choose it under **Download route**. Check whether direct fallback is allowed. Enable **Device identification (HWID)** only if your provider requires it.
