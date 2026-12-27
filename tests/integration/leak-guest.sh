@@ -239,6 +239,8 @@ wait_core() {
 	return 1
 }
 
+stats_bytes() { nft list table inet breakfree_stats 2>/dev/null | awk '$1 == "packets" { s += $4 } END { printf "%d", s }'; }
+
 wait_gate() { # strict mode: the drop must be released once the core works
 	local i=0
 	while [ $i -lt 25 ] && nft list chain inet breakfree_guard strict 2>/dev/null | grep -q drop; do ms 200; i=$((i + 1)); done
@@ -284,8 +286,11 @@ case_() {
 	fi
 	while :; do
 		attempt=$((attempt + 1))
+		stats=$(stats_bytes)
 		zero; gen_start; ms 700; gen_stop
 		ok=0; leaks=0
+		# Whatever happened to the tables, the totals of the Overview page must count again
+		[ "$(stats_bytes)" -gt "$stats" ] || { ok=1; echo "DIAG  traffic totals do not grow: $stats"; }
 		none leak_P leak_P6 leak_U leak_U6 leak_B leak_C leak_C6 leak_BP leak_BP6 leak_T leak_F || { ok=1; leaks=1; }
 		some direct_D direct_D6 direct_X direct_E || ok=1
 		[ "${EXPECT_PROXY:-1}" = 0 ] || some proxied || ok=1
@@ -423,11 +428,13 @@ resume() { # procd may have killed the stopped wrapper meanwhile, otherwise it m
 	[ ! -d "/proc/$1" ] || kill -CONT "$1" 2>/dev/null || [ ! -d "/proc/$1" ] || echo "cannot resume $1" >> /tmp/bf.err
 }
 s_stuck_core() { # the old core outlives two reloads: the second one must not load the new rules for it
-	local p
+	local p before
 	p=$(wrapper_pid)
 	kill -STOP "$p" || return 1
+	before=$(stats_bytes)
 	uci set breakfree.r_exc.action=proxy; commit; bf reload; bf reload
 	ms 1500
+	[ "$before" -gt 0 ] && [ "$(stats_bytes)" -ge "$before" ] || echo "a waiting table reset the traffic totals" >> /tmp/bf.err
 	resume "$p"
 	ms 3000; wait_core
 	uci set breakfree.r_exc.action=direct; commit; bf reload
@@ -954,6 +961,18 @@ part_failures() {
 	EXPECT_PROXY=1
 	run "rules use a node again" planned s_tunnel_off
 	run "core killed" crash s_kill
+
+	# No client sends now, so a total that was not reset would keep its old size
+	stats=$(stats_bytes); ok=0; : > /tmp/bf.err
+	kill_checked "$(core_pid)"; ms 400
+	tables=$(nft list tables | grep -cE 'inet breakfree(_stats)?$')
+	[ -z "$(core_pid)" ] || echo "core came back too early" >> /tmp/bf.err
+	if [ "$MODE" = strict ]; then [ "$tables" = 2 ] || ok=1; else [ "$tables" = 0 ] || ok=1; fi
+	wait_core; wait_gate
+	# stats_bytes is 0 without the table, which must not pass for a reset
+	nft list table inet breakfree_stats >/dev/null 2>&1 || { ok=1; echo "no traffic table" >> /tmp/bf.err; }
+	[ "$stats" -gt 20000 ] && [ "$(stats_bytes)" -lt $((stats / 2)) ] && [ ! -s /tmp/bf.err ] || ok=1
+	report "a core started after a crash begins new traffic totals" $ok "$stats -> $(stats_bytes) tables=$tables $(cat /tmp/bf.err)"
 
 	if [ "$MODE" = strict ]; then
 		# From 50 ms after the core dies until it is back, not even normally direct traffic may leave

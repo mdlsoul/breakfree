@@ -357,22 +357,23 @@ function load_config(config_dir) {
 	return { globals, killswitch, zapret, profiles, profile, nodes, balancers, rules, rule_lists, acls, servers, users, subscriptions };
 }
 
-function proc_uptime_sec(pid) {
-	let up_txt = fs.readfile('/proc/uptime');
+// Start time of a process in clock ticks since boot
+function proc_start_ticks(pid) {
 	let stat_txt = fs.readfile(`/proc/${pid}/stat`);
-	if (!up_txt || !stat_txt)
-		return null;
-	let up_m = match(trim(up_txt), /^([0-9]+(\.[0-9]+)?)/);
-	if (!up_m) return null;
-	let sys_up = +up_m[1];
+	if (!stat_txt) return null;
 	let rp = rindex(stat_txt, ')');
 	if (rp < 0) return null;
 	let rest = split(trim(substr(stat_txt, rp + 1)), /[ \t]+/);
 	// Field 22 of /proc/<pid>/stat is index 19 after ') ' (field 3 is index 0)
 	if (length(rest) <= 19 || !match(rest[19], /^[0-9]+$/))
 		return null;
-	let start_sec = (+rest[19]) / 100;
-	let diff = int(sys_up - start_sec);
+	return +rest[19];
+}
+
+function uptime_sec_since(ticks) {
+	let up_m = match(trim(fs.readfile('/proc/uptime') || ''), /^([0-9]+(\.[0-9]+)?)/);
+	if (!up_m || ticks == null) return null;
+	let diff = int(+up_m[1] - ticks / 100);
 	return diff >= 0 ? diff : 0;
 }
 
@@ -394,6 +395,7 @@ function processes() {
 		core_name: null,
 		core_pid: null,
 		core_rss_kb: 0,
+		core_start_ticks: null,
 		core_uptime_sec: null,
 		bridge: false,
 		bridge_name: null,
@@ -437,7 +439,8 @@ function processes() {
 			res.core = true;
 			res.core_pid = +e;
 			res.core_name = match(cmd0, /sing-box/) ? 'sing-box' : 'xray';
-			res.core_uptime_sec = proc_uptime_sec(+e);
+			res.core_start_ticks = proc_start_ticks(+e);
+			res.core_uptime_sec = uptime_sec_since(res.core_start_ticks);
 			res.core_rss_kb = rss;
 		}
 
@@ -613,7 +616,24 @@ function proxy_connections(core_pid) {
 	return { total: tcp + udp, tcp, udp };
 }
 
-function parse_nft_counters_from(sections) {
+// The four named counters of inet breakfree_stats, or null if one of them or its rule is missing:
+// a part of the traffic must not look like all of it.
+function parse_traffic_stats(txt) {
+	let read = (name) => {
+		let m = match(txt, regexp(`counter ${name} \\{[^\n]*\n[ \t]*packets ([0-9]+) bytes ([0-9]+)`));
+		return (m && index(txt, `counter name "${name}"`) >= 0) ? { packets: +m[1], bytes: +m[2] } : null;
+	};
+	let res = {
+		handle: match(txt, /table inet breakfree_stats \{ # handle ([0-9]+)/)?.[1],
+		up_tcp: read('up_tcp'), up_udp: read('up_udp'), down_tcp: read('down_tcp'), down_udp: read('down_udp')
+	};
+	for (let k in res)
+		if (res[k] == null) return null;
+	return res;
+}
+
+// core: { pid, start } of the running core, or null
+function parse_nft_counters_from(sections, core) {
 	let out = {
 		fake_pool_v4: { packets: 0, bytes: 0 },
 		fake_pool_v6: { packets: 0, bytes: 0 },
@@ -624,10 +644,6 @@ function parse_nft_counters_from(sections) {
 		dot_udp: { packets: 0, bytes: 0 },
 		strict_killswitch: { packets: 0, bytes: 0 },
 		acl_block: { packets: 0, bytes: 0 },
-		tproxy_tcp: { packets: 0, bytes: 0 },
-		tproxy_udp: { packets: 0, bytes: 0 },
-		reply_tcp: { packets: 0, bytes: 0 },
-		reply_udp: { packets: 0, bytes: 0 },
 		zapret_tcp: { packets: 0, bytes: 0 },
 		zapret_udp: { packets: 0, bytes: 0 }
 	};
@@ -641,23 +657,6 @@ function parse_nft_counters_from(sections) {
 		'breakfree: DoT udp': 'dot_udp',
 		'breakfree: strict killswitch': 'strict_killswitch',
 		'breakfree: acl block': 'acl_block',
-		'breakfree: tproxy established tcp': 'tproxy_tcp',
-		'breakfree: tproxy reply tcp': 'reply_tcp',
-		'breakfree: tproxy reply udp': 'reply_udp',
-		'breakfree: tproxy fake v4 tcp': 'tproxy_tcp',
-		'breakfree: tproxy fake v6 tcp': 'tproxy_tcp',
-		'breakfree: tproxy cidr v4 tcp': 'tproxy_tcp',
-		'breakfree: tproxy cidr v6 tcp': 'tproxy_tcp',
-		'breakfree: tproxy real v4 tcp': 'tproxy_tcp',
-		'breakfree: tproxy real v6 tcp': 'tproxy_tcp',
-		'breakfree: tproxy acl tcp': 'tproxy_tcp',
-		'breakfree: tproxy fake v4 udp': 'tproxy_udp',
-		'breakfree: tproxy fake v6 udp': 'tproxy_udp',
-		'breakfree: tproxy cidr v4 udp': 'tproxy_udp',
-		'breakfree: tproxy cidr v6 udp': 'tproxy_udp',
-		'breakfree: tproxy real v4 udp': 'tproxy_udp',
-		'breakfree: tproxy real v6 udp': 'tproxy_udp',
-		'breakfree: tproxy acl udp': 'tproxy_udp',
 		'breakfree-zapret: tcp out': 'zapret_tcp',
 		'breakfree-zapret: tcp in': 'zapret_tcp',
 		'breakfree-zapret: udp out': 'zapret_udp',
@@ -688,15 +687,21 @@ function parse_nft_counters_from(sections) {
 	let acl_blocked = out.acl_block.packets;
 
 	out.ok = read_ok;
-	// Devices send the first and later packets through the tproxy rules, the core answers through the reply rules
-	out.tproxy_up_bytes = out.tproxy_tcp.bytes + out.tproxy_udp.bytes;
-	out.tproxy_down_bytes = out.reply_tcp.bytes + out.reply_udp.bytes;
-	out.tproxy_bytes = out.tproxy_up_bytes + out.tproxy_down_bytes;
-	out.tproxy_packets = out.tproxy_tcp.packets + out.tproxy_udp.packets + out.reply_tcp.packets + out.reply_udp.packets;
-	out.tproxy_tcp_bytes = out.tproxy_tcp.bytes + out.reply_tcp.bytes;
-	out.tproxy_udp_bytes = out.tproxy_udp.bytes + out.reply_udp.bytes;
-	// Another table means that all counters started again
-	out.table = match(sections.breakfree || '', /table inet breakfree \{ # handle ([0-9]+)/)?.[1];
+	// Without the traffic table these fields are null, which is not the same as no traffic
+	let st = parse_traffic_stats(sections.stats || '');
+	out.tproxy_tcp = st?.up_tcp;
+	out.tproxy_udp = st?.up_udp;
+	out.reply_tcp = st?.down_tcp;
+	out.reply_udp = st?.down_udp;
+	out.tproxy_up_bytes = st ? st.up_tcp.bytes + st.up_udp.bytes : null;
+	out.tproxy_down_bytes = st ? st.down_tcp.bytes + st.down_udp.bytes : null;
+	out.tproxy_bytes = st ? out.tproxy_up_bytes + out.tproxy_down_bytes : null;
+	out.tproxy_packets = st ? st.up_tcp.packets + st.up_udp.packets + st.down_tcp.packets + st.down_udp.packets : null;
+	out.tproxy_tcp_bytes = st ? st.up_tcp.bytes + st.down_tcp.bytes : null;
+	out.tproxy_udp_bytes = st ? st.up_udp.bytes + st.down_udp.bytes : null;
+	// Another value means that the traffic totals started again: a new core resets them, which keeps the
+	// table, and clearing all firewall rules makes a new table, which keeps the core
+	out.table = (st && core) ? `${st.handle}-${core.pid}-${core.start}` : null;
 	out.active_devices = (index(sections.devices || '', 'set active_devices') < 0) ? null
 		: length(match(sections.devices, /([0-9a-f]{2}:){5}[0-9a-f]{2}/g) || []);
 	out.zapret_packets = out.zapret_tcp.packets + out.zapret_udp.packets;
@@ -714,27 +719,30 @@ function parse_nft_counters_from(sections) {
 
 // Single batched nft snapshot (1 shell fork instead of 6 separate nft calls per poll).
 // -t leaves out the elements of sets, there can be tens of thousands of networks in them
-function nft_snapshot() {
+function nft_snapshot(core) {
 	let sep_d = '===BF_NFT_DSTNAT===';
 	let sep_b = '===BF_NFT_BREAKFREE===';
+	let sep_s = '===BF_NFT_STATS===';
 	let sep_z = '===BF_NFT_ZAPRET===';
 	let sep_v = '===BF_NFT_DEVICES===';
-	let cmd = `for c in forward acl protected strict; do nft list chain inet breakfree_guard $c 2>/dev/null; done; printf '\\n${sep_d}\\n'; nft list chain inet fw4 dstnat 2>/dev/null; printf '\\n${sep_b}\\n'; nft -t -a list table inet breakfree 2>/dev/null; printf '\\n${sep_z}\\n'; nft -t list table inet breakfree_zapret 2>/dev/null; printf '\\n${sep_v}\\n'; nft list set inet breakfree active_devices 2>/dev/null`;
+	let cmd = `for c in forward acl protected strict; do nft list chain inet breakfree_guard $c 2>/dev/null; done; printf '\\n${sep_d}\\n'; nft list chain inet fw4 dstnat 2>/dev/null; printf '\\n${sep_b}\\n'; nft -t list table inet breakfree 2>/dev/null; printf '\\n${sep_s}\\n'; nft -a list table inet breakfree_stats 2>/dev/null; printf '\\n${sep_z}\\n'; nft -t list table inet breakfree_zapret 2>/dev/null; printf '\\n${sep_v}\\n'; nft list set inet breakfree active_devices 2>/dev/null`;
 	let p = fs.popen(cmd, 'r');
 	let raw = '';
 	if (p) {
 		raw = p.read('all') ?? '';
 		p.close();
 	}
-	let sections = { forward: '', dstnat: '', breakfree: '', zapret: '', devices: '' };
+	let sections = { forward: '', dstnat: '', breakfree: '', stats: '', zapret: '', devices: '' };
 	let i_d = index(raw, sep_d);
 	let i_b = index(raw, sep_b);
+	let i_s = index(raw, sep_s);
 	let i_z = index(raw, sep_z);
 	let i_v = index(raw, sep_v);
-	if (i_d >= 0 && i_b > i_d && i_z > i_b && i_v > i_z) {
+	if (i_d >= 0 && i_b > i_d && i_s > i_b && i_z > i_s && i_v > i_z) {
 		sections.forward = substr(raw, 0, i_d);
 		sections.dstnat = substr(raw, i_d + length(sep_d), i_b - i_d - length(sep_d));
-		sections.breakfree = substr(raw, i_b + length(sep_b), i_z - i_b - length(sep_b));
+		sections.breakfree = substr(raw, i_b + length(sep_b), i_s - i_b - length(sep_b));
+		sections.stats = substr(raw, i_s + length(sep_s), i_z - i_s - length(sep_s));
 		sections.zapret = substr(raw, i_z + length(sep_z), i_v - i_z - length(sep_z));
 		sections.devices = substr(raw, i_v + length(sep_v));
 	}
@@ -752,7 +760,7 @@ function nft_snapshot() {
 		strict_gate,
 		strict_nft,
 		dns_hijack_active,
-		counters: parse_nft_counters_from(sections)
+		counters: parse_nft_counters_from(sections, core)
 	};
 }
 
@@ -947,7 +955,7 @@ function live(opts) {
 	let attached = dns_info.dnscrypt.attached;
 	let blocked_count = count_lines(`${DIR}/blocked-names.txt`);
 	let allowed_count = count_lines(`${DIR}/allowed-names.txt`);
-	let snap = nft_snapshot();
+	let snap = nft_snapshot(proc.core_start_ticks != null ? { pid: proc.core_pid, start: proc.core_start_ticks } : null);
 	let breakfree_nft = snap.breakfree_nft;
 	let zapret_nft = snap.zapret_nft;
 	let debug_until_txt = fs.readfile(`${RUN}/debug-until`);

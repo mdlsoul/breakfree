@@ -98,8 +98,13 @@ report "connections work, fragments stay fragments, no LAN address on the wire" 
 
 # The same traffic with the rules of 1.0.0 must fail, otherwise the checks above prove nothing
 sed -e '/chain predefrag/,/^  }/d' -e 's/priority srcnat + 1/priority mangle + 5/' $RUN/zapret.nft > /tmp/old.nft
-nft -f /tmp/old.nft
-count_on; traffic
+# A WAN event of the boot (wan6 comes up late) can load the right rules again meanwhile: then measure once more
+for _ in 1 2 3 4 5; do
+	nft -f /tmp/old.nft
+	count_on; traffic
+	nft list chain inet breakfree_zapret predefrag >/dev/null 2>&1 || break
+	ms 1000
+done
 begin
 [ "$(n left-ipv4-tcp)" -lt "$(n sent-ipv4-tcp)" ] && [ "$(eperm)" -gt 0 ] || bad "nothing dropped"
 report "control: with the old rules fw4 drops packets of nfqws2" $ok "$why $(summary)"
@@ -189,13 +194,73 @@ telemetry xray
 begin
 # A long download opens no new connection: it alone must keep the device in the list
 (l curl -sS -m 30 --limit-rate 1M -o /dev/null "http://$D4:443/big") & ms 1500
-live; t1=$(v counters.table)
 nft flush set inet breakfree active_devices; ms 1500; live
 [ "$(v counters.active_devices)" = 1 ] || bad "a running download does not count"
 wait $!
-uci add_list breakfree.r_plain.entry=domain:telemetry.test; commit; bf reload; wait_core; live
-[ -n "$t1" ] && [ "$(v counters.table)" != "$t1" ] || bad "a new table is not visible"
-report "a running download keeps the device active, new counters are recognized" $ok "$why"
+report "a running download keeps the device active" $ok "$why"
+
+# Traffic totals live as long as the core: the period (counters.table) and the numbers must agree on that
+mark() { live; P=$(v counters.table) D=$(v counters.tproxy_down_bytes) U=$(v counters.tproxy_up_bytes) PID=$(core_pid); }
+kept() { # what: same core, same period, nothing lost
+	local p="$P" d="$D" u="$U" pid="$PID"
+	mark
+	[ -n "$P" ] && [ "$P" = "$p" ] && [ "$PID" = "$pid" ] && [ "$D" -ge "$d" ] && [ "$U" -ge "$u" ] || bad "$1: $p $d/$u -> $P $D/$U"
+}
+new_core() { # old PID: a reload returns before procd has replaced the core, and the old one still listens
+	local i=0 p
+	while [ $i -lt 100 ]; do
+		p=$(core_pid)
+		[ -n "$p" ] && [ "$p" != "$1" ] && { wait_core; return; }
+		ms 200; i=$((i + 1))
+	done
+	bad "the core was not replaced"
+	return 1
+}
+restarted() { # what: another period, the 8 MB of the last one are gone
+	local p="$P"
+	mark
+	[ -n "$P" ] && [ "$P" != "$p" ] && [ "$D" -lt 1000000 ] || bad "$1: $p -> $P $D/$U"
+}
+big() { [ "$(l curl -sS -m 30 -o /dev/null -w '%{size_download}' "http://$D4:443/big" 2>&1)" = 8388608 ] || bad "download"; }
+begin
+big; mark; [ "$D" -ge 8388608 ] || bad "nothing counted: $D"; d0=$D
+bf reload; kept "reload"; bf reload; kept "second reload"
+old=$(sha256sum < $RUN/tproxy.nft)
+uci set breakfree.main.bypass_tcp_ports=5678; commit; bf reload; kept "other rules, same core"
+[ "$(sha256sum < $RUN/tproxy.nft)" != "$old" ] || bad "the rules did not change"
+fw4 -q reload; kept "fw4 reload"
+/etc/init.d/firewall restart >/dev/null 2>&1; kept "firewall restart"
+big; mark; [ $((D - d0)) -ge 8388608 ] && [ $((D - d0)) -le 9250000 ] || bad "counted $((D - d0)) after the reloads"
+report "traffic totals survive reloads of breakfree and the firewall, and count once afterwards" $ok "$why"
+begin
+/etc/init.d/firewall stop >/dev/null 2>&1; live
+[ -z "$(v counters.tproxy_bytes)" ] || bad "totals without a table"
+/etc/init.d/firewall start >/dev/null 2>&1; pid=$PID; restarted "firewall stop and start"
+[ "$PID" = "$pid" ] || bad "the core was restarted"
+big; mark; [ "$D" -ge 8388608 ] || bad "no counting after firewall start: $D"
+core=$(sha256sum < $RUN/core.json); pid=$PID
+bf reload --force-core; new_core "$pid"; restarted "forced restart"
+[ "$PID" != "$pid" ] && [ "$(sha256sum < $RUN/core.json)" = "$core" ] || bad "not a restart with the same config"
+big; mark; pid=$PID
+uci add_list breakfree.r_plain.entry=domain:telemetry.test; commit; bf reload; new_core "$pid"; restarted "new core config"
+[ "$PID" != "$pid" ] || bad "a new domain did not restart the core"
+report "a new core and a full firewall stop start new totals" $ok "$why"
+begin
+# The guard drops nothing here: what the core never sees must not be in the totals, what it blocks itself must
+total() { live; echo "$(v counters.tproxy_up_bytes) $(v counters.active_devices)"; }
+nft flush set inet breakfree active_devices; a=$(total)
+[ "$(get "$D4:5222")" = 200 ] || bad "bypassed port"
+[ "$(total)" = "$a" ] || bad "bypassed traffic is counted: $a -> $(total)"
+l /tmp/leakgen burst $B4 443 5 100 >/dev/null; ms 200; b=$(total)
+[ "$b" = "$((${a% *} + 640)) 0" ] || bad "blocked UDP: $a -> $b"
+report "bypassed traffic is not counted, blocked UDP is counted but does not make a device active" $ok "$why"
+begin
+# The totals of the last core must not pass for those of the new one
+big; : > /tmp/bf.err; pid=$(core_pid); nft_fault_on '*"reset counters"*'; bf reload --force-core; new_core "$pid"; nft_fault_off; live
+[ -z "$(v counters.tproxy_bytes)" ] && [ "$(v proxy.up)" = true ] && [ "$(get "$D4:443")" = 200 ] || bad "after a failed reset: $(v counters.tproxy_bytes) $(v proxy.up)"
+logread | grep -q 'cannot reset the traffic counters' || bad "not in the log"
+bf reload; big; mark; [ "$D" -ge 8388608 ] && [ "$D" -lt 9250000 ] && [ ! -s /tmp/bf.err ] || bad "not back: $D $(cat /tmp/bf.err)"
+report "totals that cannot be reset are hidden until the rules are loaded again" $ok "$why"
 begin
 # The list of devices is only for show: when it is full, traffic must still reach the core
 { echo 'flush set inet breakfree active_devices'; i=0; while [ $i -lt 1024 ]; do printf 'add element inet breakfree active_devices { 02:00:00:00:%02x:%02x }\n' $((i / 256)) $((i % 256)); i=$((i + 1)); done; } | nft -f - || bad "cannot fill the set"
@@ -203,7 +268,7 @@ begin
 l /tmp/leakgen ask $D4 443 10 >/dev/null || bad "UDP stopped"
 report "a full device list does not stop traffic" $ok "$why"
 if sing-box version 2>/dev/null | grep -Eq '^sing-box version 1\.(1[2-9]|[2-9][0-9])\.'; then
-	uci set breakfree.main.core=sing-box; commit; bf reload; CORE=sing-box; wait_core; ms 1000
+	uci set breakfree.main.core=sing-box; commit; bf reload; CORE=sing-box; new_core ""; ms 1000
 	telemetry sing-box
 fi
 

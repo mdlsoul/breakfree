@@ -471,7 +471,7 @@ return view.extend({
 				: bf.fmtCount(n);
 		};
 		const counterRows = [
-			[ _('Captured TProxy traffic'), c.ok ? _('%s (TCP %s, UDP %s)').format(bf.fmtBytes(c.tproxy_bytes || 0), bf.fmtBytes(c.tproxy_tcp_bytes || 0), bf.fmtBytes(c.tproxy_udp_bytes || 0)) : '-' ],
+			[ _('Captured TProxy traffic'), (c.ok && c.tproxy_bytes != null) ? _('%s (TCP %s, UDP %s)').format(bf.fmtBytes(c.tproxy_bytes), bf.fmtBytes(c.tproxy_tcp_bytes || 0), bf.fmtBytes(c.tproxy_udp_bytes || 0)) : '-' ],
 			[ _('Stale FakeDNS packets blocked'), fmtCounterVal(c.fakedns_blocked_packets) ],
 			[ _('LAN DNS queries redirected'), fmtCounterVal(c.dns_intercept_packets) ],
 			[ _('Strict IP leak protection drops'), fmtCounterVal(c.strict_dropped_packets) ],
