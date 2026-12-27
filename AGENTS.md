@@ -27,36 +27,54 @@
   Load modules only through `load.uc` (one copy per process). Waits in `ucode` use `sleep(ms)`: BusyBox `sleep` has no fractions.
 - `awg/`: Go program `breakfree-awg` (own feed package): one AmneziaWG tunnel per process, offered to the core as SOCKS5 on 127.0.0.1. No network interface, no routes. `testpeer/` is the server for tests. `awg.uc` in the core package writes its configs.
 - `luci-app-breakfree/`: LuCI web UI package (`Makefile`, JS views under `htdocs/luci-static/resources/view/breakfree/`, shared helpers + CSS under `htdocs/luci-static/resources/breakfree/`, `rpcd` ucode backend `root/usr/share/rpcd/ucode/luci.breakfree`, Russian translation `po/ru/breakfree.po`, ACL and menu JSON).
-- `scripts/`: Packaging (`build.sh`, `build-ipk.sh`, `sdk-build.sh`), signed APK/opkg feed & site assembly (`build-feed.sh`, `dep-notices.py`), router installer/updater (`install.sh`).
+- `scripts/`: Packaging (`build.sh`, `build-ipk.sh`, `sdk-build.sh`), signed APK/opkg feed & site assembly (`build-feed.sh`, `dep-notices.py`), host verification (`check.sh`), release notes (`release-notes.py`), CI path scope (`ci-scope.sh`), router installer/updater (`install.sh`).
 - `skills/`: External AI-agent router setup and migration skill (`skills/breakfree/SKILL.md` and `skills/breakfree/references/`), published at the same path on GitHub Pages.
-- `tests/`: Host-side unit tests (`tests/unit/run.sh`) and QEMU OpenWrt integration suite (`tests/integration/`).
-- `site/`: Website generator, landing page, and styles (`site/build.py` renders `docs/`, `skills/breakfree/`, and `llms.txt` for GitHub Pages; needs `markdown-it-py`). `site/diagrams.py` draws the route diagrams, `site/screenshots.sh` retakes the numbered UI pictures in `docs/images/`.
+- `tests/`: Host-side unit tests (`tests/unit/run.sh`), QEMU OpenWrt integration suites (`tests/integration/`), and browser UI smoke (`tests/ui/smoke.sh`).
+- `site/`: Website generator, landing page, and styles (`site/build.py` renders `docs/`, `skills/breakfree/`, and `llms.txt` for GitHub Pages; needs `markdown-it-py`). `site/diagrams.py` draws the route diagrams, `site/screenshots.sh` retakes the UI pictures in `docs/images/`, `site/check-layout.mjs` checks desktop and mobile overflow.
 - `docs/`: User guides (EN + RU), `ARCHITECTURE.md`, and pictures. Short texts, the picture explains first; no "encrypted DNS" in Russian texts, the feature is «безопасный DNS».
+- `CHANGELOG.md`: Release notes per `## vX.Y.Z` section, validated and published automatically by `.github/workflows/release.yml`.
+
+## Git & Release Flow
+
+- **Always use GitHub PRs**: never push changes directly to `main`. Cut `feat/*`, `fix/*`, `docs/*`, or `chore/*` branches off `main` (or off `release/X.Y.Z` when bundling a release), run `sh scripts/check.sh`, push the branch, and open a PR.
+- **CI scoping**: `ci.yml` cancels stale in-progress PR runs and classifies changed paths via `scripts/ci-scope.sh`. Tooling/unit-test PRs run host checks only; docs/site/skill PRs also run desktop & mobile layout checks (light + dark); package, UI, AWG, build, integration-test, and CI PRs run the full QEMU matrix. Pushes to `main` and `release/*`, PRs from `release/*`, and release tags always run the full matrix.
+- **Releasing `vX.Y.Z`**:
+  1. Cut `release/X.Y.Z` off `main`, bump versions in `breakfree/Makefile`, `luci-app-breakfree/Makefile`, `skills/breakfree/SKILL.md` (`target_breakfree_version` and the inline version check), and `skills/breakfree/references/migration.md`, and add `## vX.Y.Z` to `CHANGELOG.md`.
+  2. Verify locally with `sh scripts/check.sh`, open a `release/X.Y.Z` -> `main` PR, and wait for full CI and review.
+  3. Merge the PR on GitHub (deleting the branch), pull `main`, and push an annotated tag `git tag -a vX.Y.Z -m "breakfree X.Y.Z" && git push origin vX.Y.Z` to trigger `.github/workflows/release.yml`.
 
 ## Build & Test Commands
 
 ```sh
+# One-command host verification (unit tests, version parity, msgfmt -c, Go -race, site build, light+dark layout)
+sh scripts/check.sh
+# Quick host check without Go -race or Chromium layout checks
+sh scripts/check.sh --fast
+
 # Build noarch .apk and .ipk packages via OpenWrt 25.12 SDK
 sh scripts/build.sh
 
-# Build the website; fails on broken links, anchors and images
-python3 site/build.py --out /tmp/bf-site
-# Find cut off content on a desktop and a phone; with a second argument it also saves pictures of all pages
-node site/check-layout.mjs /tmp/bf-site
+# Regenerate diagrams, retake UI screenshots, or capture light+dark site screenshots for visual review
+python3 site/diagrams.py
+sh site/screenshots.sh --lang ru --only ui-status
+sh scripts/check.sh --shots /tmp/bf-shots
 
-# Run host-side unit tests (JS entry/validator, syntax, ucode, skills, and site checks)
-sh tests/unit/run.sh
+# Disposable QEMU OpenWrt sandbox (SSH 127.0.0.1:15612, LuCI http://127.0.0.1:18270; VM reaches host at 10.0.2.2)
+sh tests/integration/qemu-vm.sh --instance 90 start
+python3 -m http.server 8765 --directory skills/breakfree &   # inside VM: curl http://10.0.2.2:8765/SKILL.md
+sh tests/integration/qemu-vm.sh --instance 90 ssh "uname -a"
+sh tests/integration/qemu-vm.sh --instance 90 stop
 
-# Run full QEMU OpenWrt integration suite (downloads official OpenWrt image automatically)
+# Full QEMU OpenWrt integration suite (downloads official OpenWrt image automatically)
 sh tests/integration/run.sh --standalone --instance 8
 
-# Count real packets that bypass the proxy while settings change (kill-switch, routing or lifecycle changes)
+# Packet-level kill-switch leak suite (xray / sing-box, per_service / strict)
 sh tests/integration/leak.sh --instance 20 --core xray --mode per_service
 
-# Real nfqws2 packets through fw4 (IPv4, IPv6, LAN and router), IP lists in its arguments, UDP bursts
+# Real nfqws2 packets through fw4 (IPv4, IPv6, LAN and router), IP lists, UDP bursts
 sh tests/integration/packets.sh --instance 80
 
-# AmneziaWG nodes, WARP setup with a fake registration, and what happens when a tunnel dies
+# AmneziaWG nodes, WARP setup with a fake registration, and tunnel loss
 sh tests/integration/awg.sh --instance 60 --core xray --mode per_service
 
 # DNS setup, rollback, lists, subscriptions, updates, bridge, uninstall and restore
