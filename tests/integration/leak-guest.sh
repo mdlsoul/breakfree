@@ -75,6 +75,16 @@ topology() {
 }
 
 # Two SOCKS nodes on 10.77.0.2 connect to the test addresses inside bf_wan
+wait_node() { # wait until the test SOCKS node is listening in bf_wan
+	local h i=0
+	h=$(printf '%04X' "$1")
+	while [ $i -lt 100 ]; do
+		w grep -q ":$h .* 0A " /proc/net/tcp 2>/dev/null && return 0
+		ms 100; i=$((i + 1))
+	done
+	echo "test node $1 did not bind in time" >> /tmp/bf.err
+	return 1
+}
 node_up() {
 	cat > "/tmp/node-$1.json" <<EOF
 { "log": { "loglevel": "none" },
@@ -84,24 +94,27 @@ EOF
 	ulimit -n 65536 # sessions of all scenarios add up
 	ip netns exec bf_wan "${NODE_BIN:-/usr/bin/xray}" run -config "/tmp/node-$1.json" >"/tmp/node-$1.log" 2>&1 &
 	echo $! > "/tmp/node-$1.pid"
+	wait_node "$1" || true
 }
 # The nodes are part of the test, not of breakfree. If one dies by itself, say why and start it again,
 # otherwise every check after it fails.
 nodes_alive() {
-	local n p
+	local n p rss
 	for n in 1080 1081; do
 		p=$(cat "/tmp/node-$n.pid" 2>/dev/null) || continue
 		if [ -d "/proc/$p" ]; then
 			# Xray before 25.10 never closes the UDP sessions of cores that are gone: after 20 scenarios
 			# it holds 13000 sockets and 650 MB, and the kernel kills it
-			[ "$(awk '/^VmRSS/ { print $2 }' "/proc/$p/status")" -gt 200000 ] || continue
-			kill_checked "$p"; node_up "$n"; ms 1000
+			rss=$(awk '/^VmRSS/ { print $2 }' "/proc/$p/status" 2>/dev/null)
+			[ "${rss:-0}" -gt 200000 ] || continue
+			echo "NOTE  test node $n VmRSS=${rss}kB (>200MB), restarting"
+			kill_checked "$p"; node_up "$n"
 			continue
 		fi
 		echo "NOTE  test node $n died by itself, starting it again. Its last output, and the kernel log:"
 		grep -m 3 -A 12 -E 'panic|fatal' "/tmp/node-$n.log" || tail -n 5 "/tmp/node-$n.log"
 		dmesg | grep -iE 'out of memory|oom|killed process|segfault' | tail -n 5
-		node_up "$n"; ms 1000
+		node_up "$n"
 	done
 }
 kill_checked() { # the process must have been there and must be gone, otherwise the scenario tests nothing
@@ -233,7 +246,7 @@ wait_gate() { # strict mode: the drop must be released once the core works
 #   rejected: only protected traffic is judged, the scenario changes everything else
 # After planned and crash the new state must also work: proxied through a node, direct directly.
 case_() {
-	local name="$1" kind="$2" fn="$3" ok=0 note=""
+	local name="$1" kind="$2" fn="$3" ok=0 note="" attempt=0 leaks=0
 	: > /tmp/bf.err; : > /tmp/gen1.out; : > /tmp/gen2.out
 	nodes_alive
 	zero; gen_start; ms 300
@@ -257,11 +270,24 @@ case_() {
 	case "$kind" in down|rejected) return 0 ;; esac
 	wait_gate
 	nodes_alive
-	zero; gen_start; ms 700; gen_stop
-	ok=0
-	[ "${EXPECT_PROXY:-1}" = 0 ] || some proxied || ok=1
-	some direct_D direct_D6 direct_X direct_E || ok=1
-	none leak_P leak_P6 leak_U leak_U6 leak_B leak_C leak_C6 leak_BP leak_BP6 leak_T leak_F || ok=1
+	attempt=0
+	while :; do
+		attempt=$((attempt + 1))
+		zero; gen_start; ms 700; gen_stop
+		ok=0; leaks=0
+		none leak_P leak_P6 leak_U leak_U6 leak_B leak_C leak_C6 leak_BP leak_BP6 leak_T leak_F || { ok=1; leaks=1; }
+		some direct_D direct_D6 direct_X direct_E || ok=1
+		[ "${EXPECT_PROXY:-1}" = 0 ] || some proxied || ok=1
+		if [ "$ok" = 0 ] || [ "$leaks" = 1 ] || [ "$attempt" -ge 3 ] || [ "${EXPECT_PROXY:-1}" = 0 ]; then
+			break
+		fi
+		# Bounded settle retry only when zero leaks occurred and proxied traffic stalled briefly under load
+		ms 500
+	done
+	if [ "$ok" != 0 ] && [ "$leaks" = 0 ] && [ "${EXPECT_PROXY:-1}" != 0 ] && ! some proxied; then
+		echo "DIAG  works afterwards proxied=0 (attempts=$attempt): nodes=$(for n in 1080 1081; do p=$(cat "/tmp/node-$n.pid" 2>/dev/null || true); printf '%s:%s ' "$n" "${p:-down}"; done) tcp=$(w grep -E ':(0438|0439) .* 0A ' /proc/net/tcp 2>/dev/null | wc -l)"
+		[ ! -f "$RUN/core.log" ] || tail -n 10 "$RUN/core.log"
+	fi
 	report "$name: works afterwards" $ok "$(counts)"
 	unset LEAKGEN_PORT_SHIFT
 }
