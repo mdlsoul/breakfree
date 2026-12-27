@@ -355,13 +355,11 @@ return view.extend({
 					feedbackEl.textContent = _('%s: update cancelled.').format(subLabel);
 				else
 					feedbackEl.textContent = e.message || String(e);
-			}).then(() => {
+			}).then(() => Promise.all([ uci.load('breakfree'), bf.callStatus() ]).then(([ , fresh ]) => {
 				updatingSubs.delete(sid);
-				return Promise.all([ uci.load('breakfree'), bf.callStatus() ]).then(([ , fresh ]) => {
-					if (fresh) stData = fresh;
-					renderAll();
-				}).catch(() => {});
-			}).finally(() => {
+				if (fresh) stData = fresh;
+				renderAll();
+			}).catch(() => {})).finally(() => {
 				updatingSubs.delete(sid);
 				if (btnEl) btnEl.disabled = false;
 			});
@@ -1747,10 +1745,9 @@ return view.extend({
 				'class': 'btn bf-btn-sm',
 				'hidden': 'hidden',
 				'click': () => {
-					if (previewJobId) {
-						cancelPreviewBtn.disabled = true;
-						bf.callJobCancel(previewJobId).catch(() => {});
-					}
+					cancelRunningPreview();
+					previewSummaryEl.textContent = '';
+					previewErrEl.textContent = _('Preview cancelled.');
 				}
 			}, [ bf.text(_('Cancel')) ]);
 

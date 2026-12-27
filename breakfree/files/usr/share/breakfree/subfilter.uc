@@ -496,7 +496,7 @@ function liveness_verdict(node, method) {
 }
 
 function node_visibility(node, comp, lv_method, explicit_refs, pre_verdict) {
-	let tr = pre_verdict || ((comp && comp.ok) ? comp.test(node) : { keep: true, reason: null });
+	let tr = pre_verdict || (comp ? comp.test(node) : { keep: true, reason: null });
 	if (!tr.keep)
 		return { visible: false, protected_ref: false, dyn_eligible: false, reason: tr.reason };
 	let lv = liveness_verdict(node, lv_method);

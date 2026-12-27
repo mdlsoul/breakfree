@@ -2685,6 +2685,9 @@ check "T18.1 subfilter liveness helpers, UDP-only classification, explicit refs,
 	let v_hide = sf.node_visibility(dead, comp_all, \"tcp\", {});
 	let v_prot = sf.node_visibility(dead, comp_all, \"tcp\", { n1: true });
 	if (v_hide.visible || !v_prot.visible || !v_prot.protected_ref || v_prot.dyn_eligible) exit(14);
+	let comp_bad = sf.compile({ name_match: \"regex\", include: [ \"[unterminated\" ] });
+	let v_bad = sf.node_visibility({ id: \"n_ok\", address: \"198.51.100.1\", port: \"443\", enabled: \"1\" }, comp_bad, \"off\", {});
+	if (comp_bad.ok || v_bad.visible || v_bad.dyn_eligible || v_bad.reason != \"invalid_filter\") exit(15);
 "'
 
 check "T18.2 subscription liveness update (Model B cache, UDP skip, protected refs, 0-passed & emptied-balancer fail-safes)" sh -c '
@@ -2986,6 +2989,13 @@ check "T18.4 probe DNS regressions: uppercase IPv6 literal, local DNS error -> i
 		if (!bt_pol.ok || !bt_pol.results?.n_blk?.inconclusive || bt_pol.results?.n_blk?.reason != \"dns_policy\") exit(7);
 		let sg_pol = pr.probe_single_node(n_blk, \"urltest\", ctx_blk, st);
 		if (!sg_pol.inconclusive || sg_pol.reason != \"dns_policy\") exit(8);
+
+		// REFUSED/SERVFAIL (\"server can'\''t find ...: REFUSED\") must classify as error -> inconclusive, not nxdomain
+		let r_ref = pr.resolve_hosts_batch([ \"t18-refused.example.test\" ], blk_dns, false, st);
+		if (r_ref.results[\"t18-refused.example.test\"]?.status != \"error\") exit(9);
+		let n_ref = { id: \"n_ref\", name: \"RefDom\", enabled: \"1\", protocol: \"socks\", address: \"t18-refused.example.test\", port: \"1080\" };
+		let bt_ref = pr.batch_probe_nodes([ n_ref ], \"tcp\", st, { cfg, listen: blk_dns, caps });
+		if (!bt_ref.ok || !bt_ref.results?.n_ref?.inconclusive || bt_ref.results?.n_ref?.reason != \"dns_error\") exit(10);
 	" || rc=$?
 
 	kill "$dm_pid" 2>/dev/null; wait "$dm_pid" 2>/dev/null || true

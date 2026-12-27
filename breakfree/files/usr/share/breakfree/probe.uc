@@ -912,8 +912,8 @@ function resolve_hosts_batch(raw_hosts, listen, want_v6, st_mod, opts) {
 			let status = 'nodata';
 			if (length(addrs) > 0) status = 'ok';
 			else if (blocked || fake) status = 'dns_policy';
+			else if (match(out, /timed out|connection refused|is unreachable|: (SERVFAIL|REFUSED)/i)) status = 'error';
 			else if (match(out, /NXDOMAIN|can't find/)) status = 'nxdomain';
-			else if (match(out, /timed out|connection refused|is unreachable|SERVFAIL|REFUSED/i)) status = 'error';
 			results[entry.item.low] = { status, addresses: addrs, v4, v6, blocked, fake };
 			done++;
 		}
