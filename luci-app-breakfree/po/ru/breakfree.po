@@ -5829,3 +5829,9 @@ msgstr "Предпросмотр отменён."
 
 msgid "Failed last availability check (kept because it is in use)"
 msgstr "Не прошла последнюю проверку доступности (сохранена, так как используется)"
+
+msgid "Blocked by DNS policy"
+msgstr "Заблокировано правилом DNS"
+
+msgid "Local DNS lookup failed"
+msgstr "Ошибка локального DNS-запроса"
