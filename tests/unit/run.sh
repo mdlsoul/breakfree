@@ -46,6 +46,7 @@ for f in \
 	"$ROOT/tests/integration/packets.sh" \
 	"$ROOT/tests/integration/packets-guest.sh" \
 	"$ROOT/tests/ui/smoke.sh" \
+	"$ROOT/tests/unit/test_tproxy_stats.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/dnscrypt.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/zapret.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/tproxy.sh" \
@@ -129,6 +130,12 @@ if [ -f "$ROOT/tests/unit/test_sub_ui.js" ]; then
 	else
 		fail "test_sub_ui.js failed"
 	fi
+fi
+
+if sh "$ROOT/tests/unit/test_tproxy_stats.sh"; then
+	ok "tproxy.sh resets the traffic totals only for a new core"
+else
+	fail "test_tproxy_stats.sh failed"
 fi
 
 # 5. ucode POSIX-ERE regex check (ucode does not support /m, (?:, \s, \d, \w)

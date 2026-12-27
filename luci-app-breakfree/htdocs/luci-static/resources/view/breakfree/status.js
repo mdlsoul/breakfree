@@ -187,7 +187,7 @@ return view.extend({
 			E('div', { 'class': 'bf-stat' }, [ E('div', { 'class': 'bf-meta' }, [ bf.text(_('Core uptime')) ]), statUptimeEl ])
 		]));
 		summaryBox.appendChild(E('div', { 'class': 'bf-meta bf-stats-note' }, [
-			bf.text(_('Traffic and firewall counters reset when firewall rules reload.'))
+			bf.text(_('Captured traffic resets when the core restarts or all firewall rules are cleared. Firewall counters may reset on reload.'))
 		]));
 		summaryBox.appendChild(summaryFeedback);
 
@@ -1230,7 +1230,7 @@ return view.extend({
 				const sec = prevSample ? (nowMs - prevSample.ts) / 1000 : 0;
 				statTrafficEl.textContent = bf.fmtBytes(now.up + now.down);
 				dom.content(statTrafficSubEl, [ renderMetricPair('↓ ' + bf.fmtBytes(now.down), '↑ ' + bf.fmtBytes(now.up)) ]);
-				// Loading the rules again makes a new table with new counters
+				// Another value of table: the totals started again, with a new core or after all rules were cleared
 				if (sec >= 1 && sec <= 20 && now.table === prevSample.table && now.up >= prevSample.up && now.down >= prevSample.down) {
 					const up = (now.up - prevSample.up) / sec;
 					const down = (now.down - prevSample.down) / sec;

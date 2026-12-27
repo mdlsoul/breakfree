@@ -2415,6 +2415,31 @@ check "T15.9 the support archive hides MAC addresses of active devices" sh -c '
 	tar -xzOf "$f" | grep -qi "02:00:5e:10:20:30" && exit 4
 	rm -f "$f"
 '
+check "T15.10 traffic totals: loading the rules again keeps them, a missing or damaged table is shown as unavailable" sh -c '
+	A=/var/run/breakfree/fw4.d/20-tproxy.nft
+	field() { ucode -e "let c = loadfile(\"/usr/share/breakfree/status.uc\")().live({ slim: true }); printf(\"%J\", c.$1)"; }
+	nft list table inet breakfree_stats >/dev/null || exit 1
+	# Known values: named counters can be created with them
+	nft delete table inet breakfree_stats
+	nft -f - <<EOT || exit 2
+table inet breakfree_stats {
+	counter up_tcp { packets 1 bytes 100 }
+	counter up_udp { packets 2 bytes 20 }
+	counter down_tcp { packets 3 bytes 3000 }
+	counter down_udp { packets 4 bytes 400 }
+}
+EOT
+	[ "$(field counters.tproxy_bytes)" = null ] || { echo "counters without rules are shown"; exit 3; }
+	nft -f $A && nft -f $A && fw4 -q reload || exit 4
+	[ "$(nft list table inet breakfree_stats | grep -c "counter name")" = 4 ] || { echo "rules are doubled"; exit 5; }
+	got="$(field counters.tproxy_up_bytes) $(field counters.tproxy_down_bytes) $(field counters.tproxy_tcp_bytes) $(field counters.tproxy_udp_bytes) $(field counters.tproxy_bytes) $(field counters.tproxy_packets) $(field counters.reply_udp.bytes)"
+	[ "$got" = "120 3400 3100 420 3520 10 400" ] || { echo "$got"; exit 6; }
+	nft delete table inet breakfree_stats
+	[ "$(field counters.tproxy_bytes)$(field counters.table)" = nullnull ] && [ "$(field counters.blocked_packets)" -ge 0 ] && [ "$(field proxy.nft)" = true ] || exit 7
+	# An emptied capture table comes back with the next reload
+	nft flush table inet breakfree; /etc/init.d/breakfree reload >/dev/null 2>&1
+	nft list chain inet breakfree prerouting | grep -q "breakfree: tproxy real v4 tcp" && [ "$(field counters.tproxy_bytes)" = 0 ] || exit 8
+'
 check "T15.8 status without nodes for pages that do not show them" sh -c 'ubus call luci.breakfree status "{\"skip_nodes\":true}" | jsonfilter -e "@.nodes[0].id" | grep -q . && exit 1; ubus call luci.breakfree status | jsonfilter -e "@.nodes[0].id" | grep -q .'
 
 # T16: short paths and caches must not change results
@@ -2659,7 +2684,7 @@ check "T10.2 dnscrypt-proxy still resolves DNS after uninstall" sh -c '
 	done
 	exit 1
 '
-check "T10.3 inet breakfree nft table removed" sh -c '! nft list table inet breakfree >/dev/null 2>&1'
+check "T10.3 inet breakfree and breakfree_stats nft tables removed" sh -c '! nft list table inet breakfree >/dev/null 2>&1 && ! nft list table inet breakfree_stats >/dev/null 2>&1'
 check "T10.4 guard table and fw4 includes removed" sh -c '! nft list table inet breakfree_guard >/dev/null 2>&1 && test ! -e /usr/share/nftables.d/chain-pre/dstnat/10-breakfree-guard.nft && test ! -e /usr/share/nftables.d/ruleset-post/10-breakfree.nft && fw4 -q check'
 check "T10.5 breakfree cron entries removed cleanly" sh -c '! grep -qE "# breakfree-(ttl|geodata|subs|lists)" /etc/crontabs/root 2>/dev/null'
 
