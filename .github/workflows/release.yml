@@ -81,6 +81,16 @@ jobs:
             exit 1
           fi
 
+      - name: Validate and extract release notes from CHANGELOG.md
+        if: github.event_name == 'push'
+        run: |
+          python3 scripts/release-notes.py \
+            --check \
+            --tag "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out "${RUNNER_TEMP}/release-notes.md"
+          cat "${RUNNER_TEMP}/release-notes.md"
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
@@ -146,6 +156,9 @@ jobs:
           fi
           mkdir -p release-assets
           cp -f dist/*.apk dist/*.ipk dist/SHA256SUMS feed-site/breakfree.pem feed-site/breakfree.usign.pub release-assets/
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            cp -f "${RUNNER_TEMP}/release-notes.md" release-assets/release-notes.md
+          fi
 
       - name: Upload release assets artifact
         if: github.event_name == 'push'
@@ -198,18 +211,29 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" \
-            release-assets/*.apk \
-            release-assets/*.ipk \
-            release-assets/SHA256SUMS \
-            release-assets/breakfree.pem \
-            release-assets/breakfree.usign.pub \
-            --title "breakfree ${TAG}" \
-            --generate-notes || \
-          gh release upload "$TAG" \
-            release-assets/*.apk \
-            release-assets/*.ipk \
-            release-assets/SHA256SUMS \
-            release-assets/breakfree.pem \
-            release-assets/breakfree.usign.pub \
-            --clobber
+          NOTES="release-assets/release-notes.md"
+          if [ ! -s "$NOTES" ]; then
+            echo "::error::Missing or empty release notes file: ${NOTES}"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "breakfree ${TAG}" \
+              --notes-file "$NOTES"
+            gh release upload "$TAG" \
+              release-assets/*.apk \
+              release-assets/*.ipk \
+              release-assets/SHA256SUMS \
+              release-assets/breakfree.pem \
+              release-assets/breakfree.usign.pub \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/*.apk \
+              release-assets/*.ipk \
+              release-assets/SHA256SUMS \
+              release-assets/breakfree.pem \
+              release-assets/breakfree.usign.pub \
+              --title "breakfree ${TAG}" \
+              --notes-file "$NOTES"
+          fi
