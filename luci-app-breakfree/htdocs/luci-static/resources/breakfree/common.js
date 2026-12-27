@@ -960,13 +960,20 @@ function pill(label, tone) {
 	}, [ text(label) ]);
 }
 
-// "N more" / "Show less" button under a list that is cut to its first lines
+// "N more" / "Show less" button under a list that is cut to its first lines.
+// onToggle draws the list again: the keyboard focus moves to the new button at the same place.
 function renderMoreButton(expanded, hidden, onToggle) {
 	return E('button', {
 		'type': 'button',
 		'class': 'bf-cell-link bf-bal-more',
 		'aria-expanded': expanded ? 'true' : 'false',
-		'click': onToggle
+		'click': (ev) => {
+			const root = ev.currentTarget.closest('.bf');
+			const buttons = () => Array.from(root?.querySelectorAll('.bf-bal-more') || []);
+			const idx = buttons().indexOf(ev.currentTarget);
+			onToggle();
+			buttons()[idx]?.focus();
+		}
 	}, [
 		E('span', { 'class': 'bf-bal-arrow', 'aria-hidden': 'true' }, [ text(expanded ? '▾' : '▸') ]),
 		text(expanded ? _('Show less') : _('%d more').format(hidden))
@@ -1000,7 +1007,7 @@ function renderBalancerMembers(members, opts) {
 			badge = E('span', { 'class': 'bf-bal-member-ms ' + cls }, [ text(ms != null ? _('%d ms').format(ms) : _('Healthy')) ]);
 		}
 		else if (mr) {
-			badge = E('span', { 'class': 'bf-bal-member-err bf-ms-bad' }, [ text(mr.error || _('Failed')) ]);
+			badge = E('span', { 'class': 'bf-bal-member-err bf-ms-bad' }, [ text(mr.error ? _(mr.error) : _('Failed')) ]);
 		}
 		return E('div', { 'class': 'bf-bal-member' + (m === active ? ' bf-bal-member-active' : '') }, [
 			E('span', { 'class': 'bf-bal-member-name' }, [ text(opts.label(m)) ]),

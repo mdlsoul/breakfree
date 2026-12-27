@@ -861,6 +861,10 @@
 	vertical-align: top;
 }
 
+.bf .bf-used-table .bf-col-node {
+	min-width: 170px;
+}
+
 .bf .bf-used-table .bf-col-act {
 	width: auto;
 }
@@ -890,8 +894,9 @@
 
 .bf .bf-bal-member {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: baseline;
-	gap: 8px;
+	gap: 2px 8px;
 	font-size: 0.88em;
 	line-height: 1.35;
 	color: var(--bf-muted);
@@ -911,6 +916,7 @@
 
 /* A long error wraps between words, not inside them */
 .bf .bf-bal-member-err {
+	min-width: 0;
 	overflow-wrap: break-word;
 }
 
@@ -1689,10 +1695,6 @@
 		grid-row: 1;
 	}
 
-	.bf .bf-item-mid:empty {
-		display: none;
-	}
-
 	.bf .bf-item-mid {
 		grid-column: 1;
 		grid-row: 2;
@@ -1706,6 +1708,14 @@
 		flex-wrap: wrap;
 		padding-inline-start: 24px;
 		padding-top: 2px;
+	}
+
+	.bf .bf-item-mid:empty {
+		display: none;
+	}
+
+	.bf .bf-item-mid:empty + .bf-item-actions {
+		grid-row: 2;
 	}
 
 	.bf .bf-item.bf-item-no-check .bf-item-mid,
@@ -1814,6 +1824,7 @@
 	.bf .bf-nodes-table .bf-col-node {
 		grid-column: 2;
 		grid-row: 1;
+		min-width: 0;
 	}
 
 	.bf .bf-nodes-table .bf-col-proto,

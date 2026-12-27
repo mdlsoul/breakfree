@@ -121,7 +121,12 @@ return view.extend({
 		const latencyCache = {}; // { [sid]: { [method]: { loading, res, ts } } }
 		const latencyDom = {};
 		const balCache = {};
+		const balRuns = {}; // Number of the last test per balancer; an older test must not write its result
 		const openBals = {};
+		const resetBalTest = (bid) => {
+			delete balCache[bid];
+			balRuns[bid] = (balRuns[bid] || 0) + 1;
+		};
 		const selectedIds = new Set();
 		let testMethod = loadTestMethod(); // 'urltest' | 'tcp' | 'icmp'
 		let sortMode = 'default'; // 'default' | 'latency'
@@ -238,6 +243,7 @@ return view.extend({
 			feedbackEl,
 			onApplied: (st) => {
 				if (st) stData = st;
+				Object.keys(balCache).forEach(resetBalTest);
 				renderAll();
 			},
 			onReverted: () => {
@@ -2196,7 +2202,7 @@ return view.extend({
 								setOrUnset('sub_security', chosenSubs.length ? subSecChips.values() : []);
 								const capVal = Math.max(1, Math.min(64, parseInt(subMaxInp.value, 10) || 30));
 								setOrUnset('sub_max', chosenSubs.length ? String(capVal) : '');
-								delete balCache[id]; // Results of the old settings
+								resetBalTest(id); // Results of the old settings
 								ui.hideModal();
 								if (isNew) activeTab = 'balancers';
 								commitAndApply(isNew ? _('Adding balancer...') : _('Saving balancer...'));
@@ -3081,12 +3087,16 @@ return view.extend({
 					: null;
 
 				const runTest = () => {
+					resetBalTest(bid);
+					const run = balRuns[bid];
 					balCache[bid] = { loading: true };
 					renderBody();
 					bf.callTestBalancer(bid, 'urltest').then((res) => {
+						if (balRuns[bid] !== run) return;
 						balCache[bid] = { loading: false, res };
 						renderBody();
 					}).catch((e) => {
+						if (balRuns[bid] !== run) return;
 						balCache[bid] = { loading: false, res: { ok: false, healthy: 0, total: members.length, error: e.message || String(e) } };
 						renderBody();
 					});
