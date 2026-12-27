@@ -28,9 +28,15 @@ for f in \
 	"$ROOT/scripts/build-ipk.sh" \
 	"$ROOT/scripts/sdk-build.sh" \
 	"$ROOT/scripts/build-feed.sh" \
+	"$ROOT/scripts/check.sh" \
 	"$ROOT/scripts/ci-scope.sh" \
 	"$ROOT/scripts/install.sh" \
+	"$ROOT/site/screenshots.sh" \
+	"$ROOT/site/screenshots-guest.sh" \
 	"$ROOT/tests/integration/run.sh" \
+	"$ROOT/tests/integration/enable-kvm.sh" \
+	"$ROOT/tests/integration/leak.sh" \
+	"$ROOT/tests/integration/leak-guest.sh" \
 	"$ROOT/tests/integration/lifecycle.sh" \
 	"$ROOT/tests/integration/awg.sh" \
 	"$ROOT/tests/integration/awg-guest.sh" \
@@ -39,6 +45,7 @@ for f in \
 	"$ROOT/tests/integration/qemu-vm.sh" \
 	"$ROOT/tests/integration/packets.sh" \
 	"$ROOT/tests/integration/packets-guest.sh" \
+	"$ROOT/tests/ui/smoke.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/dnscrypt.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/zapret.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/tproxy.sh" \
@@ -50,7 +57,7 @@ for f in \
 	"$ROOT/breakfree/files/etc/init.d/breakfree"; do
 	case "$f" in
 		"$ROOT/breakfree/files/"*) check_sh=$router_sh ;;
-		*) check_sh=sh ;;
+		*) check_sh="sh" ;;
 	esac
 	if ! $check_sh -n "$f"; then
 		fail "$check_sh -n $f"
@@ -235,12 +242,25 @@ else
 fi
 
 if ! command -v go >/dev/null 2>&1; then
-	echo "SKIP  breakfree-awg tests: Go is not installed"
-elif [ -z "$(cd "$ROOT/awg" && gofmt -l .)" ] && (cd "$ROOT/awg" && go vet ./... && go test ./...) >/tmp/bf-awg-test.$$ 2>&1; then
-	ok "breakfree-awg: import, reconnecting, SOCKS and a real tunnel"
+	if [ "${BREAKFREE_REQUIRE_GO:-0}" = "1" ]; then
+		fail "breakfree-awg tests: Go is not installed"
+	else
+		echo "SKIP  breakfree-awg tests: Go is not installed"
+	fi
 else
-	cat "/tmp/bf-awg-test.$$" 2>/dev/null
-	fail "breakfree-awg tests failed"
+	go_test_flags=""
+	go_label="breakfree-awg: import, reconnecting, SOCKS and a real tunnel"
+	if [ "${BREAKFREE_GO_RACE:-0}" = "1" ]; then
+		go_test_flags="-race -count=1"
+		go_label="${go_label} (-race)"
+	fi
+	# shellcheck disable=SC2086
+	if [ -z "$(cd "$ROOT/awg" && gofmt -l .)" ] && (cd "$ROOT/awg" && go vet ./... && go test $go_test_flags ./...) >/tmp/bf-awg-test.$$ 2>&1; then
+		ok "$go_label"
+	else
+		cat "/tmp/bf-awg-test.$$" 2>/dev/null
+		fail "breakfree-awg tests failed"
+	fi
 fi
 rm -f "/tmp/bf-awg-test.$$"
 
@@ -272,14 +292,31 @@ else
 fi
 
 # Publishing stops if the website cannot be built, also because of the README
-if ! "${PYTHON:-python3}" -c 'import markdown_it' 2>/dev/null; then
-	echo "SKIP  website build: markdown-it-py is not installed"
-elif site_out=$(mktemp -d) && "${PYTHON:-python3}" "$ROOT/site/build.py" --out "$site_out" >/dev/null; then
-	ok "the website can be built"
+own_site_out=0
+if [ -n "${BREAKFREE_SITE_OUT:-}" ]; then
+	site_out="$BREAKFREE_SITE_OUT"
 else
-	fail "the website cannot be built"
+	site_out=$(mktemp -d)
+	own_site_out=1
 fi
-rm -rf "${site_out:-}"
+if "${PYTHON:-python3}" -c 'import markdown_it' 2>/dev/null; then
+	if "${PYTHON:-python3}" "$ROOT/site/build.py" --out "$site_out" >/dev/null; then
+		ok "the website can be built"
+	else
+		fail "the website cannot be built"
+	fi
+elif command -v uv >/dev/null 2>&1; then
+	if uv run --no-project --with markdown-it-py==4.4.0 python3 "$ROOT/site/build.py" --out "$site_out" >/dev/null; then
+		ok "the website can be built (via uv)"
+	else
+		fail "the website cannot be built (via uv)"
+	fi
+elif [ "${BREAKFREE_REQUIRE_SITE:-0}" = "1" ]; then
+	fail "website build: markdown-it-py and uv are not installed"
+else
+	echo "SKIP  website build: markdown-it-py and uv are not installed"
+fi
+[ "$own_site_out" -eq 1 ] && rm -rf "$site_out"
 
 # 8. Critical config/packaging invariants (rmempty=false in settings.js, keep.d preserves server cert/key)
 if grep -q "o.rmempty = false" "$ROOT/luci-app-breakfree/htdocs/luci-static/resources/view/breakfree/settings.js" \
@@ -479,6 +516,63 @@ then
 	ok "ci-scope.sh classifies PR paths fail-safely"
 else
 	fail "ci-scope.sh classification failed"
+fi
+
+# 12. Version parity across Makefiles, agent skill, and migration guide (CHANGELOG.md is verified in #10)
+if python3 - "$ROOT" <<'PY'
+import re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+checks = [
+    ("breakfree/Makefile", r"^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+)$"),
+    ("luci-app-breakfree/Makefile", r"^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+)$"),
+    ("skills/breakfree/SKILL.md (frontmatter)", "skills/breakfree/SKILL.md", r'^\s*target_breakfree_version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$'),
+    ("skills/breakfree/SKILL.md (version check)", "skills/breakfree/SKILL.md", r"metadata\.target_breakfree_version`\s*\(`([0-9]+\.[0-9]+\.[0-9]+)`\)"),
+    ("skills/breakfree/references/migration.md", r"with `breakfree` \(v([0-9]+\.[0-9]+\.[0-9]+)\)"),
+]
+
+found = {}
+bad = 0
+for item in checks:
+    if len(item) == 2:
+        label, rel, pat = item[0], item[0], item[1]
+    else:
+        label, rel, pat = item
+    m = re.search(pat, (root / rel).read_text(encoding="utf-8"), re.M)
+    if not m:
+        print(f"version pattern not found in {label}", file=sys.stderr)
+        bad = 1
+    else:
+        found[label] = m.group(1)
+
+vals = set(found.values())
+if len(vals) != 1:
+    print("version mismatch across files:", file=sys.stderr)
+    for k, v in found.items():
+        print(f"  {k}: {v}", file=sys.stderr)
+    bad = 1
+
+sys.exit(bad)
+PY
+then
+	ok "version parity across Makefiles, SKILL.md, and migration.md"
+else
+	fail "version mismatch across release files"
+fi
+
+# 13. Russian PO catalog compiles cleanly (when msgfmt is available)
+if command -v msgfmt >/dev/null 2>&1; then
+	if msgfmt -c -o /dev/null "$ROOT/luci-app-breakfree/po/ru/breakfree.po" 2>/dev/null; then
+		ok "Russian PO catalog passes msgfmt -c"
+	else
+		msgfmt -c -o /dev/null "$ROOT/luci-app-breakfree/po/ru/breakfree.po" || true
+		fail "Russian PO catalog failed msgfmt -c"
+	fi
+elif [ "${BREAKFREE_REQUIRE_MSGFMT:-0}" = "1" ]; then
+	fail "Russian PO msgfmt check: msgfmt is not installed"
+else
+	echo "SKIP  Russian PO msgfmt check: msgfmt is not installed"
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
