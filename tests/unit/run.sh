@@ -28,6 +28,7 @@ for f in \
 	"$ROOT/scripts/build-ipk.sh" \
 	"$ROOT/scripts/sdk-build.sh" \
 	"$ROOT/scripts/build-feed.sh" \
+	"$ROOT/scripts/ci-scope.sh" \
 	"$ROOT/scripts/install.sh" \
 	"$ROOT/tests/integration/run.sh" \
 	"$ROOT/tests/integration/lifecycle.sh" \
@@ -438,6 +439,46 @@ then
 	ok "CHANGELOG.md and release-notes.py validation"
 else
 	fail "CHANGELOG.md or release-notes.py validation failed"
+fi
+
+# 11. CI scope classifier allowlist invariants
+if python3 - "$ROOT" <<'PY'
+import subprocess, sys
+from pathlib import Path
+
+script = Path(sys.argv[1]) / "scripts" / "ci-scope.sh"
+
+cases = [
+    ([], {"run_qemu": "true", "run_site": "true"}),
+    (["CHANGELOG.md", ".github/workflows/release.yml"], {"run_qemu": "false", "run_site": "false"}),
+    (["AGENTS.md", "scripts/release-notes.py", "scripts/check.sh", "tests/unit/run.sh"], {"run_qemu": "false", "run_site": "false"}),
+    (["docs/ru/faq.md", "CHANGELOG.md"], {"run_qemu": "false", "run_site": "true"}),
+    (["site/diagrams.py", "skills/breakfree/SKILL.md", "README.md"], {"run_qemu": "false", "run_site": "true"}),
+    (["docs/faq.md", "breakfree/Makefile"], {"run_qemu": "true", "run_site": "true"}),
+    (["luci-app-breakfree/po/ru/breakfree.po"], {"run_qemu": "true", "run_site": "true"}),
+    (["awg/main.go"], {"run_qemu": "true", "run_site": "true"}),
+    (["scripts/install.sh"], {"run_qemu": "true", "run_site": "true"}),
+    (["tests/integration/leak-guest.sh"], {"run_qemu": "true", "run_site": "true"}),
+    ([".github/workflows/ci.yml"], {"run_qemu": "true", "run_site": "true"}),
+    (["scripts/ci-scope.sh"], {"run_qemu": "true", "run_site": "true"}),
+    (["unknown/new-file.txt"], {"run_qemu": "true", "run_site": "true"}),
+]
+
+for paths, want in cases:
+    inp = ("\n".join(paths) + "\n") if paths else ""
+    r = subprocess.run(["sh", str(script)], input=inp, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"ci-scope failed for {paths}: {r.stderr}", file=sys.stderr)
+        sys.exit(1)
+    got = dict(line.split("=", 1) for line in r.stdout.strip().splitlines())
+    if got != want:
+        print(f"ci-scope mismatch for {paths}: got {got}, want {want}", file=sys.stderr)
+        sys.exit(1)
+PY
+then
+	ok "ci-scope.sh classifies PR paths fail-safely"
+else
+	fail "ci-scope.sh classification failed"
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
