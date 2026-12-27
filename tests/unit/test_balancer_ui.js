@@ -68,8 +68,8 @@ assert.deepStrictEqual(rows.map((r) => r.children[1].attrs.class.split(' ').pop(
 
 // The button calls onToggle once and moves the focus to the new button at the same place
 {
-	let toggled = 0, focused = null;
-	const button = (name) => ({ focus: () => { focused = name; } });
+	let toggled = 0, focused = null, focusOpts = null;
+	const button = (name) => ({ focus: (o) => { focused = name; focusOpts = o; } });
 	let shown = [ button('old 0'), button('old 1') ];
 	const root = { querySelectorAll: () => shown };
 	const clicked = shown[1];
@@ -78,6 +78,7 @@ assert.deepStrictEqual(rows.map((r) => r.children[1].attrs.class.split(' ').pop(
 		.attrs.click({ currentTarget: clicked });
 	assert.strictEqual(toggled, 1);
 	assert.strictEqual(focused, 'new 1');
+	assert.strictEqual(focusOpts?.preventScroll, true); // A long list must not jump to its end
 }
 
 // No active node: load balance (the backend still returns the fastest one), or nothing healthy

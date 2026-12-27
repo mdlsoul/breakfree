@@ -972,7 +972,8 @@ function renderMoreButton(expanded, hidden, onToggle) {
 			const buttons = () => Array.from(root?.querySelectorAll('.bf-bal-more') || []);
 			const idx = buttons().indexOf(ev.currentTarget);
 			onToggle();
-			buttons()[idx]?.focus();
+			// Without a scroll: a long list would jump to its end
+			buttons()[idx]?.focus({ preventScroll: true });
 		}
 	}, [
 		E('span', { 'class': 'bf-bal-arrow', 'aria-hidden': 'true' }, [ text(expanded ? '▾' : '▸') ]),
