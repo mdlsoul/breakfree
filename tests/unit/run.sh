@@ -141,7 +141,7 @@ fi
 # 6. Public-repo hygiene check: ensure zero local user home paths in repo files
 hp_rc=0
 grep -rnIE --exclude-dir=__pycache__ '/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/' \
-	"$ROOT/breakfree" "$ROOT/luci-app-breakfree" "$ROOT/scripts" "$ROOT/docs" "$ROOT/skills" "$ROOT/site" "$ROOT/tests" "$ROOT/README.md" "$ROOT/README.ru.md" "$ROOT/AGENTS.md" || hp_rc=$?
+	"$ROOT/breakfree" "$ROOT/luci-app-breakfree" "$ROOT/scripts" "$ROOT/docs" "$ROOT/skills" "$ROOT/site" "$ROOT/tests" "$ROOT/README.md" "$ROOT/README.ru.md" "$ROOT/AGENTS.md" "$ROOT/CHANGELOG.md" || hp_rc=$?
 if [ "$hp_rc" -eq 1 ]; then
 	ok "zero local home paths in public package files"
 elif [ "$hp_rc" -eq 0 ]; then
@@ -354,6 +354,90 @@ then
 	ok "agent skill frontmatter, links, size, and UCI schema parity"
 else
 	fail "agent skill validation failed"
+fi
+
+# 10. CHANGELOG.md structure, current PKG_VERSION entry, and release-notes extractor
+if python3 - "$ROOT" <<'PY'
+import re, subprocess, sys, tempfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+script = root / "scripts" / "release-notes.py"
+
+bf_ver = re.search(r"^PKG_VERSION:=(.+)$", (root / "breakfree/Makefile").read_text(encoding="utf-8"), re.M)
+if not bf_ver:
+    print("missing PKG_VERSION in breakfree/Makefile", file=sys.stderr)
+    sys.exit(1)
+cur_tag = "v" + bf_ver.group(1).strip()
+
+def run(*args):
+    return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True)
+
+# Repo CHANGELOG.md must be valid and contain current PKG_VERSION
+r = run("--check", "--tag", cur_tag)
+if r.returncode != 0:
+    print(f"current tag check failed: {r.stderr}", file=sys.stderr)
+    sys.exit(1)
+
+# Backfilled tags render cleanly with/without compare link
+r = run("--tag", "v1.1.1", "--repo", "mdlsoul/breakfree", "--prev-tag", "v1.1.0")
+if r.returncode != 0 or "Compact LuCI counters" not in r.stdout or "compare/v1.1.0...v1.1.1" not in r.stdout:
+    print(f"v1.1.1 extraction failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}", file=sys.stderr)
+    sys.exit(1)
+
+r = run("--tag", "v1.0.0", "--repo", "mdlsoul/breakfree", "--prev-tag", "")
+if r.returncode != 0 or "first release of breakfree" not in r.stdout or "**Full Changelog**" in r.stdout:
+    print(f"v1.0.0 extraction failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}", file=sys.stderr)
+    sys.exit(1)
+
+# Edge cases in synthetic changelogs
+with tempfile.TemporaryDirectory() as td:
+    td_path = Path(td)
+
+    # Fenced code block containing ## heading + existing Full Changelog must not duplicate
+    ok_md = td_path / "ok.md"
+    ok_md.write_text(
+        "# Changelog\n\n## Unreleased\n\n- Pending\n\n"
+        "## v2.0.0\n\nSummary.\n\n```markdown\n## v9.9.9\n```\n\n"
+        "**Full Changelog**: https://github.com/o/r/compare/v1.9.0...v2.0.0\n",
+        encoding="utf-8",
+    )
+    r = run("--changelog", str(ok_md), "--tag", "v2.0.0", "--repo", "o/r", "--prev-tag", "v1.9.0")
+    if r.returncode != 0 or r.stdout.count("**Full Changelog**:") != 1 or "## v9.9.9" not in r.stdout:
+        print(f"fence/no-dup test failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}", file=sys.stderr)
+        sys.exit(1)
+
+    # Missing tag rejected
+    r = run("--changelog", str(ok_md), "--tag", "v2.0.1")
+    if r.returncode == 0:
+        print("expected missing tag to fail", file=sys.stderr)
+        sys.exit(1)
+
+    # Empty / comment-only section rejected
+    empty_md = td_path / "empty.md"
+    empty_md.write_text("# Changelog\n\n## v1.0.0\n\n<!-- placeholder -->\n", encoding="utf-8")
+    if run("--changelog", str(empty_md), "--check").returncode == 0:
+        print("expected comment-only section to fail", file=sys.stderr)
+        sys.exit(1)
+
+    # Duplicate tag rejected
+    dup_md = td_path / "dup.md"
+    dup_md.write_text("# Changelog\n\n## v1.0.0\n\nA\n\n## v1.0.0\n\nB\n", encoding="utf-8")
+    if run("--changelog", str(dup_md), "--check").returncode == 0:
+        print("expected duplicate section to fail", file=sys.stderr)
+        sys.exit(1)
+
+    # Invalid heading format rejected
+    bad_md = td_path / "bad.md"
+    bad_md.write_text("# Changelog\n\n## 1.0.0\n\nMissing v prefix\n", encoding="utf-8")
+    if run("--changelog", str(bad_md), "--check").returncode == 0:
+        print("expected invalid heading to fail", file=sys.stderr)
+        sys.exit(1)
+PY
+then
+	ok "CHANGELOG.md and release-notes.py validation"
+else
+	fail "CHANGELOG.md or release-notes.py validation failed"
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
