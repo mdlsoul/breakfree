@@ -119,6 +119,7 @@ Core `node` options:
 - TLS / REALITY: `security` (`'none'`, `'tls'`, `'reality'`), `sni`, `fingerprint`, `alpn`, `insecure` (`'0'`/`'1'`), `reality_pbk`, `reality_sid`, `reality_spx`, `reality_pqv`, `ech_config`, `tls_fragment`.
 - Transport: `transport` (`'tcp'`, `'ws'`, `'grpc'`, `'httpupgrade'`, `'xhttp'`), `ws_path`, `ws_host`, `grpc_service`, `xhttp_path`, `xhttp_host`, `xhttp_mode`, `xhttp_extra`.
 - Hysteria2 / TUIC: `up_mbps`, `down_mbps`, `obfs_type` (`'salamander'`), `obfs_password`, `hop_ports`, `hop_interval`, `congestion_control`.
+- NaiveProxy: `naive_quic` (`'0'`/`'1'`), `naive_quic_cc`, `insecure_concurrency`, `udp_over_tcp` (`'0'`/`'1'`).
 - WireGuard / AmneziaWG: `wg_private_key`, `wg_public_key`, `wg_preshared_key`, `wg_address`, `wg_dns`, `wg_mtu`, `wg_keepalive`, `wg_reserved`, `awg_params`, `warp` (`'1'`/`'0'`), `awg_mask` (`'none'`, `'auto'`, `'quic'`, `'simple'`, `'strong'`, `'custom'`; `awg_params` is used only when `awg_mask` is `'custom'` or empty; `'auto'` probes `1.1.1.1` through the tunnel, so use it only when the server reaches the public internet; plain WireGuard imports default to `'none'`, WARP defaults to `'auto'`).
 - Raw override: `json_mode` (`'form'`/`'extra'`/`'custom'`), `custom_json`.
 

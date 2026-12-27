@@ -115,4 +115,72 @@ exported.setNodeLatencies({ a: { ok: true, rtt_ms: 5 }, b: { ok: false } }, 'tcp
 assert.strictEqual(stored, 1);
 assert.strictEqual(exported.getNodeLatency('a').rtt_ms, 5);
 
+// fmtBytes: B -> KB -> MB -> GB -> TB -> PB with clean rounding carry and nullish safety
+for (const bad of [ null, undefined, NaN, '', '   ', -5, 0 ])
+	assert.strictEqual(exported.fmtBytes(bad), '0 B');
+assert.strictEqual(exported.fmtBytes(512), '512 B');
+assert.strictEqual(exported.fmtBytes(1023.6), '1.0 KB');
+assert.strictEqual(exported.fmtBytes(1024), '1.0 KB');
+assert.strictEqual(exported.fmtBytes(19.8 * 1048576), '19.8 MB');
+assert.strictEqual(exported.fmtBytes(999.96 * 1048576), '1000 MB');
+assert.strictEqual(exported.fmtBytes(1015 * 1048576), '1015 MB');
+assert.strictEqual(exported.fmtBytes(1023.98 * 1048576), '1.00 GB');
+assert.strictEqual(exported.fmtBytes(1.1 * (1024 ** 3)), '1.10 GB');
+assert.strictEqual(exported.fmtBytes(1024 ** 4), '1.00 TB');
+assert.strictEqual(exported.fmtBytes(1.5 * (1024 ** 4)), '1.50 TB');
+assert.strictEqual(exported.fmtBytes(1024 ** 5), '1.00 PB');
+
+// fmtRate: B/s -> KB/s -> MB/s -> GB/s -> TB/s with carry and nullish safety
+for (const bad of [ null, undefined, NaN, '', '   ', -1 ])
+	assert.strictEqual(exported.fmtRate(bad), '-');
+assert.strictEqual(exported.fmtRate(0), '0 B/s');
+assert.strictEqual(exported.fmtRate(1536), '1.5 KB/s');
+assert.strictEqual(exported.fmtRate(9.96 * 1024), '10 KB/s');
+assert.strictEqual(exported.fmtRate(12 * 1024), '12 KB/s');
+assert.strictEqual(exported.fmtRate(1023.8 * 1024), '1.0 MB/s');
+assert.strictEqual(exported.fmtRate(12.4 * 1048576), '12.4 MB/s');
+assert.strictEqual(exported.fmtRate(99.96 * 1048576), '100 MB/s');
+assert.strictEqual(exported.fmtRate(250 * 1048576), '250 MB/s');
+assert.strictEqual(exported.fmtRate(1.25 * (1024 ** 3)), '1.25 GB/s');
+
+// fmtCount, fmtExactCount & countTitle: compact K/M/B/T at >= 1000 with rounding carry and nullish safety
+for (const bad of [ null, undefined, NaN, '', '   ', -1 ]) {
+	assert.strictEqual(exported.fmtCount(bad), '-');
+	assert.strictEqual(exported.fmtExactCount(bad), '-');
+	assert.strictEqual(exported.countTitle(bad), '');
+}
+assert.strictEqual(exported.fmtCount(0), '0');
+assert.strictEqual(exported.fmtCount(55), '55');
+assert.strictEqual(exported.fmtCount(999), '999');
+assert.strictEqual(exported.fmtCount(999.6), '1K');
+assert.strictEqual(exported.fmtCount(1000), '1K');
+assert.strictEqual(exported.fmtCount(1240), '1.2K');
+assert.strictEqual(exported.fmtCount(12540), '12.5K');
+assert.strictEqual(exported.fmtCount(99950), '100K');
+assert.strictEqual(exported.fmtCount(125400), '125K');
+assert.strictEqual(exported.fmtCount(999500), '1M');
+assert.strictEqual(exported.fmtCount(1500000), '1.5M');
+assert.strictEqual(exported.fmtCount(1250000000), '1.3B');
+assert.strictEqual(exported.fmtExactCount(0), '0');
+assert.strictEqual(exported.fmtExactCount(999), '999');
+assert.strictEqual(exported.fmtExactCount(1000), '1 000');
+assert.strictEqual(exported.fmtExactCount(1234567), '1 234 567');
+assert.strictEqual(exported.countTitle(999), '');
+assert.strictEqual(exported.countTitle(999.6), '1 000');
+assert.strictEqual(exported.countTitle(1000), '1 000');
+assert.strictEqual(exported.countTitle(12345), '12 345');
+
+// fmtUptime: drop zero remainders, roll into years, and guard nullish inputs
+for (const bad of [ null, undefined, NaN, '', '   ', -1 ])
+	assert.strictEqual(exported.fmtUptime(bad), '-');
+assert.strictEqual(exported.fmtUptime(0), '<1m');
+assert.strictEqual(exported.fmtUptime(30), '<1m');
+assert.strictEqual(exported.fmtUptime(90), '1m');
+assert.strictEqual(exported.fmtUptime(3600), '1h');
+assert.strictEqual(exported.fmtUptime(6660), '1h 51m');
+assert.strictEqual(exported.fmtUptime(86400), '1d');
+assert.strictEqual(exported.fmtUptime(90000), '1d 1h');
+assert.strictEqual(exported.fmtUptime(365 * 86400), '1y');
+assert.strictEqual(exported.fmtUptime(400 * 86400), '1y 35d');
+
 console.log('test_sub_ui.js: all assertions passed');

@@ -109,8 +109,15 @@ code, pre { font-family: var(--mono); font-size: .88em; }
 .cross circle { fill: var(--stop); } .cross path { stroke: var(--on); stroke-width: 3.5; stroke-linecap: round; }
 .diagram text { fill: var(--ink); font-size: 16px; }
 .diagram .name { font-weight: 700; font-size: 20px; }
-.diagram .sub { fill: var(--soft); }
+.diagram .sub { fill: var(--soft); font-weight: 400; }
 .diagram .mid { text-anchor: middle; }
+.diagram .narrow .line { stroke-width: 8; }
+.diagram .narrow .hub, .diagram .narrow .dot { stroke-width: 3.5; }
+.diagram .narrow text { font-size: 13.5px; }
+.diagram .narrow .name { font-size: 15.5px; font-weight: 700; }
+.diagram .narrow .station { font-size: 14.5px; font-weight: 600; }
+.diagram .narrow tspan.sub { font-size: 13.5px; }
+.diagram .narrow .sep { stroke: var(--rule); stroke-width: 1; }
 
 .setup { background: var(--panel); border-radius: 20px; border: 1px solid var(--rule); padding: clamp(1.1rem, 2.6vw, 1.9rem); margin-top: 1.25rem; }
 #builder { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1.5rem 3rem; margin-bottom: 1.75rem; }
@@ -264,7 +271,6 @@ th { border-bottom: 2px solid var(--ink); }
   th, td { min-width: 0; padding-right: .7rem; overflow-wrap: break-word; }
   .diagram .wide { display: none; }
   .diagram .narrow { display: block; max-width: 23rem; margin-inline: auto; }
-  .diagram .name { font-size: 15px; }
   .lead { text-wrap: pretty; }
   .wires { height: 5.75rem; }
   .fork { display: none; }

@@ -1150,31 +1150,93 @@ function fmtRelative(tsMs) {
 	return _('Checked %d min ago').format(Math.round(diff / 60));
 }
 
+function _parseNonNeg(raw) {
+	if (raw == null || (typeof raw === 'string' && raw.trim() === '')) return null;
+	const n = Number(raw);
+	return (Number.isFinite(n) && n >= 0) ? n : null;
+}
+
+function _scaleUnit(val, base, units, decFn) {
+	let v = val;
+	let idx = 0;
+	while (v >= base && idx < units.length - 1) {
+		v /= base;
+		idx++;
+	}
+	let dec = decFn(v, idx);
+	const rounded = Number(v.toFixed(dec));
+	if (rounded >= base && idx < units.length - 1) {
+		v /= base;
+		idx++;
+		dec = decFn(v, idx);
+	}
+	else {
+		dec = decFn(rounded, idx);
+	}
+	return { val: v, idx, dec, unit: units[idx] };
+}
+
 function fmtBytes(b) {
-	const n = Number(b || 0);
-	if (n < 1024) return Math.round(n) + ' B';
-	if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-	if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
-	return (n / 1073741824).toFixed(2) + ' GB';
+	const n = _parseNonNeg(b);
+	if (n === null || n === 0) return '0 B';
+	const s = _scaleUnit(n, 1024, [ 'B', 'KB', 'MB', 'GB', 'TB', 'PB' ], (v, i) => {
+		if (i === 0) return 0;
+		return v >= 1000 ? 0 : (i >= 3 ? 2 : 1);
+	});
+	return s.val.toFixed(s.dec) + ' ' + s.unit;
 }
 
 function fmtRate(bytesPerSec) {
-	const n = Number(bytesPerSec);
-	if (!Number.isFinite(n) || n < 0) return '-';
-	if (n < 1024) return Math.round(n) + ' B/s';
-	if (n < 1048576) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB/s';
-	return (n / 1048576).toFixed(1) + ' MB/s';
+	const n = _parseNonNeg(bytesPerSec);
+	if (n === null) return '-';
+	const s = _scaleUnit(n, 1024, [ 'B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s' ], (v, i) => {
+		if (i === 0) return 0;
+		if (i === 1) return v < 10 ? 1 : 0;
+		if (i === 2) return v < 100 ? 1 : 0;
+		return v < 10 ? 2 : (v < 100 ? 1 : 0);
+	});
+	return s.val.toFixed(s.dec) + ' ' + s.unit;
+}
+
+function fmtExactCount(n) {
+	const v = _parseNonNeg(n);
+	if (v === null) return '-';
+	return String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+function fmtCount(n) {
+	const v = _parseNonNeg(n);
+	if (v === null) return '-';
+	const s = _scaleUnit(Math.round(v), 1000, [ '', 'K', 'M', 'B', 'T' ], (val, i) => (i === 0 || val >= 100) ? 0 : 1);
+	const numStr = s.dec > 0 ? s.val.toFixed(s.dec).replace(/\.0$/, '') : String(Math.round(s.val));
+	return numStr + s.unit;
+}
+
+function countTitle(n) {
+	const v = _parseNonNeg(n);
+	return (v !== null && Math.round(v) >= 1000) ? fmtExactCount(v) : '';
 }
 
 function fmtUptime(sec) {
-	const n = Number(sec);
-	if (!Number.isFinite(n) || n < 0) return '-';
+	const n = _parseNonNeg(sec);
+	if (n === null) return '-';
 	if (n < 60) return _('<1m');
 	const mins = Math.floor(n / 60);
 	const hrs = Math.floor(mins / 60);
 	const days = Math.floor(hrs / 24);
-	if (days > 0) return _('%dd %dh').format(days, hrs % 24);
-	if (hrs > 0) return _('%dh %dm').format(hrs, mins % 60);
+	const years = Math.floor(days / 365);
+	if (years > 0) {
+		const remD = days % 365;
+		return remD > 0 ? _('%dy %dd').format(years, remD) : _('%dy').format(years);
+	}
+	if (days > 0) {
+		const remH = hrs % 24;
+		return remH > 0 ? _('%dd %dh').format(days, remH) : _('%dd').format(days);
+	}
+	if (hrs > 0) {
+		const remM = mins % 60;
+		return remM > 0 ? _('%dh %dm').format(hrs, remM) : _('%dh').format(hrs);
+	}
 	return _('%dm').format(mins);
 }
 
@@ -2576,7 +2638,7 @@ return baseclass.extend({
 	commitUci, stageUci, revertUci, createPendingBar, createRollbackBar, waitActionDone, describeApplyResult, allNodes, setNodeLatency, setNodeLatencies, pollVisible, getNodeLatency, formatProfileName,
 	BALANCER_STRATEGY_LABELS, formatDestinationLabel, formatNodeSpec, formatNodeProtocolParts, buildDestinationSelect,
 	loadCss, text, dot, pill, svgIcon, help, section, card, kv, table, feedback, link, killSwitchDocsUrl, uninstallDocsUrl, feedDocsUrl,
-	copyText, countryName, countryFlag, fmtCountryWithFlag, coreDisplayName, fmtShort, fmtRelative, fmtBytes, fmtRate, fmtUptime, formatSubUserinfo,
+	copyText, countryName, countryFlag, fmtCountryWithFlag, coreDisplayName, fmtShort, fmtRelative, fmtBytes, fmtRate, fmtCount, fmtExactCount, countTitle, fmtUptime, formatSubUserinfo,
 	computeUsedNodes, computeHealth, warningText, filterOverviewWarnings, renderRegionStack, renderRegionPanel,
 	renderGeoviewLookup, buildJsonConfigSection, openDnsSetupModal, openDnsRollbackModal
 });

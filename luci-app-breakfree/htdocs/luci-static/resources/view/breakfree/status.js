@@ -1253,17 +1253,34 @@ return view.extend({
 
 			const conn = live.proxy?.connections;
 			if (proxyUp && conn && conn.total != null) {
-				statConnEl.textContent = String(conn.total);
-				dom.content(statConnSubEl, (conn.total > 0)
-					? [ renderMetricPair('TCP ' + (conn.tcp || 0), 'UDP ' + (conn.udp || 0)) ]
+				const totalC = Number(conn.total || 0);
+				const tcpC = Number(conn.tcp || 0);
+				const udpC = Number(conn.udp || 0);
+				statConnEl.textContent = bf.fmtCount(totalC);
+				statConnEl.title = bf.countTitle(totalC);
+				dom.content(statConnSubEl, (totalC > 0)
+					? [ renderMetricPair('TCP ' + bf.fmtCount(tcpC), 'UDP ' + bf.fmtCount(udpC)) ]
 					: []);
+				statConnSubEl.title = (bf.countTitle(tcpC) || bf.countTitle(udpC))
+					? ('TCP ' + bf.fmtExactCount(tcpC) + ' · UDP ' + bf.fmtExactCount(udpC))
+					: '';
 			}
 			else {
 				statConnEl.textContent = '-';
+				statConnEl.title = '';
 				dom.content(statConnSubEl, []);
+				statConnSubEl.title = '';
 			}
 
-			statDevEl.textContent = (proxyUp && ctr.ok && ctr.active_devices != null) ? String(ctr.active_devices) : '-';
+			if (proxyUp && ctr.ok && ctr.active_devices != null) {
+				const devN = Number(ctr.active_devices || 0);
+				statDevEl.textContent = bf.fmtCount(devN);
+				statDevEl.title = bf.countTitle(devN);
+			}
+			else {
+				statDevEl.textContent = '-';
+				statDevEl.title = '';
+			}
 
 			const mem = live.memory || {};
 			statMemEl.textContent = mem.rss_kb ? bf.fmtBytes(mem.rss_kb * 1024) : '-';
@@ -1273,7 +1290,8 @@ return view.extend({
 
 			const blockedN = (ctr.ok && ctr.blocked_packets != null) ? Number(ctr.blocked_packets) : 0;
 			statBlockedBox.style.display = blockedN > 0 ? '' : 'none';
-			statBlockedEl.textContent = String(blockedN);
+			statBlockedEl.textContent = bf.fmtCount(blockedN);
+			statBlockedEl.title = bf.countTitle(blockedN);
 
 			statUptimeEl.textContent = (proxyUp && live.proxy?.uptime_sec != null)
 				? bf.fmtUptime(live.proxy.uptime_sec)

@@ -4397,12 +4397,28 @@ msgid "No valid proxy destination configured"
 msgstr "Не задано рабочее назначение прокси"
 
 #: htdocs/luci-static/resources/breakfree/common.js
+msgid "%dy %dd"
+msgstr "%dг %dд"
+
+#: htdocs/luci-static/resources/breakfree/common.js
+msgid "%dy"
+msgstr "%dг"
+
+#: htdocs/luci-static/resources/breakfree/common.js
 msgid "%dd %dh"
 msgstr "%dд %dч"
 
 #: htdocs/luci-static/resources/breakfree/common.js
+msgid "%dd"
+msgstr "%dд"
+
+#: htdocs/luci-static/resources/breakfree/common.js
 msgid "%dh %dm"
 msgstr "%dч %dм"
+
+#: htdocs/luci-static/resources/breakfree/common.js
+msgid "%dh"
+msgstr "%dч"
 
 #: htdocs/luci-static/resources/breakfree/common.js
 msgid "%dm"

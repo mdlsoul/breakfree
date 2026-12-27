@@ -62,11 +62,12 @@ const problems = async () => {
 	for (const svg of document.querySelectorAll('.diagram svg, .map svg')) {
 		if (!svg.getClientRects().length) continue;
 		const box = svg.parentElement.getBoundingClientRect();
+		const frame = svg.getBoundingClientRect();
 		const texts = [...svg.querySelectorAll('text')].map((t) => [t, t.getBoundingClientRect()]);
 		const hubs = svg.closest('.diagram') ? [...svg.querySelectorAll('.hub, .dot')].map((h) => h.getBoundingClientRect()) : [];
 		for (const [t, r] of texts) {
 			if (hubs.some((h) => r.left < h.right - 1 && h.left < r.right - 1 && r.top < h.bottom - 4 && h.top < r.bottom - 4)) out.push(`diagram label on a station: "${t.textContent}"`);
-			if (r.right > box.right || r.left < box.left) out.push(`diagram label outside: "${t.textContent}"`);
+			if (r.right > Math.min(box.right, frame.right) || r.left < Math.max(box.left, frame.left) || r.top < Math.max(box.top, frame.top) || r.bottom > Math.min(box.bottom, frame.bottom)) out.push(`diagram label outside: "${t.textContent}"`);
 			for (const [u, q] of texts)
 				if (t !== u && t.compareDocumentPosition(u) & 4 && r.left < q.right - 1 && q.left < r.right - 1 && r.top < q.bottom - 5 && q.top < r.bottom - 5) out.push(`diagram labels overlap: "${t.textContent}" and "${u.textContent}"`);
 		}

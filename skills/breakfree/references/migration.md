@@ -1,6 +1,6 @@
 # breakfree Migration Reference (OpenWrt)
 
-Verified migration recipes for replacing existing OpenWrt proxy, DPI bypass, and DNS services with `breakfree` (v1.1.0). Always follow the pre-seed + detached `start-stop-daemon` cutover flow in [../SKILL.md](../SKILL.md) so you do not cut your own SSH/API connection mid-switch.
+Verified migration recipes for replacing existing OpenWrt proxy, DPI bypass, and DNS services with `breakfree` (v1.1.1). Always follow the pre-seed + detached `start-stop-daemon` cutover flow in [../SKILL.md](../SKILL.md) so you do not cut your own SSH/API connection mid-switch.
 
 ## Support & Verification Matrix
 
@@ -62,7 +62,7 @@ Shared note: FakeIP pools overlap (`198.18.0.0/15` or `198.18.0.1/16` vs breakfr
   | `connection_type='proxy'` + `proxy_string` (share URI) | `config node '<id>'` | Parse directly on the router via `load("core").parse_share_link(...)` (see [uci-schema.md](uci-schema.md)); never echo the URI. If `proxy_string` is an `http(s)://` subscription URL, create `config subscription` instead. |
   | `connection_type='vpn'` + `interface` (e.g. `wg0`, `awg0`) | `rule.node='iface:<dev>'` (or `config node` with `protocol='amneziawg'`) | Either keep the kernel interface via `iface:<dev>` or ask if the user wants to import its WireGuard/AmneziaWG config as a `breakfree-awg` node. |
   | `connection_type='block'` | `rule.action='block'` | Set `enabled='1'` and `fakedns='1'` explicitly. |
-  | `community_lists` (e.g. `russia_inside`, `youtube`, `discord`, `twitter`, `meta`, `google_ai`, `openai`, `tiktok`) | `config rule` with `geosite:` entries or `config rule_list` | Map standard categories to `geosite:` (e.g. `geosite:openai`, `geosite:anthropic`, `geosite:youtube`, `geosite:discord`, `geosite:meta`, `geosite:twitter`) or RU preset lists (`geosite:category-ru` direct + `russia_inside` list/geosite). Confirm the resulting rule list with the user. |
+  | `community_lists` (e.g. `russia_inside`, `youtube`, `discord`, `twitter`, `meta`, `google_ai`, `telegram`, `tiktok`) | `config rule` with `geosite:` entries or `config rule_list` | Map standard categories to `geosite:` (e.g. `geosite:google-gemini`, `geosite:youtube`, `geosite:discord`, `geosite:meta`, `geosite:twitter`, `geosite:telegram`, `geosite:tiktok`) or RU preset lists (`geosite:category-ru` direct + `russia_inside` list/geosite). Confirm the resulting rule list with the user. |
   | `user_domains` / `user_domains_text` | `config rule` (`list entry 'domain:<d>'`) | Normalize each domain to `domain:<host>` (strip leading `.` or whitespace). |
   | `user_subnets` / `user_subnets_text` | `config rule` (`list entry '<cidr>'`) | Add IPv4/IPv6 CIDRs directly to `list entry`. |
   | `local_domain_lists` / `local_subnet_lists` | `config rule` `list entry` (inline) | Read local files on the router and copy entries into a `config rule` (or keep as a managed list). |
@@ -88,12 +88,17 @@ Shared note: FakeIP pools overlap (`198.18.0.0/15` or `198.18.0.1/16` vs breakfr
 - **Roll back:** run the Shared Disarm procedure above, then `/etc/init.d/podkop enable && /etc/init.d/podkop start`.
 
 ### Forkop (`forkop` 2.0.0)
-- **Detect:** `/etc/init.d/forkop`, `/etc/init.d/forkop-state` (`S98forkop-state`), package `sing-box-forkop`, `fw4` rules commenting `forkop: TPROXY traffic` (mark `0x04000000`) and `forkop: redirected DNS` (port `1603`).
+- **Detect:** `/etc/init.d/forkop`, `/etc/init.d/forkop-state` (`S98forkop-state`), package `sing-box-forkop`, `nft list table inet ForkopTable`, `fw4` rules commenting `forkop: TPROXY traffic` (mark `0x04000000`) and `forkop: redirected DNS` (port `1603`).
 - **Carry over (`/etc/config/forkop` -> `/etc/config/breakfree`):**
-  Uses the same section model as Podkop (see Podkop table above), plus:
-  - Multiple outbound/proxy sections or failover groups -> `config node` + `config balancer` (`strategy='failover'` or `'lowest_latency'`).
-  - `bittorrent_direct='1'` -> add a `config rule` with `action='direct'`, `enabled='1'`, `list sniff_protocol 'bittorrent'`, low `order` (e.g. `20`).
-  - WARP profile in Forkop -> offer `breakfree-awg` (`--with-awg`) or a WireGuard/AmneziaWG node in `breakfree`.
+  Forkop 2.0.0 uses `config section` (`action='connection'`, `community_lists`, `destinations`, `rule_set`, `rule_set_with_subnets`, `outbound_jsons`, `fully_routed_ips`; globals in `settings`: `routing_excluded_ips`, `dns_server`, `disable_quic`, `bittorrent_direct`) plus child UCI sections linked by `option section '<owner>'` (except `fallback_level`, linked by `option group '<fallback_group>'`):
+  - `destinations` (single text field combining domains and CIDRs, separated by newlines, spaces, or commas, with optional `#` / `//` comments and `full:`, `keyword:`, `regex:` prefixes) -> strip comments, split entries, and map bare `example.com` -> `domain:example.com`, `full:x` -> `full:x`, CIDRs unchanged, `keyword:x` -> bare `x`, and flag `regex:` to the user (`match.uc` rejects `keyword:` and `regex:` prefixes, and bare domains without `domain:` match as substrings).
+  - `community_lists` (2.0.0 names include `gemini` -> `geosite:google-gemini`, `chatgpt` -> `geosite:openai`, `claude` -> `geosite:anthropic`, plus `x`, `instagram`, `facebook`, `youtube`, `discord`, `telegram`, `tiktok` which map directly to `geosite:<name>` / `geoip:telegram`; former `russia_inside`/`meta` became `.srs` `rule_set` URLs) -> binary `.srs` entries in `rule_set` / `rule_set_with_subnets` cannot be loaded as plain `rule_list` (map to `geosite:` or plain URLs and inform the user).
+  - `config connection_link` (`name`, `uri`) -> `config node` (parse `uri` on the router via `parse_share_link` without printing secrets).
+  - `config subscription_url` (`url`) -> `config subscription` (`enabled='1'`, `url`).
+  - `config section_interface` (`name`) -> `iface:<dev>` (or ask if the user wants to import a WireGuard/AmneziaWG interface as a `breakfree-awg` node).
+  - `config fallback_group` + `config fallback_level` (linked by `group`) / `config urltest` -> `config balancer` (`strategy='failover'` or `'lowest_latency'`).
+  - `bittorrent_direct='1'` -> add a `config rule` with `action='direct'`, `enabled='1'`, `fakedns='0'`, `list sniff_protocol 'bittorrent'`, low `order` (e.g. `20`).
+  - `config tunnel` -> WireGuard/AmneziaWG/WARP tunnels map to `breakfree-awg` (`--with-awg`) or a WireGuard/AmneziaWG node; flag `kind='openvpn-client'` tunnels and raw `outbound_jsons` to the user (`custom_json` or keep external interface).
 - **Stop:**
   - **Package collision:** `sing-box-forkop` breaks `apk add sing-box`. Install `breakfree` with `--core xray` during pre-seed, or switch to `--core sing-box` only after removing `forkop` and `sing-box-forkop`.
   - Run detached cutover with `OLD=forkop`. Also stop/disable the companion state daemon:
@@ -177,15 +182,19 @@ Shared note: FakeIP pools overlap (`198.18.0.0/15` or `198.18.0.1/16` vs breakfr
 
   | Passwall2 UCI section / option | `breakfree` UCI target | Notes |
   | --- | --- | --- |
-  | `config nodes` (real proxy nodes; **skip** `protocol='_shunt'` / `_balancing` / `_urltest` virtual nodes) | `config node` (`enabled='1'`) | Map `type` (`Xray`/`sing-box` -> `core`), `protocol` (`vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria2`, `tuic`, `wireguard`, `socks`, `http`), `address`, `port`, `uuid`/`password`, `tls`/`reality` (`security`, `sni`, `fingerprint`, `reality_pbk`, `reality_sid`), `transport` (`tcp`/`ws`/`grpc`/`xhttp`/`httpupgrade` + path/host/service). |
+  | `config nodes` (real proxy nodes; **skip** `protocol='_shunt'` / `_balancing` / `_urltest` virtual nodes) | `config node` (`enabled='1'`) | Map `type` (`Xray`/`sing-box` -> `core`, or `'auto'`), `protocol` (`vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria2`, `tuic`, `anytls`, `naive` + `naive_quic`, `wireguard`, `socks`, `http`), `address`, `port`, `uuid`/`password`, `tls`/`reality` (`security`, `sni`, `fingerprint`, `reality_pbk`, `reality_sid`), `transport` (`tcp`/`ws`/`grpc`/`xhttp`/`httpupgrade` + path/host/service). Legacy Passwall2 (before `26.8.27`) `type='Hysteria2'` maps to `protocol='hysteria2'`, `security='tls'`. |
+  | `config nodes` with `type='Naiveproxy'` (legacy Passwall2 before `26.8.27`: `protocol='https'` or `'quic'`, `address`, `port`, `username`, `password`) | `config node` (`enabled='1'`, `protocol='naive'`, `core='sing-box'`, `security='tls'`) | **Do not** map `protocol='https'` to `http`! Set `protocol='naive'`, `core='sing-box'`, `security='tls'`, `sni=<address>`, `address`, `port`, `username`, `password`; if Passwall2 `protocol='quic'`, also set `naive_quic='1'`. Install `breakfree` with `--core sing-box` (or `--core both` if Xray-only nodes or both cores are wanted and `/overlay` has room); `install.sh` automatically replaces any older/stock `sing-box` with `breakfree`'s `with_naive_outbound` build. |
   | `config nodes` with `protocol='_balancing'` / `'_urltest'` / `'_iface'` | `config balancer` or `iface:<dev>` | Map `balancing_node` members to `balancer` (`failover` / `lowest_latency` / `load_balance`); `_iface` maps to `iface:<dev>`. |
   | `config subscribe_list` (`remark`, `url`, `auto_update`, `filter_keyword_mode`, `filter_discard_list`, `filter_keep_list`) | `config subscription` (`enabled='1'`) | Map `remark`->`name`, `url`->`url`, `auto_update`->`enabled` + `update_interval_hours` (`subscribe.uc` schedules based on `enabled='1'`), keyword filters -> `include` / `exclude`. |
-  | `config shunt_rules` (`remarks`, `domain_list`, `ip_list`, `network`, `protocol`) + routing bindings on the active `_shunt` node | `config rule` (ordered by `order`, `enabled='1'`, `fakedns='1'`) | In Passwall2, each `shunt_rules` section's target (`_direct`, `_blackhole`, `_default`, or a node ID) is stored on the active `_shunt` node (`<shunt_id>.<rule_name>`). Map `domain_list` lines: `geosite:x`->`geosite:x`, `domain:x`->`domain:x`, `full:x`->`full:x`, bare `example.com`->`domain:example.com`, `ip_list` lines -> `geoip:x` or CIDRs. (`regexp:` and `keyword:` prefixes are rejected by `match.uc` — flag them to the user and convert to `domain:` or a bare substring entry where safe.) Map `_shunt.default_node` to `profile.default_action` + `profile.default_node`. |
+  | `config shunt_rules` (`remarks`, `domain_list`, `ip_list`, `network`, `protocol`) + routing bindings on the active `_shunt` node | `config rule` (ordered by `order`, `enabled='1'`, `fakedns='1'` for proxy targets / `'0'` for `_direct`) | In Passwall2, each `shunt_rules` section's target (`_direct`, `_blackhole`, `_default`, or a node ID) is stored on the active `_shunt` node (`<shunt_id>.<rule_name>`). Set `fakedns='0'` on `_direct` rules so `generate.uc` does not raise false REALITY warnings. Map `domain_list` lines: `geosite:x`->`geosite:x`, `domain:x`->`domain:x`, `full:x`->`full:x`, bare `example.com`->`domain:example.com`, `ip_list` lines -> `geoip:x` or CIDRs. (`regexp:` and `keyword:` prefixes are rejected by `match.uc` — flag them to the user and convert to `domain:` or a bare substring entry where safe.) Map `_shunt.default_node` to `profile.default_action` + `profile.default_node`. |
   | `config acl_rule` (`remarks`, `enabled`, `sources` MAC/IP, `node`, `tcp_no_redir_ports`, `udp_no_redir_ports`) | `config acl` (`enabled='1'`) | One `acl` per source MAC (`match_type='mac'`, lowercase) or IP/CIDR (`match_type='ip'`). Map `node='nil'`/`'_direct'` to `action='direct'`, proxy node to `action='proxy'` + `node`. |
   | `global_forwarding` (`tcp_redir_ports`, `udp_redir_ports`, `tcp_no_redir_ports`, `udp_no_redir_ports`) | `main.capture_tcp_mode`/`capture_tcp_ports`, `bypass_tcp_ports`, `capture_udp_mode`/`capture_udp_ports`, `bypass_udp_ports` | Only override breakfree defaults (`auto`) if the user customized non-standard ports. |
 
 - **Stop:**
   - **Installer block:** `install.sh` refuses to run while `luci-app-passwall2` is installed. For zero-downtime pre-seed install, verify arch & free space manually, then pass `--force` to `install.sh` (keep pre-seed `enabled='0'`).
+  - **Flaky Passwall feed (`apk` & `opkg`):** a dead or flaky SourceForge Passwall feed can fail `apk update` / `opkg update` inside `install.sh`. Back up under `/root/` (not `/tmp/`, so it survives a reboot during the cutover window) before running `install.sh`, restore only on rollback, and delete the `.bak` after cutover confirmation:
+    - `apk`: `mv /etc/apk/repositories.d/passwall.list /root/passwall.list.bak`
+    - `opkg`: `cp -p /etc/opkg/customfeeds.conf /root/customfeeds.conf.bak && sed -i '/passwall/d' /etc/opkg/customfeeds.conf`
   - Run detached cutover with `OLD=passwall2`. Also stop/disable `passwall2_server`:
     ```sh
     /etc/init.d/passwall2_server stop 2>/dev/null || true
@@ -199,7 +208,7 @@ Shared note: FakeIP pools overlap (`198.18.0.0/15` or `198.18.0.1/16` vs breakfr
   ip rule del fwmark 0x50005732 lookup 999 2>/dev/null || true
   ip route flush table 999 2>/dev/null || true
   ```
-  Check `apk del luci-app-passwall2 chinadns-ng` (or `opkg remove`) did not auto-remove `xray-core`/`sing-box` needed by `breakfree`, remove `/etc/apk/repositories.d/passwall.list` + `/etc/apk/keys/passwall.pub` (or `passwall` lines from `/etc/opkg/customfeeds.conf`), then run `/etc/init.d/firewall reload && /etc/init.d/breakfree reload`.
+  Remove `luci-app-passwall2`, `chinadns-ng`, and any installed Passwall2-only extras (`luci-i18n-passwall2-*`, `naiveproxy`, `geoview`, `tcping`, `hysteria`), verifying `apk del` / `opkg remove` did not auto-remove `xray-core`/`sing-box` needed by `breakfree`. Remove `/etc/apk/repositories.d/passwall.list` + `/etc/apk/keys/openwrt-passwall-build.pem` / `passwall.pub` (or `passwall` lines from `/etc/opkg/customfeeds.conf`), then run `/etc/init.d/firewall reload && /etc/init.d/breakfree reload`.
 - **Roll back:** run the Shared Disarm procedure above, then `/etc/init.d/passwall2 enable && /etc/init.d/passwall2 start`.
 
 ---
@@ -231,17 +240,46 @@ Shared note: FakeIP pools overlap (`198.18.0.0/15` or `198.18.0.1/16` vs breakfr
 
 ## Group 4: Standalone DPI Bypass (`zapret`, `zapret2`, `youtubeUnblock`)
 
-### Ask the user first (in plain, non-technical language)
+### Choices to offer (keep wording short and plain per Rule 1)
 
-Before stopping or replacing any standalone DPI tool, explain what `breakfree`'s built-in Zapret2 offers in plain terms (avoid raw firewall/mark jargon when talking to the user):
-- **Works cleanly alongside the proxy:** proxy server IPs are excluded automatically, so Zapret2 never breaks your VPN/proxy connections.
-- **Ready presets or your own strategy:** built-in presets for HTTPS, QUIC, and voice/video calls (`tls_multisplit`, `tls_quic_split`, `tls_quic_messengers`), plus a Custom mode for your own `nfqws2` arguments.
-- **Safe restarts & single UI:** Zapret2 runs as its own background service with auto-restart on crash, reloads without dropping active proxy sessions, and is configured in the same LuCI page as your proxy rules.
+Built-in Zapret2 automatically excludes proxy server IPs, provides ready presets for HTTPS/QUIC/calls (`tls_multisplit`, `tls_quic_split`, `tls_quic_messengers`) or custom `nfqws2` args, restarts without dropping VPN sessions, and lives in the same LuCI UI.
 
-Then ask the user to choose one of three options:
-1. **Switch to built-in Zapret2 with a ready preset** — recommended for `zapret` v1 and `youtubeUnblock` (their flags do not match `nfqws2` Lua syntax).
-2. **Switch to built-in Zapret2 and carry over your current `zapret2` strategy** — copy the working `NFQWS2_OPT` strategy into `breakfree.zapret.strategy_preset='custom'` + `custom_args` and domain exclusions into `exclude_hosts`.
-3. **Keep the standalone tool** — omit `--with-nfqws2`, leave `breakfree.zapret.enabled='0'`, and remind the user to exclude their proxy server IPs inside the standalone tool.
+- **From `zapret` v1 or `youtubeUnblock` (2 choices only):**
+  1. Switch to built-in Zapret2 with a ready preset (recommended; flags from `zapret` v1 / `youtubeUnblock` are incompatible with `nfqws2`, so do **not** offer custom strategy carry-over).
+  2. Keep the standalone tool untouched (omit `--with-nfqws2`, leave `breakfree.zapret.enabled='0'`, and remind the user to exclude proxy server IPs inside it).
+- **From standalone `zapret2` (3 choices):**
+  1. Switch to built-in Zapret2 with a ready preset.
+  2. Switch to built-in Zapret2 and carry over the working `NFQWS2_OPT` strategy into `strategy_preset='custom'` + `custom_args`.
+  3. Keep standalone `zapret2` untouched.
+
+### Exclusion traps when switching to built-in Zapret2
+
+1. **Do not blindly dump stock `zapret-hosts-user-exclude.txt` into UCI:** remittor's `zapret` / `zapret2` packages ship 300+ default domains in `/opt/zapret*/ipset/zapret-hosts-user-exclude.txt` (some lines even contain upstream typos). Copying the whole stock file bloats `/etc/config/breakfree` to 15+ KB. Only copy genuinely user-added domains (or a short list the user cares about) into `breakfree.zapret.exclude_hosts`.
+2. **Add RU CIDR exclusions in `restore` mode:** because pre-seeded migration skips `install.sh --preset ru`, enabling built-in Zapret2 with broad presets (`tls_quic_split` or `tls_quic_messengers`) on a Russian router (or replacing a `zapret` config that used `ru-cidr.txt`) will desync Russian sites unless RU CIDRs are excluded. Create the two standard auto-updating `rule_list` sections and attach them to `zapret.exclude_list` before reloading:
+
+```sh
+uci batch <<'EOF'
+set breakfree.ru_cidr_v4='rule_list'
+set breakfree.ru_cidr_v4.name='RU CIDR (IPv4)'
+set breakfree.ru_cidr_v4.enabled='1'
+set breakfree.ru_cidr_v4.url='https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt'
+set breakfree.ru_cidr_v4.format='ips'
+set breakfree.ru_cidr_v4.auto_update='1'
+set breakfree.ru_cidr_v4.update_interval_hours='24'
+set breakfree.ru_cidr_v6='rule_list'
+set breakfree.ru_cidr_v6.name='RU CIDR (IPv6)'
+set breakfree.ru_cidr_v6.enabled='1'
+set breakfree.ru_cidr_v6.url='https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv6-aggregated.txt'
+set breakfree.ru_cidr_v6.format='ips'
+set breakfree.ru_cidr_v6.auto_update='1'
+set breakfree.ru_cidr_v6.update_interval_hours='24'
+add_list breakfree.zapret.exclude_list='ru_cidr_v4'
+add_list breakfree.zapret.exclude_list='ru_cidr_v6'
+EOF
+uci commit breakfree && chmod 600 /etc/config/breakfree
+/etc/init.d/breakfree update_list ru_cidr_v4
+/etc/init.d/breakfree update_list ru_cidr_v6
+```
 
 ### Standalone `zapret` v1 (`remittor/zapret-openwrt` v72) & `zapret2` (`v0.9` / `bol-van`)
 - **Detect:** `/etc/init.d/zapret` or `/etc/init.d/zapret2`, `ps w | grep nfqws`, `nft list tables | grep zapret`, `/proc/net/netfilter/nfnetlink_queue` (queue `200` for v1, queue `300` for v2), `/etc/hotplug.d/iface/90-zapret*`.
@@ -251,7 +289,7 @@ Then ask the user to choose one of three options:
   - Strip daemon/plumbing flags that `breakfree` injects automatically: `--qnum=...`, `--fwmark=...`, `--user=...`, `--pidfile=...`, `--daemon`, `--lua-init=...`, and `--hostlist-exclude=/opt/zapret2/...` paths. Keep `--blob=...`, `--filter-tcp`/`--filter-udp`/`--filter-l7`, `--payload=...`, `--lua-desync=...`, and `--new` profile separators.
   - **Migrate `/opt/zapret2` assets before uninstalling standalone `zapret2`:** rewrite any `--blob=...@/opt/zapret2/files/fake/...` paths to `/usr/share/nfqws2/fake/...` (or copy custom `.bin` blobs and extra custom `.lua` scripts into `/etc/breakfree/` and reference those paths, since `breakfree` only auto-loads `zapret-lib.lua`, `zapret-antidpi.lua`, and `zapret-auto.lua`).
   - Set `breakfree.zapret.strategy_preset='custom'` and `breakfree.zapret.custom_args='<cleaned args>'`.
-  - Copy user exclusion domains from `/opt/zapret2/ipset/zapret-hosts-user-exclude.txt` into `list exclude_hosts` (and custom IPs into `list exclude_ips`).
+  - Copy only domains the user added from `/opt/zapret2/ipset/zapret-hosts-user-exclude.txt` (do not dump the 300+ stock entries; see Exclusion trap 1) into `list exclude_hosts`, and custom IPs into `list exclude_ips`.
   - Also align `ports_tcp` and `ports_udp` if the custom strategy uses ports outside `80,443` / `443`.
 - **Stop & Check for leftovers:**
   ```sh

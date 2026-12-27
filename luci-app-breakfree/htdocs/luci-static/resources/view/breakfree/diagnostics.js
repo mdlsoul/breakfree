@@ -463,21 +463,31 @@ return view.extend({
 
 		// --- 4. Collapsible Firewall counters ---
 		const c = live.counters || {};
+		const fmtCounterVal = (raw) => {
+			const n = Number(raw || 0);
+			const title = bf.countTitle(n);
+			return title
+				? E('span', { 'title': title }, [ bf.text(bf.fmtCount(n)) ])
+				: bf.fmtCount(n);
+		};
 		const counterRows = [
 			[ _('Captured TProxy traffic'), c.ok ? _('%s (TCP %s, UDP %s)').format(bf.fmtBytes(c.tproxy_bytes || 0), bf.fmtBytes(c.tproxy_tcp_bytes || 0), bf.fmtBytes(c.tproxy_udp_bytes || 0)) : '-' ],
-			[ _('Stale FakeDNS packets blocked'), String(c.fakedns_blocked_packets || 0) ],
-			[ _('LAN DNS queries redirected'), String(c.dns_intercept_packets || 0) ],
-			[ _('Strict IP leak protection drops'), String(c.strict_dropped_packets || 0) ],
-			[ _('Device ACL blocks'), String(c.acl_blocked_packets || 0) ]
+			[ _('Stale FakeDNS packets blocked'), fmtCounterVal(c.fakedns_blocked_packets) ],
+			[ _('LAN DNS queries redirected'), fmtCounterVal(c.dns_intercept_packets) ],
+			[ _('Strict IP leak protection drops'), fmtCounterVal(c.strict_dropped_packets) ],
+			[ _('Device ACL blocks'), fmtCounterVal(c.acl_blocked_packets) ]
 		];
 		if (live.zapret?.enabled || live.zapret?.running || (c.zapret_packets || 0) > 0) {
+			const zTot = Number(c.zapret_packets || 0);
+			const zTcp = Number(c.zapret_tcp_packets || 0);
+			const zUdp = Number(c.zapret_udp_packets || 0);
+			const zText = _('%s (TCP %s, UDP %s)').format(bf.fmtCount(zTot), bf.fmtCount(zTcp), bf.fmtCount(zUdp));
+			const zTitle = (bf.countTitle(zTot) || bf.countTitle(zTcp) || bf.countTitle(zUdp))
+				? _('%s (TCP %s, UDP %s)').format(bf.fmtExactCount(zTot), bf.fmtExactCount(zTcp), bf.fmtExactCount(zUdp))
+				: '';
 			counterRows.push([
 				_('Zapret2 (nfqws2) packets'),
-				_('%s (TCP %s, UDP %s)').format(
-					String(c.zapret_packets || 0),
-					String(c.zapret_tcp_packets || 0),
-					String(c.zapret_udp_packets || 0)
-				)
+				zTitle ? E('span', { 'title': zTitle }, [ bf.text(zText) ]) : zText
 			]);
 		}
 		const countersSec = bf.section(_('Firewall counters'), [ bf.kv(counterRows) ]);

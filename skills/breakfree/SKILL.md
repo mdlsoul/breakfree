@@ -3,7 +3,7 @@ name: breakfree
 description: Safely install, configure, verify, or migrate an OpenWrt router (23.05, 24.10, 25.12+) to breakfree over SSH. Use when setting up breakfree transparent proxy, Zapret2, secure DNS, leak protection, or migrating from Podkop, Forkop, Passwall2, OpenClash, Nikki, PBR, standalone Zapret/Zapret2, youtubeUnblock, AdGuard Home, SmartDNS, dnsproxy, https-dns-proxy, Unbound, or existing dnscrypt-proxy2.
 license: MIT
 metadata:
-  target_breakfree_version: "1.1.0"
+  target_breakfree_version: "1.1.1"
   openwrt: "23.05, 24.10, 25.12+"
 ---
 
@@ -17,11 +17,12 @@ Run every router operation over SSH as `root`. Read (or `curl` relative to this 
 ## Rules (Do / Do Not)
 
 **Must do:**
-1. **Back up first:** run `sysupgrade -b /tmp/pre-breakfree-backup.tar.gz` and copy it **off the router** (e.g. `scp`) before mutating anything (`/tmp` is wiped on reboot). Remind the user the backup contains private keys/passwords.
-2. **Protect your own connection:** if you run on a LAN PC behind this router and your model API currently goes through the router proxy being replaced, **warn the user before cutover** and recommend enabling a temporary local VPN/proxy on the PC running the agent (keeping LAN access to the router IP intact so SSH stays up). Always use the detached `start-stop-daemon` cutover and DNS switch wrappers below as a second safety net so the router rolls back automatically if contact still drops.
-3. **Ask for explicit user approval** before: (a) disabling `flow_offloading`, (b) running the cutover (after showing a redacted summary of carried-over nodes, subscriptions, rules/lists, and device ACLs), (c) switching away from an existing DNS stack (especially DoQ: SmartDNS / AdGuard Home / `dnsproxy`, because `breakfree` uses DoH/DNSCrypt via `dnscrypt-proxy2`, not DoQ — also offer to preserve their preferred DNS provider such as AdGuard or Quad9), (d) replacing standalone `zapret`/`zapret2`/`youtubeUnblock`, (e) removing old packages, and (f) enabling `strict` kill-switch mode.
-4. **Keep secrets out of chat transcripts:** never print raw proxy keys, UUIDs, passwords, subscription URLs, or proxy server hostnames/IPs from `/etc/config/*` or `/etc/breakfree/*` into chat. Parse and write nodes directly on the router from a `umask 077` file or old UCI config (see [references/uci-schema.md](references/uci-schema.md)).
-5. **Verify every change:** after apply, verify with `/etc/init.d/breakfree status` (filtered via `jsonfilter`), `ucode /usr/share/breakfree/diag.uc leak-check`, `diag.uc test <domain>`, and `dns.uc detect` (filtered via `jsonfilter` so private `dnscrypt_custom_stamps` never print into chat).
+1. **Talk to the user in short, plain language:** unless the user asks for technical details, explain plans and questions in simple everyday words (avoid CLI flags like `--core`/`--force`/`--lang`, UCI option names, `nftables`/mark jargon, or daemon internals like `nfqws2`/`noresolv`). Pick sensible defaults yourself instead of asking side questions: carry over existing nodes, routes, custom ports, and UI language as-is (`--lang ru` automatically if the user speaks Russian or Russian LuCI is installed), keep `killswitch.mode='per_service'`, and do not invent extra choices (failover, individual rule tweaks, per-rule kill-switch pickers). Present **one brief recommended plan** so the user can simply reply "yes", and ask only when a real decision changes behavior.
+2. **Back up first:** run `sysupgrade -b /tmp/pre-breakfree-backup.tar.gz` and copy it **off the router** (e.g. `scp`) into a **persistent folder on the user's computer** (e.g. `~/pre-breakfree-backup.tar.gz`, **not** `/tmp`, so a PC reboot does not wipe it before testing finishes). Once verified locally, delete `/tmp/pre-breakfree-backup.tar.gz` from the router. Remind the user the backup contains private keys/passwords.
+3. **Protect your own connection:** if you run on a LAN PC behind this router and your model API currently goes through the router proxy being replaced, place a clear, short **temporary local VPN/proxy warning directly before the cutover confirmation** (keeping LAN access to the router IP intact so SSH stays up). Always use the detached `start-stop-daemon` cutover and DNS switch wrappers below as a second safety net so the router rolls back automatically if contact still drops.
+4. **Ask for explicit user approval** (grouped cleanly into a single brief confirmation before mutating when possible, without dumping technical internals) before: (a) disabling `flow_offloading`, (b) running the cutover (after showing a short plain-language summary of carried-over nodes, subscriptions, routed services, and device rules), (c) switching away from a foreign DNS stack (especially DoQ: SmartDNS / AdGuard Home / `dnsproxy`, because `breakfree` uses DoH/DNSCrypt via `dnscrypt-proxy2`, not DoQ — also offer to preserve their preferred DNS provider such as AdGuard or Quad9), (d) replacing standalone `zapret`/`zapret2`/`youtubeUnblock`, (e) removing old packages, and (f) enabling `strict` kill-switch mode.
+5. **Keep secrets out of chat transcripts:** never print raw proxy keys, UUIDs, passwords, subscription URLs, or proxy server hostnames/IPs from `/etc/config/*` or `/etc/breakfree/*` into chat. Parse and write nodes directly on the router from a `umask 077` file or old UCI config (see [references/uci-schema.md](references/uci-schema.md)).
+6. **Verify every change:** after apply, verify with `/etc/init.d/breakfree status` (filtered via `jsonfilter`), `ucode /usr/share/breakfree/diag.uc leak-check`, `diag.uc test <domain>`, and `dns.uc detect` (filtered via `jsonfilter` so private `dnscrypt_custom_stamps` never print into chat).
 
 **Never do:**
 - Never run `nohup`, `timeout`, or `setsid` on OpenWrt (BusyBox omits `nohup`/`timeout`, and OpenWrt 23.05 omits `setsid`; use `start-stop-daemon -S -b -x /root/<script> -- ...` with `exec </dev/null >... 2>&1` inside the script, never `-x /bin/sh`).
@@ -56,15 +57,16 @@ Check these gates before proposing a plan:
 - **Free `/overlay`:** >= 31 MB for `xray`, >= 47 MB for `sing-box`, >= 61 MB for `both`. Stop if `/overlay` is below these thresholds unless freeing old packages first.
 - **Flow offloading:** if `flow_offloading='1'` or `flow_offloading_hw='1'`, note it in your plan — offloaded flows bypass TProxy and Zapret2. Disable only **after** backup and user approval (Step 2).
 - **Existing proxy, DPI, or DNS services:** if any appear above, read [references/migration.md](references/migration.md) before proposing changes.
-- **Version check (after install):** compare installed `breakfree` version (`apk info breakfree` / `opkg list-installed breakfree`) with `metadata.target_breakfree_version` (`1.1.0`).
+- **Version check (after install):** compare installed `breakfree` version (`apk info breakfree` / `opkg list-installed breakfree`) with `metadata.target_breakfree_version` (`1.1.1`).
 
 ## Step 2: Install or Migrate
 
-Before mutating anything, save and copy the backup off the router:
+Before mutating anything, save the backup to a persistent folder on the user's computer (not `/tmp`) and remove the temporary copy from the router:
 
 ```sh
 sysupgrade -b /tmp/pre-breakfree-backup.tar.gz
-# Copy /tmp/pre-breakfree-backup.tar.gz off the router via scp before proceeding
+# Copy /tmp/pre-breakfree-backup.tar.gz off the router via scp into a persistent local path (e.g. ~/pre-breakfree-backup.tar.gz),
+# verify it is non-empty locally, then remove /tmp/pre-breakfree-backup.tar.gz on the router.
 ```
 
 If `flow_offloading` or `flow_offloading_hw` was `1` in Step 1, disable it after user approval:
@@ -105,18 +107,20 @@ When replacing an **existing proxy/PBR service**, installing while the old servi
    - **Standalone `zapret` / `zapret2` / `youtubeUnblock`:** keep `breakfree.zapret.enabled='0'` until you discuss options with the user (Step 7) and cleanly stop/remove the old DPI service.
 2. **Pre-seed passive `/etc/config/breakfree`:** write the passive config from [references/uci-schema.md](references/uci-schema.md) (`main.enabled='0'`, `killswitch.enabled='0'`, `zapret.enabled='0'`, `ipv6` matching Step 1), `chmod 600 /etc/config/breakfree`.
 3. **Install packages while the old service still works** (pass `--no-dnscrypt` so existing DNS stays untouched until step 6):
-   - Note: because `/etc/config/breakfree` already exists, `install.sh` enters `restore` mode: it preserves your pre-seed, does **not** auto-enable Zapret2, and skips `--preset ru` and IPv6 auto-detection. Set rules and `ipv6` explicitly in UCI.
+   - Pick `--core` from the nodes discovered on the router: `--core xray` if all nodes are Xray-compatible (VLESS/HY2/Trojan/VMess/SS/WG); `--core sing-box` if any node needs NaiveProxy, TUIC, or AnyTLS and nothing requires Xray-only features (`XHTTP`); or `--core both` if the router needs both engines (e.g. NaiveProxy + XHTTP) or already used both cores and `/overlay` has >= 61 MB free (if flash is tight, prefer a single core or free old packages first). `install.sh --core sing-box` (or `both`) automatically replaces an older/stock `sing-box` with `breakfree`'s signed build (`with_naive_outbound`).
+   - Pass `--lang ru` automatically if the user speaks Russian or Russian LuCI (`luci-i18n-*-ru`) is already installed.
+   - Note: because `/etc/config/breakfree` already exists, `install.sh` enters `restore` mode: it preserves your pre-seed, does **not** auto-enable Zapret2, and skips `--preset ru` and IPv6 auto-detection. Set rules, RU CIDR lists (if needed), and `ipv6` explicitly in UCI.
 
 ```sh
 curl -fsSL https://mdlsoul.github.io/breakfree/install.sh | sh -s -- --core xray --with-nfqws2 --no-dnscrypt
 ```
 
-*(Add `--force` only when migrating from `luci-app-passwall2` after verifying arch & space. Omit `--with-nfqws2` if the user wants to keep a standalone DPI tool.)*
+*(Replace `--core xray` with `--core sing-box` or `--core both` per the node check above. Add `--force` only when migrating from `luci-app-passwall2` after verifying arch & space. Omit `--with-nfqws2` unless enabling built-in Zapret2.)*
 
 4. **Carry over nodes, subscriptions, rules, lists, and device ACLs into `/etc/config/breakfree`:**
    - Follow the per-service mapping tables in [references/migration.md](references/migration.md) to translate the old config directly on the router without printing credentials, UUIDs, passwords, or subscription URLs into chat (use the non-echoing `ucode` snippet in [references/uci-schema.md](references/uci-schema.md)).
-   - Keep `main.enabled='0'` and `killswitch.enabled='0'` while staging. Set `enabled='1'` and `action` explicitly on every `rule` and `acl`, and `fakedns='1'` on every domain `rule`.
-   - **Show a redacted migration summary to the user** (node count & protocols, subscriptions count, mapped site rules/lists, device ACLs, DNS plan, and DPI plan) and wait for confirmation before Step 5.
+   - Keep `main.enabled='0'` and `killswitch.enabled='0'` while staging. Set `enabled='1'` and `action` explicitly on every `rule` and `acl`, and set `fakedns='1'` on every `action='proxy'` domain `rule` (set `fakedns='0'` on `action='direct'` rules).
+   - **Show a short, plain-language migration summary** (what carries over: nodes, subscriptions, proxied services, device rules, DNS, and Zapret plan — no secrets or flags), put the **temporary local VPN warning** right above the prompt if needed, and wait for confirmation before Step 5.
 5. **Get user approval, then run the detached cutover watchdog on the router** (replace `<OLD_SERVICE>` with the old proxy/PBR init script name, e.g. `podkop`, `forkop`, `passwall2`, `openclash`, `nikki`, `pbr`):
 
 ```sh
@@ -195,11 +199,10 @@ start-stop-daemon -S -b -x /root/bf-cutover.sh -- <OLD_SERVICE> 600
    - **If `state == "stock"`:** run `ucode /usr/share/breakfree/dns.uc setup --install` and verify `dns.uc detect` reports `state == "ready"`.
 
 7. **Decide on Zapret2 / standalone DPI, then remove old packages (after user approval):**
-   - If standalone `zapret`, `zapret2`, or `youtubeUnblock` is installed, **ask the user first in plain, non-technical language** (avoid nftables/mark jargon): explain that built-in Zapret2 works alongside the proxy without interfering with VPN servers (proxy IPs are excluded automatically), comes with ready presets for HTTPS/QUIC/calls or accepts a custom `nfqws2` strategy, restarts independently without dropping VPN sessions, and is managed in the same LuCI UI. Offer three choices (details in Group 4 of [references/migration.md](references/migration.md)):
-     1. Switch to built-in Zapret2 with a ready preset (`tls_multisplit`, `tls_quic_split`, or `tls_quic_messengers`) — recommended when coming from `zapret` v1 or `youtubeUnblock`.
-     2. Switch to built-in Zapret2 and carry over the working `NFQWS2_OPT` strategy from standalone `zapret2` into `strategy_preset='custom'` + `custom_args` (and domain exclusions into `exclude_hosts`).
-     3. Keep the standalone DPI tool untouched (omit `--with-nfqws2`, leave `breakfree.zapret.enabled='0'`, and remind the user to exclude proxy server IPs in the standalone tool).
-   - If switching to built-in Zapret2, stop/disable the old DPI service, delete `/etc/hotplug.d/iface/90-zapret*` and leftover `fw4` chains, install `nfqws2` if `--with-nfqws2` was omitted earlier (`command -v nfqws2 >/dev/null || apk add nfqws2 || opkg install nfqws2`), then enable it:
+   - If standalone `zapret`, `zapret2`, or `youtubeUnblock` is installed, ask the user briefly (following Rule 1) with only the choices that apply to their current tool (details in Group 4 of [references/migration.md](references/migration.md)):
+     - Coming from **`zapret` v1** or **`youtubeUnblock`**: offer **two** choices only — (1) switch to built-in Zapret2 with a ready preset (recommended; pick `tls_quic_messengers` when calls/Discord/RU traffic is present, else `tls_multisplit` / `tls_quic_split`), or (2) keep the standalone tool untouched. Do **not** offer custom `nfqws2` strategy carry-over for `zapret` v1 or `youtubeUnblock`.
+     - Coming from standalone **`zapret2`**: offer **three** choices — (1) built-in Zapret2 with a ready preset, (2) built-in Zapret2 carrying over their existing `zapret2` strategy, or (3) keep standalone `zapret2` untouched.
+   - If switching to built-in Zapret2, stop/disable the old DPI service, delete `/etc/hotplug.d/iface/90-zapret*` and leftover `fw4` chains, install `nfqws2` if `--with-nfqws2` was omitted earlier (`command -v nfqws2 >/dev/null || apk add nfqws2 || opkg install nfqws2`), add `ru_cidr_v4`/`ru_cidr_v6` to `zapret.exclude_list` when using broad presets on a Russian router (see Group 4 in [references/migration.md](references/migration.md)), then enable it:
 
 ```sh
 uci set breakfree.zapret.enabled='1'
@@ -222,6 +225,7 @@ Run the SSH checklist in [references/verification.md](references/verification.md
    - Verify `fw4_guard`, `dns_intercept`, `zapret_node_exclude`, and (if user enabled `strict` mode) `strict_gate` are all `"ok": true`.
 4. `/etc/init.d/firewall reload` succeeds and keeps `inet breakfree_guard`, `inet breakfree`, and (if enabled) `inet breakfree_zapret` loaded with zero foreign proxy/DPI tables.
 5. Remind the user to disable browser-private DoH ("Use secure DNS" in Chrome/Firefox/Edge) on devices relying on per-service leak protection.
+6. Show the exact path of the saved off-router backup (reminding that it contains private keys/passwords) and ask the user whether to keep it for a few days or delete it once they confirm everything works (never delete the backup without their explicit OK).
 
 ## Step 4: Rollback & Uninstall
 
