@@ -424,6 +424,8 @@ function udp_steering_chains(steer, ports, families, drop_rule, cap) {
 // reload of these rules and of the firewall. tproxy.sh resets them when a core starts.
 // One step after mangle: packets that inet breakfree has dropped do not get here. The mark is compared as a
 // whole, because 0xff of the core has the same lowest bit.
+// `flush table` also keeps the base chains, and nftables refuses to declare one again with another type, hook
+// or priority. To change those, rename the table or delete the old one before this is loaded.
 function stats_table(ifset) {
 	return [
 		'table inet breakfree_stats',

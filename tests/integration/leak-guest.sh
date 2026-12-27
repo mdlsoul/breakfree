@@ -969,6 +969,8 @@ part_failures() {
 	[ -z "$(core_pid)" ] || echo "core came back too early" >> /tmp/bf.err
 	if [ "$MODE" = strict ]; then [ "$tables" = 2 ] || ok=1; else [ "$tables" = 0 ] || ok=1; fi
 	wait_core; wait_gate
+	# stats_bytes is 0 without the table, which must not pass for a reset
+	nft list table inet breakfree_stats >/dev/null 2>&1 || { ok=1; echo "no traffic table" >> /tmp/bf.err; }
 	[ "$stats" -gt 20000 ] && [ "$(stats_bytes)" -lt $((stats / 2)) ] && [ ! -s /tmp/bf.err ] || ok=1
 	report "a core started after a crash begins new traffic totals" $ok "$stats -> $(stats_bytes) tables=$tables $(cat /tmp/bf.err)"
 
