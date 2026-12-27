@@ -68,6 +68,7 @@ topology() {
 	w ip link set vw1 up
 	w ip route add default via 10.77.0.1
 	w ip -6 route add default via 2001:db8:77::1
+	w sysctl -w net.core.somaxconn=1024 >/dev/null 2>&1 || true
 	for a in $P4 $U4 $X4 $B4 $C4 $D4; do w ip addr add "$a/32" dev lo; done
 	for a in $P6 $U6 $C6 $D6; do w ip -6 addr add "$a/128" dev lo nodad; done
 	for n in 192.0.2.0/24 203.0.113.0/24 198.51.100.0/24 198.18.0.0/15; do ip route add "$n" via 10.77.0.2; done
@@ -116,6 +117,11 @@ nodes_alive() {
 		dmesg | grep -iE 'out of memory|oom|killed process|segfault' | tail -n 5
 		node_up "$n"
 	done
+	if [ -f /tmp/www/ok ] && ! w grep -q ':1F90 .* 0A ' /proc/net/tcp 2>/dev/null; then
+		echo "NOTE  test healthcheck uhttpd died, restarting"
+		w uhttpd -f -h /tmp/www -p 10.77.0.2:8080 >/dev/null 2>&1 &
+		ms 200
+	fi
 }
 kill_checked() { # the process must have been there and must be gone, otherwise the scenario tests nothing
 	local p i=0
@@ -271,6 +277,11 @@ case_() {
 	wait_gate
 	nodes_alive
 	attempt=0
+	local max_attempts=3 retry_ms=500
+	if [ -n "${WAIT_PROXY_ATTEMPTS:-}" ]; then
+		max_attempts="$WAIT_PROXY_ATTEMPTS"
+		retry_ms=2000
+	fi
 	while :; do
 		attempt=$((attempt + 1))
 		zero; gen_start; ms 700; gen_stop
@@ -278,18 +289,18 @@ case_() {
 		none leak_P leak_P6 leak_U leak_U6 leak_B leak_C leak_C6 leak_BP leak_BP6 leak_T leak_F || { ok=1; leaks=1; }
 		some direct_D direct_D6 direct_X direct_E || ok=1
 		[ "${EXPECT_PROXY:-1}" = 0 ] || some proxied || ok=1
-		if [ "$ok" = 0 ] || [ "$leaks" = 1 ] || [ "$attempt" -ge 3 ] || [ "${EXPECT_PROXY:-1}" = 0 ]; then
+		if [ "$ok" = 0 ] || [ "$leaks" = 1 ] || [ "$attempt" -ge "$max_attempts" ] || [ "${EXPECT_PROXY:-1}" = 0 ]; then
 			break
 		fi
 		# Bounded settle retry only when zero leaks occurred and proxied traffic stalled briefly under load
-		ms 500
+		ms "$retry_ms"
 	done
 	if [ "$ok" != 0 ] && [ "$leaks" = 0 ] && [ "${EXPECT_PROXY:-1}" != 0 ] && ! some proxied; then
-		echo "DIAG  works afterwards proxied=0 (attempts=$attempt): nodes=$(for n in 1080 1081; do p=$(cat "/tmp/node-$n.pid" 2>/dev/null || true); printf '%s:%s ' "$n" "${p:-down}"; done) tcp=$(w grep -E ':(0438|0439) .* 0A ' /proc/net/tcp 2>/dev/null | wc -l)"
+		echo "DIAG  works afterwards proxied=0 (attempts=$attempt): nodes=$(for n in 1080 1081; do p=$(cat "/tmp/node-$n.pid" 2>/dev/null || true); printf '%s:%s ' "$n" "${p:-down}"; done) tcp=$(w grep -E ':(0438|0439) .* 0A ' /proc/net/tcp 2>/dev/null | wc -l) hc=$(w grep ':1F90 .* 0A ' /proc/net/tcp 2>/dev/null | wc -l)"
 		[ ! -f "$RUN/core.log" ] || tail -n 10 "$RUN/core.log"
 	fi
 	report "$name: works afterwards" $ok "$(counts)"
-	unset LEAKGEN_PORT_SHIFT
+	unset LEAKGEN_PORT_SHIFT WAIT_PROXY_ATTEMPTS
 }
 
 setup() {
@@ -568,8 +579,11 @@ s_bal_one_down() { # wait for the health check, then the surviving node must car
 		ms 10000; i=$((i + 1))
 		none leak_P leak_P6 leak_U leak_U6 leak_B leak_C leak_C6 leak_T leak_F || return 0
 		zero; ms 1000
-		# Xray before 25.10 keeps open UDP sessions on the dead node, new ones must work
-		some proxied && { export LEAKGEN_PORT_SHIFT=4000; return 0; }
+		# Xray before 25.10 keeps open UDP sessions on the dead node, new ones must work.
+		# In sing-box urltest, a single transient dial/probe error on the sole surviving node (1081)
+		# deletes its history and falls back to outbounds[0] (dead 1080) until the next 30s ticker;
+		# allow works afterwards (zero leaks required on every attempt) to span one recovery cycle.
+		some proxied && { export LEAKGEN_PORT_SHIFT=4000 WAIT_PROXY_ATTEMPTS=16; return 0; }
 	done
 	return 1
 }
