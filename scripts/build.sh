@@ -8,6 +8,8 @@
 # shellcheck shell=sh
 # shellcheck disable=SC3043
 
+set -eu
+
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 DIST="$ROOT/dist"
 VERSION="${OPENWRT_VERSION:-25.12.5}"
@@ -34,7 +36,9 @@ done
 
 if [ -z "$PACKAGES" ]; then
 	PACKAGES="breakfree"
-	[ -f "$ROOT/luci-app-breakfree/Makefile" ] && PACKAGES="$PACKAGES luci-app-breakfree"
+	if [ -f "$ROOT/luci-app-breakfree/Makefile" ]; then
+		PACKAGES="$PACKAGES luci-app-breakfree"
+	fi
 fi
 
 for p in $PACKAGES; do
@@ -60,7 +64,9 @@ native_sdk() {
 		echo "build.sh: removing $SDK_DIR"
 		rm -rf "$SDK_DIR" || die "cannot remove $SDK_DIR"
 	fi
-	[ -x "$SDK_DIR/scripts/feeds" ] && return 0
+	if [ -x "$SDK_DIR/scripts/feeds" ]; then
+		return 0
+	fi
 
 	if [ ! -s "$CACHE/$name" ]; then
 		echo "build.sh: downloading $name"

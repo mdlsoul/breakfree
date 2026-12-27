@@ -73,113 +73,60 @@ pack_ipk() {
 	echo "build-ipk.sh: $out_ipk"
 }
 
+extract_mk_define() {
+	local mk="$1" name="$2" out="$3"
+	awk -v target="define ${name}" '
+		$0 == target { inside=1; found=1; next }
+		inside && $0 == "endef" { inside=0; exit }
+		inside { gsub(/\$\$/, "$"); print }
+		END { if (!found || inside) exit 1 }
+	' "$mk" > "$out" || die "cannot extract define ${name} from ${mk}"
+	[ -s "$out" ] || die "empty define ${name} in ${mk}"
+}
+
+extract_mk_depends() {
+	local mk="$1" var="$2" raw deps tok
+	raw=$(sed -n "s/^[[:space:]]*${var}:=//p" "$mk" | head -n 1)
+	[ -n "$raw" ] || die "cannot parse ${var} from ${mk}"
+	deps="libc"
+	for tok in $raw; do
+		case "$tok" in
+			*:*|@*) die "unsupported dependency expression in ${mk}: ${tok}" ;;
+			+*) deps="${deps}, ${tok#+}" ;;
+			*) deps="${deps}, ${tok}" ;;
+		esac
+	done
+	printf '%s\n' "$deps"
+}
+
 # With the version: a cached SDK still has the tree of the release before
 BF_STAGE=$(find "$SDK_DIR/build_dir" -path "*/breakfree-$PKG_VER/.pkgdir/breakfree" -type d | head -n 1)
 [ -d "$BF_STAGE" ] || die "breakfree .pkgdir not found under $SDK_DIR/build_dir"
 
-cat > "$WORK/bf.postinst" <<'EOF'
-#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
-chmod 600 /etc/config/breakfree 2>/dev/null || true
-rm -f /var/run/breakfree-removing
-ucode /usr/share/breakfree/migrate.uc >/dev/null 2>&1 || true
-if [ "${PKG_UPGRADE:-0}" = "1" ]; then
-	_bf_skip_maint=0
-	if [ -f /var/run/breakfree/pkg-maintenance ]; then
-		_bf_mpid=$(cat /var/run/breakfree/pkg-maintenance 2>/dev/null || true)
-		case "$_bf_mpid" in
-			''|*[!0-9]*) rm -f /var/run/breakfree/pkg-maintenance ;;
-			*)
-				if [ -d "/proc/$_bf_mpid" ] && kill -0 "$_bf_mpid" 2>/dev/null; then
-					_bf_skip_maint=1
-				else
-					rm -f /var/run/breakfree/pkg-maintenance
-				fi
-				;;
-		esac
-	fi
-	if [ "$_bf_skip_maint" -eq 0 ]; then
-		/etc/init.d/rpcd reload 2>/dev/null || true
-		if /etc/init.d/breakfree enabled 2>/dev/null; then
-			/etc/init.d/breakfree reload || true
-		elif /etc/init.d/breakfree-guard enabled 2>/dev/null; then
-			/etc/init.d/breakfree-guard start || true
-		fi
-	fi
-else
-	if [ -f /etc/dnscrypt-proxy2/dnscrypt-proxy.toml ]; then
-		/usr/share/breakfree/dnscrypt.sh attach || true
-	fi
-	/etc/init.d/rpcd reload 2>/dev/null || true
-	/etc/init.d/breakfree-guard enable
-	/etc/init.d/breakfree enable
-	/etc/init.d/breakfree-guard start
-	/etc/init.d/breakfree start
-fi
-exit 0
-EOF
-
-cat > "$WORK/bf.prerm" <<'EOF'
-#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
-[ "${PKG_UPGRADE:-0}" = "1" ] && exit 0
-[ "${1:-}" = "upgrade" ] && exit 0
-cut -d. -f1 /proc/uptime > /var/run/breakfree-removing
-/etc/init.d/breakfree stop 2>/dev/null || true
-/etc/init.d/breakfree disable 2>/dev/null || true
-/usr/share/breakfree/tproxy.sh uninstall || logger -t breakfree -p daemon.err "transparent proxy rules could not be removed"
-/etc/init.d/breakfree-zapret stop 2>/dev/null || true
-/etc/init.d/breakfree-zapret disable 2>/dev/null || true
-/etc/init.d/breakfree-guard stop 2>/dev/null || true
-/etc/init.d/breakfree-guard disable 2>/dev/null || true
-if [ -f /etc/dnscrypt-proxy2/dnscrypt-proxy.toml ]; then
-	/usr/share/breakfree/dnscrypt.sh detach || true
-fi
-if [ -f /etc/crontabs/root ]; then
-	grep -vE '# breakfree-(ttl|geodata|subs|lists)' /etc/crontabs/root > /etc/crontabs/root.bftmp 2>/dev/null || : > /etc/crontabs/root.bftmp
-	mv -f /etc/crontabs/root.bftmp /etc/crontabs/root
-	/etc/init.d/cron reload >/dev/null 2>&1 || true
-fi
-rm -f /etc/breakfree/protected-cidrs.json /etc/breakfree/accepted-guard.json /etc/breakfree/.journal.json
-rm -rf /var/run/breakfree /tmp/breakfree
-exit 0
-EOF
+BF_MK="$ROOT/breakfree/Makefile"
+LUCI_MK="$ROOT/luci-app-breakfree/Makefile"
+BF_DEPS=$(extract_mk_depends "$BF_MK" DEPENDS)
+extract_mk_define "$BF_MK" "Package/breakfree/conffiles" "$WORK/bf.conffiles"
+BF_CONFFILES=$(cat "$WORK/bf.conffiles")
+extract_mk_define "$BF_MK" "Package/breakfree/postinst" "$WORK/bf.postinst"
+extract_mk_define "$BF_MK" "Package/breakfree/prerm" "$WORK/bf.prerm"
 
 rm -f "$OUT_DIR"/breakfree_*.ipk
 pack_ipk "$BF_STAGE" "$OUT_DIR/breakfree_${FULL_VER}_all.ipk" \
 	"breakfree" "$FULL_VER" "all" \
-	"libc, firewall4, curl, ca-bundle, ucode, ucode-mod-fs, ucode-mod-uci, ucode-mod-ubus, kmod-nft-tproxy, kmod-nft-socket" \
+	"$BF_DEPS" \
 	"net" "MIT" \
 	"Traffic routing, secure DNS and leak protection for OpenWrt" \
-	"/etc/config/breakfree" "$WORK/bf.postinst" "$WORK/bf.prerm"
+	"$BF_CONFFILES" "$WORK/bf.postinst" "$WORK/bf.prerm"
 
 LUCI_STAGE=$(find "$SDK_DIR/build_dir" -path '*/luci-app-breakfree/.pkgdir/luci-app-breakfree' -type d | head -n 1)
 if [ -d "$LUCI_STAGE" ]; then
-	cat > "$WORK/luci.postinst" <<'EOF'
-#!/bin/sh
-[ -n "${IPKG_INSTROOT}" ] && exit 0
-rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null || true
-_bf_skip_rpcd=0
-if [ -f /var/run/breakfree/pkg-maintenance ]; then
-	_bf_mpid=$(cat /var/run/breakfree/pkg-maintenance 2>/dev/null || true)
-	case "$_bf_mpid" in
-		''|*[!0-9]*) rm -f /var/run/breakfree/pkg-maintenance ;;
-		*)
-			if [ -d "/proc/$_bf_mpid" ] && kill -0 "$_bf_mpid" 2>/dev/null; then
-				_bf_skip_rpcd=1
-			else
-				rm -f /var/run/breakfree/pkg-maintenance
-			fi
-			;;
-	esac
-fi
-[ "$_bf_skip_rpcd" -eq 1 ] || /etc/init.d/rpcd reload 2>/dev/null || true
-exit 0
-EOF
+	LUCI_DEPS=$(extract_mk_depends "$LUCI_MK" LUCI_DEPENDS)
+	extract_mk_define "$LUCI_MK" "Package/luci-app-breakfree/postinst" "$WORK/luci.postinst"
 	rm -f "$OUT_DIR"/luci-app-breakfree_*.ipk
 	pack_ipk "$LUCI_STAGE" "$OUT_DIR/luci-app-breakfree_${LUCI_FULL_VER}_all.ipk" \
 		"luci-app-breakfree" "$LUCI_FULL_VER" "all" \
-		"libc, luci-base, breakfree" \
+		"$LUCI_DEPS" \
 		"luci" "MIT" \
 		"LuCI web interface for breakfree" \
 		"" "$WORK/luci.postinst" ""

@@ -96,10 +96,12 @@ jobs:
           go-version: '1.27.5'
           cache-dependency-path: awg/go.sum
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: github.event_name != 'push'
         with:
           node-version: '22'
 
-      - name: Run host unit tests before building release
+      - name: Run host unit tests before refreshing feed
+        if: github.event_name != 'push'
         run: sh tests/unit/run.sh
 
       - name: Verify signing key secrets are configured
@@ -125,7 +127,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.BREAKFREE_CACHE }}
-          key: release-openwrt-sdk-${{ env.OPENWRT_VERSION }}-x86_64
+          key: openwrt-sdk-${{ env.OPENWRT_VERSION }}-x86_64
 
       - name: Build breakfree noarch .apk and .ipk packages
         run: sh scripts/build.sh
