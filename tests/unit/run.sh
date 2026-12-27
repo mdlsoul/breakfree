@@ -248,20 +248,14 @@ if ! command -v go >/dev/null 2>&1; then
 		echo "SKIP  breakfree-awg tests: Go is not installed"
 	fi
 else
+	go_test_flags=""
+	go_label="breakfree-awg: import, reconnecting, SOCKS and a real tunnel"
 	if [ "${BREAKFREE_GO_RACE:-0}" = "1" ]; then
-		go_label="breakfree-awg: import, reconnecting, SOCKS and a real tunnel (-race)"
-		go_ok=0
-		if [ -z "$(cd "$ROOT/awg" && gofmt -l .)" ] && (cd "$ROOT/awg" && go vet ./... && go test -race -count=1 ./...) >/tmp/bf-awg-test.$$ 2>&1; then
-			go_ok=1
-		fi
-	else
-		go_label="breakfree-awg: import, reconnecting, SOCKS and a real tunnel"
-		go_ok=0
-		if [ -z "$(cd "$ROOT/awg" && gofmt -l .)" ] && (cd "$ROOT/awg" && go vet ./... && go test ./...) >/tmp/bf-awg-test.$$ 2>&1; then
-			go_ok=1
-		fi
+		go_test_flags="-race -count=1"
+		go_label="${go_label} (-race)"
 	fi
-	if [ "$go_ok" -eq 1 ]; then
+	# shellcheck disable=SC2086
+	if [ -z "$(cd "$ROOT/awg" && gofmt -l .)" ] && (cd "$ROOT/awg" && go vet ./... && go test $go_test_flags ./...) >/tmp/bf-awg-test.$$ 2>&1; then
 		ok "$go_label"
 	else
 		cat "/tmp/bf-awg-test.$$" 2>/dev/null
@@ -312,7 +306,7 @@ if "${PYTHON:-python3}" -c 'import markdown_it' 2>/dev/null; then
 		fail "the website cannot be built"
 	fi
 elif command -v uv >/dev/null 2>&1; then
-	if uv run --no-project --with markdown-it-py python3 "$ROOT/site/build.py" --out "$site_out" >/dev/null; then
+	if uv run --no-project --with markdown-it-py==4.4.0 python3 "$ROOT/site/build.py" --out "$site_out" >/dev/null; then
 		ok "the website can be built (via uv)"
 	else
 		fail "the website cannot be built (via uv)"
@@ -524,7 +518,7 @@ else
 	fail "ci-scope.sh classification failed"
 fi
 
-# 12. Version parity across Makefiles, agent skill, migration guide, and CHANGELOG.md
+# 12. Version parity across Makefiles, agent skill, and migration guide (CHANGELOG.md is verified in #10)
 if python3 - "$ROOT" <<'PY'
 import re, sys
 from pathlib import Path
@@ -562,7 +556,7 @@ if len(vals) != 1:
 sys.exit(bad)
 PY
 then
-	ok "version parity across Makefiles, SKILL.md, migration.md, and CHANGELOG.md"
+	ok "version parity across Makefiles, SKILL.md, and migration.md"
 else
 	fail "version mismatch across release files"
 fi

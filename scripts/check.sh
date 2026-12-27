@@ -45,6 +45,11 @@ while [ "$#" -gt 0 ]; do
 	shift
 done
 
+if [ "$FAST" -eq 1 ] && [ -n "$SHOTS_DIR" ]; then
+	echo "error: --shots cannot be used together with --fast" >&2
+	exit 2
+fi
+
 step() {
 	printf '\n==> %s\n' "$1"
 }
@@ -63,11 +68,18 @@ find_chromium() {
 	return 1
 }
 
+CHROME=""
+if [ "$FAST" -eq 0 ]; then
+	CHROME=$(find_chromium) || { echo "error: chromium or google-chrome is required for layout checks" >&2; exit 1; }
+fi
+
 SITE_DIR=$(mktemp -d)
 cleanup() {
 	rm -rf "$SITE_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 step "Host unit tests, PO compile, version parity, Go tests & website build"
 BREAKFREE_SITE_OUT="$SITE_DIR" \
@@ -79,7 +91,6 @@ BREAKFREE_GO_RACE=$([ "$FAST" -eq 0 ] && echo 1 || echo 0) \
 
 if [ "$FAST" -eq 0 ]; then
 	step "Website desktop/mobile layout check (light & dark)"
-	CHROME=$(find_chromium) || { echo "error: chromium or google-chrome is required for layout checks" >&2; exit 1; }
 	if [ -n "$SHOTS_DIR" ]; then
 		mkdir -p "$SHOTS_DIR/light" "$SHOTS_DIR/dark"
 		CHROMIUM="$CHROME" node "$ROOT/site/check-layout.mjs" "$SITE_DIR" "$SHOTS_DIR/light" light
