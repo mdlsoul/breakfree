@@ -189,16 +189,25 @@ function cancel_bg_job(id) {
 		return { ok: true, id, cancelling: false };
 	fs.writefile(cancel_path, '1\n');
 
-	// Stop all active child processes (ephemeral core and/or curl) immediately so cleanup runs promptly
+	// Stop all active child processes (ephemeral core, curl, and wave probes) immediately so cleanup runs promptly
 	let child = st.read_json(child_path);
 	for (let c in [ [ child?.curl_pid_path, child?.work_dir ], [ child?.pid_path, child?.cfg_path ] ]) {
 		let cpid = c[0] ? trim(fs.readfile(c[0]) || '') : '';
 		if (match(cpid, /^[0-9]+$/) && c[1] && index(fs.readfile(`/proc/${cpid}/cmdline`) || '', c[1]) >= 0)
 			system(`kill ${cpid} 2>/dev/null || true`);
 	}
+	if (child?.wave_pids_path && substr(child.wave_pids_path, 0, 8) == '/tmp/bf-') {
+		for (let line in split(fs.readfile(child.wave_pids_path) || '', '\n')) {
+			let wp = trim(line);
+			if (!match(wp, /^[0-9]+$/)) continue;
+			let wcmd = fs.readfile(`/proc/${wp}/cmdline`) || '';
+			if (wcmd != '' && (match(wcmd, /(curl|ping|ping6|ucode)/) || (child.work_dir && index(wcmd, child.work_dir) >= 0)))
+				system(`kill ${wp} 2>/dev/null || true`);
+		}
+	}
 
 	// Only tests may be killed. Everything else changes the router and has to come to its own end: the
-	// update of a subscription stops by itself when its download has ended.
+	// update of a subscription stops by itself when its download or check has ended.
 	if (!(existing.kind in [ 'batch_test', 'test_node', 'test_balancer', 'probe_node', 'preview_subscription' ]))
 		return { ok: true, id, cancelling: true };
 
@@ -224,6 +233,16 @@ function cancel_bg_job(id) {
 			};
 			let c = readj(ARGV[0]);
 			if (c) {
+				if (c.wave_pids_path && substr(c.wave_pids_path, 0, 8) == "/tmp/bf-") {
+					for (let line in split(fs.readfile(c.wave_pids_path) || "", "\\n")) {
+						let wp = trim(line);
+						if (!match(wp, /^[0-9]+$/)) continue;
+						let wcmd = fs.readfile("/proc/" + wp + "/cmdline") || "";
+						if (wcmd != "" && (match(wcmd, /(curl|ping|ping6|ucode)/) || (c.work_dir && index(wcmd, c.work_dir) >= 0)))
+							system("kill -9 " + wp + " 2>/dev/null || true");
+					}
+					fs.unlink(c.wave_pids_path);
+				}
 				if (c.curl_pid_path) end(c.curl_pid_path, c.work_dir);
 				if (c.pid_path) end(c.pid_path, c.cfg_path);
 				if (c.cfg_path) fs.unlink(c.cfg_path);
@@ -306,7 +325,8 @@ return {
 					port: +(n.port || 0),
 					subscription: n.subscription || '',
 					detour: n.detour || '',
-					from_sub_cache: !!n._from_sub_cache
+					from_sub_cache: !!n._from_sub_cache,
+					liveness_protected: !!n._liveness_protected
 				}));
 				let balancers = map(cfg.balancers || [], (b) => ({
 					id: b.id,
@@ -365,44 +385,8 @@ return {
 		delete_sub_nodes: {
 			args: { ids: [] },
 			call: function(req) {
-				let st = load_status();
 				let ids = (type(req.args?.ids) == 'array') ? req.args.ids : [];
-				let want = {};
-				let n_want = 0;
-				for (let id in ids) {
-					if (st.match.is_section(id)) {
-						want[id] = true;
-						n_want++;
-					}
-				}
-				if (n_want == 0)
-					return { ok: true, removed: 0 };
-				let removed = 0;
-				for (let fn in (fs.lsdir(st.SUBS_DIR) || [])) {
-					if (substr(fn, -5) != '.json') continue;
-					let p = `${st.SUBS_DIR}/${fn}`;
-					let arr = st.read_json(p);
-					if (type(arr) != 'array') continue;
-					let kept = filter(arr, (n) => !want[n.id]);
-					if (length(kept) != length(arr)) {
-						removed += (length(arr) - length(kept));
-						let tmp = `${p}.tmp`;
-						let fd = fs.open(tmp, 'w', 0o600);
-						if (fd) {
-							let body = sprintf('%.J\n', kept);
-							let ok = (fd.write(body) == length(body));
-							ok = fd.close() && ok;
-							if (ok) {
-								fs.chmod(tmp, 0o600);
-								fs.rename(tmp, p);
-							}
-							else {
-								fs.unlink(tmp);
-							}
-						}
-					}
-				}
-				return { ok: true, removed };
+				return load_sub().delete_sub_nodes(ids);
 			}
 		},
 
@@ -542,7 +526,15 @@ return {
 		update_subscription: {
 			args: { id: 'string', apply: true },
 			call: function(req) {
-				return load_sub().update_subscription(req.args?.id || '', { apply: req.args?.apply !== false });
+				let st = load_status();
+				let id = req.args?.id || '';
+				if (st.match.is_section(id)) {
+					let sub_cfg = filter(st.load_config().subscriptions || [], (s) => s.id == id)[0];
+					let lv = st.subfilter.normalize_liveness_method(sub_cfg?.liveness_method);
+					if (lv.ok && lv.method != 'off')
+						return { ok: false, use_job: true, error: 'Use job_start(update_subscription) when liveness filtering is enabled.' };
+				}
+				return load_sub().update_subscription(id, { apply: req.args?.apply !== false });
 			}
 		},
 

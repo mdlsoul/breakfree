@@ -21,15 +21,21 @@ String.prototype.format = function(...args) {
 
 let exported = null;
 let stored = 0;
+let mockRpc = {};
 const sandbox = {
 	console,
 	setTimeout,
 	clearTimeout,
 	E: () => ({}),
-	L: { url: (...p) => '/' + p.join('/'), resource: (p) => '/res/' + p },
+	L: { url: (...p) => '/' + p.join('/'), resource: (p) => '/res/' + p, hasViewPermission: () => true },
 	window: { sessionStorage: { getItem: () => null, setItem: () => { stored++; } } },
 	document: { head: null, querySelector: () => null },
-	rpc: { declare: () => () => Promise.resolve({}) },
+	rpc: {
+		declare: (spec) => (...args) => {
+			const fn = spec && mockRpc[spec.method];
+			return fn ? fn(...args) : Promise.resolve({});
+		}
+	},
 	dom: { content: () => {} },
 	baseclass: { extend: (o) => { exported = o; return o; } }
 };
@@ -183,4 +189,162 @@ assert.strictEqual(exported.fmtUptime(90000), '1d 1h');
 assert.strictEqual(exported.fmtUptime(365 * 86400), '1y');
 assert.strictEqual(exported.fmtUptime(400 * 86400), '1y 35d');
 
-console.log('test_sub_ui.js: all assertions passed');
+// Subscription liveness helpers
+assert.strictEqual(exported.formatSubLivenessMethod('off'), 'Off');
+assert.strictEqual(exported.formatSubLivenessMethod('urltest'), 'URLTest');
+assert.strictEqual(exported.formatSubLivenessMethod('tcp'), 'TCP ping');
+assert.strictEqual(exported.formatSubLivenessMethod('icmp'), 'ICMP ping');
+assert.strictEqual(exported.formatSubLivenessMethod('bogus'), 'Off');
+
+// buildSubFilterPayload strips secrets/fetch settings and keeps filter fields + liveness_method
+{
+	const payload = exported.buildSubFilterPayload({
+		url: 'https://secret.example/sub?token=abc',
+		hwid: 'SECRET-HWID-1234',
+		custom_user_agent: 'CustomUA/1',
+		fetch_via: 'n1',
+		device_os: 'OpenWrt',
+		name_match: 'regex',
+		include: [ 'NL' ],
+		exclude: [ 'RU' ],
+		filter_proto: [ 'vless' ],
+		filter_transport: [ 'tcp' ],
+		filter_security: [ 'reality' ],
+		filter_info_nodes: '0',
+		liveness_method: 'urltest'
+	});
+	assert.deepStrictEqual(Object.keys(payload).sort(), [
+		'exclude', 'filter_info_nodes', 'filter_proto', 'filter_security',
+		'filter_transport', 'include', 'liveness_method', 'name_match'
+	]);
+	assert.strictEqual(payload.filter_info_nodes, '0');
+	assert.strictEqual(payload.liveness_method, 'urltest');
+	const defPayload = exported.buildSubFilterPayload({});
+	assert.strictEqual(defPayload.filter_info_nodes, '1');
+	assert.strictEqual(defPayload.liveness_method, 'off');
+}
+
+// formatSubLivenessSummary covers off, pending/stale, normal counts, warn tones, 0 testable, 0 matching
+{
+	const sum = exported.formatSubLivenessSummary;
+	assert.strictEqual(sum({}, 'off'), null);
+	assert.strictEqual(sum({}, ''), null);
+
+	const p1 = sum({}, 'urltest');
+	assert.strictEqual(p1.pending, true);
+	assert.strictEqual(p1.tone, 'neutral');
+	assert.strictEqual(p1.text, 'URLTest · Not checked yet');
+
+	const p2 = sum({ liveness: { method: 'tcp', tested: 5, passed: 4 } }, 'urltest');
+	assert.strictEqual(p2.pending, true);
+
+	const p3 = sum({ liveness: { method: 'tcp', tested: 5, passed: 4 }, liveness_fp_mismatch: true }, 'tcp');
+	assert.strictEqual(p3.pending, true);
+
+	const ok1 = sum({ liveness: { method: 'urltest', tested: 10, passed: 7, unsupported_core: 1, skipped: 0, dns_policy: 0 } }, 'urltest');
+	assert.strictEqual(ok1.pending, false);
+	assert.strictEqual(ok1.tone, 'ok');
+	assert.strictEqual(ok1.text, 'URLTest · 7 of 10 passed · 1 unsupported');
+
+	const w1 = sum({
+		liveness: { method: 'tcp', tested: 8, passed: 5, skipped: 2, dns_policy: 1, retained_references: 0 },
+		liveness_protected: 2
+	}, 'tcp');
+	assert.strictEqual(w1.tone, 'warn');
+	assert.ok(w1.text.includes('5 of 8 passed') && w1.text.includes('2 skipped (UDP-only)') && w1.text.includes('1 blocked by DNS') && w1.text.includes('2 kept (in use)'), w1.text);
+
+	const udpOnly = sum({ liveness: { method: 'tcp', candidates: 3, tested: 0, passed: 0, skipped: 3 } }, 'tcp');
+	assert.strictEqual(udpOnly.text, 'TCP ping · 0 testable · 3 skipped (UDP-only)');
+
+	const emptyMatch = sum({ liveness: { method: 'icmp', candidates: 0, tested: 0, passed: 0, skipped: 0 } }, 'icmp');
+	assert.strictEqual(emptyMatch.text, 'ICMP ping · 0 matching nodes');
+}
+
+// formatSubJobProgress formats each background phase cleanly
+{
+	const fp = exported.formatSubJobProgress;
+	assert.strictEqual(fp({ phase: 'fetch' }), 'Downloading subscription...');
+	assert.strictEqual(fp({ phase: 'parse' }), 'Parsing subscription...');
+	assert.strictEqual(fp({ phase: 'resolve', done: 4, total: 10 }), 'Resolving hosts (4 of 10)...');
+	assert.strictEqual(fp({ phase: 'probe', done: 12, total: 40, method: 'tcp' }), 'Checking availability (12 of 40, TCP ping)...');
+	assert.strictEqual(fp({ phase: 'retry', done: 2, total: 5 }), 'Retrying failed nodes (2 of 5)...');
+	assert.strictEqual(fp({ phase: 'save' }), 'Saving subscription...');
+	assert.strictEqual(fp({ phase: 'apply' }), 'Applying changes...');
+	assert.strictEqual(fp({ phase: 'other' }, 'Fallback'), 'Fallback');
+}
+
+// runBgJob / pollBgJob: progress, cancel, failure, and cancelOnTimeout respecting cancellable flag
+(async () => {
+	// 1. Happy path with onStart + onProgress
+	let startedId = null;
+	const seenPhases = [];
+	let pollN = 0;
+	mockRpc = {
+		job_start: () => Promise.resolve({ ok: true, id: 'j1' }),
+		job_status: () => {
+			pollN++;
+			if (pollN === 1) return Promise.resolve({ ok: true, status: 'running', phase: 'probe', done: 3, total: 10, cancellable: true });
+			return Promise.resolve({ ok: true, status: 'done', result: { ok: true, kept: 7 } });
+		},
+		job_cancel: () => Promise.resolve({ ok: true })
+	};
+	const doneRes = await exported.runBgJob('update_subscription', { id: 's1' }, {
+		pollMs: 5,
+		onStart: (j) => { startedId = j.id; },
+		onProgress: (st) => { seenPhases.push(st.phase + ':' + st.done); }
+	});
+	assert.strictEqual(startedId, 'j1');
+	assert.deepStrictEqual(seenPhases, [ 'probe:3' ]);
+	assert.strictEqual(doneRes.kept, 7);
+
+	// 2. Cancelled job sets err.cancelled = true
+	mockRpc = {
+		job_start: () => Promise.resolve({ ok: true, id: 'j2' }),
+		job_status: () => Promise.resolve({ ok: true, status: 'cancelled' })
+	};
+	let cancelErr = null;
+	try { await exported.runBgJob('preview_subscription', {}, { pollMs: 5 }); }
+	catch (e) { cancelErr = e; }
+	assert.ok(cancelErr && cancelErr.cancelled === true, 'cancelled error flag expected');
+
+	// 3. Failed job preserves result payload
+	mockRpc = {
+		job_start: () => Promise.resolve({ ok: true, id: 'j3' }),
+		job_status: () => Promise.resolve({ ok: true, status: 'failed', result: { ok: false, error: 'All failed' } })
+	};
+	let failErr = null;
+	try { await exported.runBgJob('update_subscription', {}, { pollMs: 5 }); }
+	catch (e) { failErr = e; }
+	assert.ok(failErr && failErr.message === 'All failed' && failErr.result?.ok === false, 'failed result expected');
+
+	// 4. Timeout with cancelOnTimeout=true cancels when cancellable !== false
+	let cancelCalls = 0;
+	mockRpc = {
+		job_start: () => Promise.resolve({ ok: true, id: 'j4' }),
+		job_status: () => Promise.resolve({ ok: true, status: 'running', phase: 'probe', cancellable: true }),
+		job_cancel: () => { cancelCalls++; return Promise.resolve({ ok: true }); }
+	};
+	let toErr = null;
+	try { await exported.runBgJob('preview_subscription', {}, { pollMs: 5, timeoutMs: 1, cancelOnTimeout: true }); }
+	catch (e) { toErr = e; }
+	assert.ok(toErr && toErr.timedOut === true, 'timedOut flag expected');
+	assert.strictEqual(cancelCalls, 1, 'job_cancel called on cancellable timeout');
+
+	// 5. Timeout with cancellable === false does NOT cancel during save/commit phase
+	cancelCalls = 0;
+	mockRpc = {
+		job_start: () => Promise.resolve({ ok: true, id: 'j5' }),
+		job_status: () => Promise.resolve({ ok: true, status: 'running', phase: 'save', cancellable: false }),
+		job_cancel: () => { cancelCalls++; return Promise.resolve({ ok: true }); }
+	};
+	let toErr2 = null;
+	try { await exported.runBgJob('update_subscription', {}, { pollMs: 5, timeoutMs: 1, cancelOnTimeout: true }); }
+	catch (e) { toErr2 = e; }
+	assert.ok(toErr2 && toErr2.timedOut === true, 'timedOut flag expected');
+	assert.strictEqual(cancelCalls, 0, 'job_cancel skipped when cancellable === false');
+
+	console.log('test_sub_ui.js: all assertions passed');
+})().catch((e) => {
+	console.error(e);
+	process.exit(1);
+});

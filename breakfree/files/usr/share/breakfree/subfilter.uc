@@ -462,9 +462,115 @@ function compile(spec) {
 	};
 }
 
+const LIVENESS_METHODS = [ 'off', 'tcp', 'icmp', 'urltest' ];
+
+function normalize_liveness_method(raw) {
+	let s = lc(trim(`${raw ?? ''}`));
+	if (s == '' || s == 'off' || s == '0' || s == 'none')
+		return { ok: true, method: 'off', error: null };
+	if (s in [ 'tcp', 'icmp', 'urltest' ])
+		return { ok: true, method: s, error: null };
+	return { ok: false, method: 'off', error: `Invalid liveness_method "${s}" (expected off, tcp, icmp, or urltest).` };
+}
+
+function is_udp_only_node(node) {
+	let p = normalize_proto(node?.protocol);
+	if (p in [ 'hysteria2', 'tuic', 'wireguard', 'amneziawg' ])
+		return true;
+	if (p == 'naive' && (node?.naive_quic == '1' || node?.naive_quic === true))
+		return true;
+	return false;
+}
+
+function liveness_verdict(node, method) {
+	if (!method || method == 'off')
+		return { keep: true, reason: null };
+	let lv = node?._liveness;
+	if (type(lv) != 'object' || lv == null || lv.method != method)
+		return { keep: true, reason: null };
+	if (lv.state == 'failed')
+		return { keep: false, reason: 'liveness_failed' };
+	if (lv.state == 'unsupported_core')
+		return { keep: false, reason: 'liveness_unsupported' };
+	return { keep: true, reason: null };
+}
+
+function collect_explicit_refs(cfg_like, all_nodes_by_id) {
+	let refs = {};
+	let add_dest = (d) => {
+		let s = trim(`${d || ''}`);
+		if (s == '' || s == 'direct' || s == 'active') return;
+		if (substr(s, 0, 4) == 'bal:' || substr(s, 0, 6) == 'iface:') return;
+		refs[s] = true;
+	};
+	for (let p in (cfg_like?.profiles || []))
+		add_dest(p?.default_node);
+	for (let r in (cfg_like?.rules || []))
+		if (r?.enabled == '1' && r?.action == 'proxy')
+			add_dest(r.node);
+	for (let a in (cfg_like?.acls || []))
+		if (a?.enabled != '0' && a?.action == 'proxy')
+			add_dest(a.node);
+	for (let s in (cfg_like?.servers || []))
+		if (s?.enabled == '1' && s?.outbound_mode == 'node')
+			add_dest(s.outbound_node);
+	for (let b in (cfg_like?.balancers || [])) {
+		if (b?.enabled == '0') continue;
+		let stat = (b._static_member != null) ? b._static_member : b.member;
+		for (let m in to_arr(stat))
+			add_dest(m);
+	}
+	for (let sub in (cfg_like?.subscriptions || []))
+		add_dest(sub?.fetch_via);
+
+	let queue = keys(refs);
+	if (type(all_nodes_by_id) == 'object' && all_nodes_by_id != null) {
+		for (let nid, n in all_nodes_by_id) {
+			if (n && n.enabled != '0' && !n._from_sub_cache && trim(`${n.detour || ''}`) != '')
+				push(queue, nid);
+		}
+	}
+	let visited = {};
+	while (length(queue) > 0) {
+		let cur_id = shift(queue);
+		if (visited[cur_id]) continue;
+		visited[cur_id] = true;
+		let node = all_nodes_by_id ? all_nodes_by_id[cur_id] : null;
+		let det = trim(`${node?.detour || ''}`);
+		if (det != '' && !refs[det]) {
+			refs[det] = true;
+			push(queue, det);
+		}
+	}
+	return refs;
+}
+
+function cache_fingerprint(nodes_arr) {
+	let h1 = 0x811c9dc5;
+	let h2 = 0x01000193;
+	let mix = (s) => {
+		let n = length(s);
+		for (let i = 0; i < n; i++) {
+			let c = ord(s, i);
+			h1 = ((h1 ^ c) * 16777619) & 0x7fffffff;
+			h2 = (((h2 << 5) - h2) ^ c) & 0x7fffffff;
+		}
+	};
+	let arr = (type(nodes_arr) == 'array') ? nodes_arr : [];
+	mix(`${length(arr)}:`);
+	for (let n in arr) {
+		if (type(n) != 'object' || !n) continue;
+		let lv = (type(n._liveness) == 'object' && n._liveness != null)
+			? `${n._liveness.method || ''}:${n._liveness.state || ''}` : '';
+		mix(`${n.id || ''}|${n.enabled ?? '1'}|${lv}\n`);
+	}
+	return sprintf('%08x%08x', h1, h2);
+}
+
 return {
 	MAX_PATTERNS,
 	MAX_PATTERN_LEN,
+	LIVENESS_METHODS,
 	to_arr,
 	fold,
 	strip_ctrl,
@@ -474,5 +580,10 @@ return {
 	has_hard_info_signal,
 	is_info_node,
 	validate_regex_pattern,
-	compile
+	compile,
+	normalize_liveness_method,
+	is_udp_only_node,
+	liveness_verdict,
+	collect_explicit_refs,
+	cache_fingerprint
 };

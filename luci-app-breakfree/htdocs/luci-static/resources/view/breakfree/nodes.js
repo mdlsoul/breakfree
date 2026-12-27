@@ -287,34 +287,73 @@ return view.extend({
 			});
 		};
 
+		const updatingSubs = new Set();
+
 		const triggerSubUpdate = (subSec, btnEl) => {
 			const sid = subSec['.name'];
+			if (updatingSubs.has(sid)) return;
+			updatingSubs.add(sid);
 			if (btnEl) btnEl.disabled = true;
-			feedbackEl.textContent = _('Updating "%s"...').format(subSec.name || sid);
-			bf.callJobStart('update_subscription', { id: sid, apply: true }).then((job) => {
-				if (!job?.ok || !job.id)
-					throw new Error(job?.error || _('Subscription update failed.'));
-				const pollJob = () => bf.callJobStatus(job.id).then((st) => {
-					if (!st || !st.ok) throw new Error(st?.error || _('Subscription update failed.'));
-					if (st.status === 'running')
-						return new Promise((r) => setTimeout(r, 500)).then(pollJob);
-					const res = st.result;
-					if (st.status !== 'done' || !res?.ok) {
-						feedbackEl.textContent = res?.error || st.error || _('Subscription update failed.');
-						return null;
-					}
-					feedbackEl.textContent = _('%s: %d added, %d updated, %d removed (%d total).').format(
-						subSec.name || sid, res.added || 0, res.changed || 0, res.removed || 0, res.total || 0
+			const subLabel = subSec.name || sid;
+			let activeJobId = null;
+			let cancelling = false;
+
+			const renderSubProgress = (text, canCancel) => {
+				const kids = [ bf.text(`${subLabel}: ${text}`) ];
+				if (activeJobId && canCancel && !cancelling) {
+					kids.push(E('button', {
+						'type': 'button',
+						'class': 'bf-link-btn',
+						'click': () => {
+							cancelling = true;
+							bf.callJobCancel(activeJobId).catch(() => {});
+							dom.content(feedbackEl, [ bf.text(_('%s: cancelling...').format(subLabel)) ]);
+						}
+					}, [ bf.text(_('Cancel')) ]));
+				}
+				dom.content(feedbackEl, [ E('span', { 'class': 'bf-row', 'style': 'gap:8px;' }, kids) ]);
+			};
+
+			dom.content(feedbackEl, [ bf.text(_('Updating "%s"...').format(subLabel)) ]);
+
+			bf.runBgJob('update_subscription', { id: sid, apply: true }, {
+				pollMs: 500,
+				timeoutMs: 450000,
+				cancelOnTimeout: true,
+				onStart: (job) => {
+					activeJobId = job.id;
+					renderSubProgress(_('Downloading subscription...'), true);
+				},
+				onProgress: (st) => {
+					renderSubProgress(bf.formatSubJobProgress(st, _('Updating...')), st.cancellable !== false);
+				}
+			}).then((res) => {
+				if (!res?.ok) {
+					feedbackEl.textContent = res?.error || _('Subscription update failed.');
+				}
+				else {
+					let msg = _('%s: %d added, %d updated, %d removed (%d total).').format(
+						subLabel, res.added || 0, res.changed || 0, res.removed || 0, res.total || 0
 					);
-					return Promise.all([ uci.load('breakfree'), bf.callStatus() ]).then(([ , fresh ]) => {
-						if (fresh) stData = fresh;
-						renderAll();
-					});
-				});
-				return pollJob();
+					if (res.liveness && res.liveness.tested > 0) {
+						msg += ' ' + _('%s: %d of %d passed.').format(
+							bf.formatSubLivenessMethod(res.liveness.method),
+							res.liveness.passed || 0,
+							res.liveness.tested || 0
+						);
+					}
+					feedbackEl.textContent = msg;
+				}
 			}).catch((e) => {
-				feedbackEl.textContent = e.message || String(e);
-			}).finally(() => {
+				if (e?.cancelled)
+					feedbackEl.textContent = _('%s: update cancelled.').format(subLabel);
+				else
+					feedbackEl.textContent = e.message || String(e);
+			}).then(() => Promise.all([ uci.load('breakfree'), bf.callStatus() ]).then(([ , fresh ]) => {
+				if (fresh) stData = fresh;
+				renderAll();
+			}).catch(() => {})).finally(() => {
+				updatingSubs.delete(sid);
 				if (btnEl) btnEl.disabled = false;
 			});
 		};
@@ -1538,15 +1577,54 @@ return view.extend({
 				[ 'reality', 'REALITY' ], [ 'tls', 'TLS' ], [ 'none', _('None') ]
 			], toArr(cur.filter_security));
 
+			const curLiveness = (cur.liveness_method && [ 'urltest', 'tcp', 'icmp' ].includes(cur.liveness_method)) ? cur.liveness_method : 'off';
+			const livenessSel = E('select', {}, [
+				E('option', { 'value': 'off', 'selected': curLiveness === 'off' ? 'selected' : null }, [ bf.text(_('Off')) ]),
+				E('option', { 'value': 'urltest', 'selected': curLiveness === 'urltest' ? 'selected' : null }, [ bf.text('URLTest') ]),
+				E('option', { 'value': 'tcp', 'selected': curLiveness === 'tcp' ? 'selected' : null }, [ bf.text(_('TCP ping')) ]),
+				E('option', { 'value': 'icmp', 'selected': curLiveness === 'icmp' ? 'selected' : null }, [ bf.text(_('ICMP ping')) ])
+			]);
+			const livenessHintEl = E('div', { 'class': 'bf-help' });
+			const livenessFootEl = E('div', { 'class': 'bf-help' });
+			const syncLivenessHint = () => {
+				const v = livenessSel.value;
+				if (v === 'urltest') {
+					livenessHintEl.textContent = _('Open a test page through each node. Checks the tunnel and credentials. Takes longer.');
+					livenessFootEl.textContent = _('Checks run during preview and updates. If all checks fail, the previous nodes are kept.');
+					livenessFootEl.hidden = false;
+				}
+				else if (v === 'tcp') {
+					livenessHintEl.textContent = _('Check whether the TCP port answers. UDP-only nodes are kept without a check. Contacts server endpoints directly.');
+					livenessFootEl.textContent = _('Checks run during preview and updates. If all checks fail, the previous nodes are kept.');
+					livenessFootEl.hidden = false;
+				}
+				else if (v === 'icmp') {
+					livenessHintEl.textContent = _('Check whether the server answers ping. Some working servers block ICMP. Contacts server endpoints directly.');
+					livenessFootEl.textContent = _('Checks run during preview and updates. If all checks fail, the previous nodes are kept.');
+					livenessFootEl.hidden = false;
+				}
+				else {
+					livenessHintEl.textContent = _('Keep all nodes that match the filters.');
+					livenessFootEl.textContent = '';
+					livenessFootEl.hidden = true;
+				}
+			};
+			livenessSel.addEventListener('change', syncLivenessHint);
+			syncLivenessHint();
+
 			const hasAnyFilter = Boolean(
 				toArr(cur.include).length || toArr(cur.exclude).length ||
 				toArr(cur.filter_proto).length || toArr(cur.filter_transport).length ||
-				toArr(cur.filter_security).length || cur.filter_info_nodes === '0'
+				toArr(cur.filter_security).length || cur.filter_info_nodes === '0' ||
+				curLiveness !== 'off'
 			);
 
 			// Preview state
 			let previewToken = '';
 			let previewTimer = null;
+			let previewJobId = null;
+			let previewSeq = 0;
+			let filterSeq = 0;
 			const previewSummaryEl = E('div', { 'class': 'bf-meta' });
 			const previewListEl = E('div', { 'class': 'bf-preview-list', 'hidden': 'hidden' });
 			const previewErrEl = E('div', { 'class': 'bf-meta', 'style': 'color:var(--bf-bad);' });
@@ -1568,7 +1646,8 @@ return view.extend({
 				filter_proto: protoChips.values(),
 				filter_transport: transChips.values(),
 				filter_security: secChips.values(),
-				filter_info_nodes: filterInfoChk.checked ? '1' : '0'
+				filter_info_nodes: filterInfoChk.checked ? '1' : '0',
+				liveness_method: livenessSel.value
 			});
 
 			const REASON_LABELS = {
@@ -1578,6 +1657,8 @@ return view.extend({
 				proto: _('protocol'),
 				transport: _('transport'),
 				security: _('security'),
+				liveness_failed: _('unreachable'),
+				liveness_unsupported: _('unsupported engine'),
 				invalid_filter: _('invalid filter')
 			};
 
@@ -1587,6 +1668,18 @@ return view.extend({
 				const c = res.counts || {};
 				if (c.total != null) {
 					const parts = [ _('Kept %d of %d').format(c.kept || 0, c.total || 0) ];
+					if (res.liveness_method && res.liveness_method !== 'off') {
+						if (res.liveness_stale) {
+							parts.push(_('Click Preview to check availability'));
+						}
+						else {
+							if (c.tested > 0) parts.push(_('%d of %d passed').format(c.passed || 0, c.tested || 0));
+							if (c.liveness_unsupported > 0) parts.push(_('%d unsupported').format(c.liveness_unsupported));
+							if (c.liveness_skipped > 0) parts.push(_('%d skipped (UDP-only)').format(c.liveness_skipped));
+							if (c.liveness_dns_policy > 0) parts.push(_('%d blocked by DNS').format(c.liveness_dns_policy));
+							if (c.liveness_unchecked > 0) parts.push(_('%d not checked').format(c.liveness_unchecked));
+						}
+					}
 					if (c.info_hidden > 0) parts.push(_('%d info hidden').format(c.info_hidden));
 					if (c.filtered > 0) parts.push(_('%d filtered').format(c.filtered));
 					if (res.via && res.via !== 'cache') parts.push(_('via %s').format(res.via));
@@ -1599,20 +1692,39 @@ return view.extend({
 					return;
 				}
 				previewListEl.hidden = false;
-				dom.content(previewListEl, items.map((it) => E('div', { 'class': 'bf-preview-row' + (it.keep ? '' : ' bf-preview-drop') }, [
-					E('span', { 'class': 'bf-preview-name' }, [ bf.text(it.name || _('Unnamed')) ]),
-					E('span', { 'class': 'bf-preview-meta' }, [
-						bf.text([ it.protocol, it.transport, it.security !== 'none' ? it.security : '' ].filter(Boolean).join('/')),
-						!it.keep && it.reason ? E('span', { 'class': 'bf-preview-reason' }, [ bf.text(' · ' + (REASON_LABELS[it.reason] || it.reason)) ]) : null
-					].filter(Boolean))
-				])));
+				dom.content(previewListEl, items.map((it) => {
+					const metaKids = [
+						bf.text([ it.protocol, it.transport, it.security !== 'none' ? it.security : '' ].filter(Boolean).join('/'))
+					];
+					if (!it.keep && it.reason) {
+						metaKids.push(E('span', { 'class': 'bf-preview-reason' }, [ bf.text(' · ' + (REASON_LABELS[it.reason] || it.reason)) ]));
+					}
+					else if (it.keep && it.liveness === 'passed' && it.rtt_ms != null) {
+						const cls = it.rtt_ms < 150 ? 'bf-ms-ok' : (it.rtt_ms < 350 ? 'bf-ms-warn' : 'bf-ms-bad');
+						metaKids.push(E('span', { 'class': cls }, [ bf.text(' · ' + _('%d ms').format(it.rtt_ms)) ]));
+					}
+					else if (it.keep && it.liveness === 'skipped') {
+						metaKids.push(E('span', { 'class': 'bf-ms-na' }, [ bf.text(' · ' + _('UDP-only')) ]));
+					}
+					else if (it.keep && it.liveness === 'dns_policy') {
+						metaKids.push(E('span', { 'class': 'bf-preview-reason' }, [ bf.text(' · ' + _('DNS policy')) ]));
+					}
+					else if (it.keep && it.liveness === 'unchecked') {
+						metaKids.push(E('span', { 'class': 'bf-ms-na' }, [ bf.text(' · ' + _('not checked')) ]));
+					}
+					return E('div', { 'class': 'bf-preview-row' + (it.keep ? '' : ' bf-preview-drop') }, [
+						E('span', { 'class': 'bf-preview-name' }, [ bf.text(it.name || _('Unnamed')) ]),
+						E('span', { 'class': 'bf-preview-meta' }, metaKids)
+					]);
+				}));
 			};
 
 			const runLiveFilterPreview = () => {
 				if (!previewToken && !sid) return;
-				const d = collectDraft();
-				bf.callSubPreviewFilter(previewToken || '', sid || '', d).then((res) => {
-					if (!res) return;
+				const seq = ++filterSeq;
+				const payload = bf.buildSubFilterPayload(collectDraft());
+				bf.callSubPreviewFilter(previewToken || '', sid || '', payload).then((res) => {
+					if (seq !== filterSeq || !res) return;
 					if (res.ok === false && !res.counts) {
 						previewErrEl.textContent = res.error || '';
 						return;
@@ -1629,14 +1741,59 @@ return view.extend({
 
 			const previewBtn = E('button', { 'type': 'button', 'class': 'btn bf-btn-sm' }, [ bf.text(_('Preview')) ]);
 			const refetchBtn = E('button', { 'type': 'button', 'class': 'btn bf-btn-sm', 'hidden': 'hidden' }, [ bf.text(_('Fetch again')) ]);
+			const cancelPreviewBtn = E('button', {
+				'type': 'button',
+				'class': 'btn bf-btn-sm',
+				'hidden': 'hidden',
+				'click': () => {
+					if (previewJobId) {
+						cancelPreviewBtn.disabled = true;
+						bf.callJobCancel(previewJobId).catch(() => {});
+					}
+				}
+			}, [ bf.text(_('Cancel')) ]);
+
+			const cancelRunningPreview = () => {
+				previewSeq++;
+				if (previewTimer) {
+					clearTimeout(previewTimer);
+					previewTimer = null;
+				}
+				if (previewJobId) {
+					const jid = previewJobId;
+					previewJobId = null;
+					bf.callJobCancel(jid).catch(() => {});
+				}
+			};
+
 			const runFullPreview = (forceFetch) => {
 				const d = collectDraft();
 				if (!d.url) { previewErrEl.textContent = _('Enter a subscription URL first.'); return; }
+				cancelRunningPreview();
+				const seq = ++previewSeq;
 				previewBtn.disabled = true;
 				refetchBtn.disabled = true;
+				cancelPreviewBtn.disabled = false;
+				cancelPreviewBtn.hidden = false;
 				previewErrEl.textContent = '';
 				previewSummaryEl.textContent = _('Loading preview...');
-				bf.runBgJob('preview_subscription', { id: sid || '', draft: d, force_fetch: Boolean(forceFetch) }, { timeoutMs: 90000 }).then((res) => {
+				bf.runBgJob('preview_subscription', { id: sid || '', draft: d, force_fetch: Boolean(forceFetch) }, {
+					pollMs: 500,
+					timeoutMs: 450000,
+					cancelOnTimeout: true,
+					onStart: (job) => {
+						if (seq !== previewSeq) {
+							if (job?.id) bf.callJobCancel(job.id).catch(() => {});
+							return;
+						}
+						previewJobId = job.id;
+					},
+					onProgress: (st) => {
+						if (seq !== previewSeq) return;
+						previewSummaryEl.textContent = bf.formatSubJobProgress(st, _('Loading preview...'));
+					}
+				}).then((res) => {
+					if (seq !== previewSeq) return;
 					if (!res?.ok) {
 						previewSummaryEl.textContent = '';
 						previewErrEl.textContent = res?.error || _('Preview failed.');
@@ -1646,18 +1803,23 @@ return view.extend({
 					refetchBtn.hidden = false;
 					renderPreviewResult(res);
 				}).catch((e) => {
+					if (seq !== previewSeq) return;
 					previewSummaryEl.textContent = '';
-					previewErrEl.textContent = e.message || String(e);
+					previewErrEl.textContent = e?.cancelled ? _('Preview cancelled.') : (e.message || String(e));
 				}).finally(() => {
+					if (seq !== previewSeq) return;
+					previewJobId = null;
 					previewBtn.disabled = false;
 					refetchBtn.disabled = false;
+					cancelPreviewBtn.hidden = true;
+					cancelPreviewBtn.disabled = false;
 				});
 			};
 			previewBtn.addEventListener('click', () => runFullPreview(false));
 			refetchBtn.addEventListener('click', () => runFullPreview(true));
 
-			for (const el of [ nameMatchSel, incInp, excInp, filterInfoChk, ...protoChips.inputs, ...transChips.inputs, ...secChips.inputs ])
-				el.addEventListener(el.tagName === 'INPUT' && el.type === 'text' ? 'input' : 'change', scheduleFilterPreview);
+			for (const el of [ nameMatchSel, incInp, excInp, filterInfoChk, livenessSel, ...protoChips.inputs, ...transChips.inputs, ...secChips.inputs ])
+				el.addEventListener((el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && el.type === 'text')) ? 'input' : 'change', scheduleFilterPreview);
 
 			// Device identification (HWID) section
 			const sendHwidChk = E('input', { 'type': 'checkbox', 'checked': cur.send_hwid === '1' ? 'checked' : null });
@@ -1724,6 +1886,10 @@ return view.extend({
 			fetchViaSel.addEventListener('change', syncVia);
 			syncVia();
 
+			const invalidatePreviewToken = () => { previewToken = ''; };
+			for (const el of [ urlSec.inp, uaSel, customUaInp, sendHwidChk, hwidSec.inp, devOsInp, devVerInp, devModelInp, fetchViaSel, fetchFbChk ])
+				el.addEventListener('change', invalidatePreviewToken);
+
 			const draftWarn = E('div', { 'class': 'bf-notice', 'data-tone': 'warn', 'hidden': 'hidden' });
 			uci.changes('breakfree').then((chg) => {
 				const n = (chg && Array.isArray(chg.breakfree)) ? chg.breakfree.length : 0;
@@ -1777,7 +1943,13 @@ return view.extend({
 							E('div', { 'class': 'bf-field' }, [ E('label', {}, [ bf.text(_('Protocols')) ]), protoChips.el ]),
 							E('div', { 'class': 'bf-field' }, [ E('label', {}, [ bf.text(_('Transports')) ]), transChips.el ]),
 							E('div', { 'class': 'bf-field' }, [ E('label', {}, [ bf.text(_('Security')) ]), secChips.el ]),
-							E('div', { 'class': 'bf-row', 'style': 'gap:8px;align-items:center;' }, [ previewBtn, refetchBtn, previewSummaryEl ]),
+							E('div', { 'class': 'bf-field' }, [
+								E('label', {}, [ bf.text(_('Node availability')) ]),
+								livenessSel,
+								livenessHintEl,
+								livenessFootEl
+							]),
+							E('div', { 'class': 'bf-row', 'style': 'gap:8px;align-items:center;' }, [ previewBtn, refetchBtn, cancelPreviewBtn, previewSummaryEl ]),
 							previewErrEl,
 							previewListEl
 						])
@@ -1803,7 +1975,7 @@ return view.extend({
 					draftWarn,
 					errEl,
 					E('div', { 'class': 'bf-row', 'style': 'justify-content:flex-end;margin-top:4px;' }, [
-						E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, [ bf.text(_('Cancel')) ]),
+						E('button', { 'type': 'button', 'class': 'btn', 'click': () => { cancelRunningPreview(); ui.hideModal(); } }, [ bf.text(_('Cancel')) ]),
 						E('button', {
 							'type': 'button',
 							'class': 'btn cbi-button-action',
@@ -1822,6 +1994,7 @@ return view.extend({
 								const enabledVal = autoChk.checked ? '1' : '0';
 								const hrsVal = String(Math.max(1, Math.min(720, parseInt(hrsInp.value, 10) || 24)));
 								const autoIntVal = autoIntChk.checked ? '1' : '0';
+								cancelRunningPreview();
 								ui.hideModal();
 								if (isNew) activeTab = 'subs';
 								commitImmediate(isNew ? _('Adding subscription...') : _('Saving subscription...'), () => {
@@ -1848,6 +2021,7 @@ return view.extend({
 									setOrUnset('filter_transport', d.filter_transport);
 									setOrUnset('filter_security', d.filter_security);
 									setOrUnset('filter_info_nodes', d.filter_info_nodes === '0' ? '0' : '');
+									setOrUnset('liveness_method', d.liveness_method && d.liveness_method !== 'off' ? d.liveness_method : '');
 									setOrUnset('send_hwid', d.send_hwid === '1' ? '1' : '');
 									setOrUnset('hwid', d.send_hwid === '1' ? d.hwid : '');
 									setOrUnset('device_os', d.send_hwid === '1' ? d.device_os : '');
@@ -2329,6 +2503,11 @@ return view.extend({
 				if (subObj) {
 					const meta = stData?.live?.sub_meta?.[subId] || {};
 					const lastEpoch = Number(meta.last_updated || subObj.last_updated || subObj.last_update || 0);
+					const lvSum = bf.formatSubLivenessSummary(meta, subObj.liveness_method || 'off');
+					const bannerParts = [
+						lastEpoch ? _('Updated %s').format(bf.fmtShort(lastEpoch, stData?.clock)) : _('Not synced yet')
+					];
+					if (lvSum) bannerParts.push(lvSum.text);
 					const updBtn = E('button', {
 						'type': 'button',
 						'class': 'btn bf-btn-sm',
@@ -2336,7 +2515,7 @@ return view.extend({
 					}, [ bf.text(_('Update')) ]);
 					frag.push(E('div', { 'class': 'bf-sub-banner' }, [
 						E('span', { 'class': 'bf-meta' }, [
-							bf.text(lastEpoch ? _('Updated %s').format(bf.fmtShort(lastEpoch, stData?.clock)) : _('Not synced yet'))
+							bf.text(bannerParts.join(' · '))
 						]),
 						E('span', { 'class': 'bf-row' }, [
 							updBtn,
@@ -2801,6 +2980,9 @@ return view.extend({
 								bf.dot(_('In use'), 'ok'),
 								usageParts.length ? E('span', {}, [ bf.text(usageParts.join(', ')) ]) : null
 							].filter(Boolean)) : null,
+							(n.liveness_protected || statusNodeMeta?.liveness_protected) ? E('div', { 'class': 'bf-item-sub', 'style': 'color:var(--bf-warn);' }, [
+								bf.text(_('Failed last availability check (kept because it is in use)'))
+							]) : null,
 							E('div', { 'class': 'bf-item-sub bf-mono' }, [ bf.text(addrStr) ]),
 							metaGroupParts.length ? E('div', { 'class': 'bf-item-sub' }, [ bf.text(metaGroupParts.join(' / ')) ]) : null
 						].filter(Boolean)),
@@ -2899,9 +3081,10 @@ return view.extend({
 				const meta = stData?.live?.sub_meta?.[sid] || {};
 				const totalCached = parseInt(String(meta.total_cached ?? meta.last_count ?? s.last_count ?? '0'), 10);
 				const shownCount = meta.shown != null ? parseInt(String(meta.shown), 10) : totalCached;
-				const filteredCount = parseInt(String(meta.filtered || 0), 10) + parseInt(String(meta.info_hidden || 0), 10);
+				const filteredCount = parseInt(String(meta.filtered || 0), 10) + parseInt(String(meta.info_hidden || 0), 10) + parseInt(String(meta.liveness_hidden || 0), 10);
 				const lastEpoch = Number(meta.last_updated || s.last_updated || s.last_update || 0);
 				const lastErr = meta.last_error || s.last_error || '';
+				const lvSum = bf.formatSubLivenessSummary(meta, s.liveness_method || 'off');
 				const provHrs = Number(meta.provider_interval_hours || 0);
 				const effHrs = (s.update_interval_auto === '1' && provHrs >= 1) ? provHrs : parseInt(s.update_interval_hours || '24', 10);
 				const countLabel = (filteredCount > 0 && totalCached > shownCount)
@@ -3016,6 +3199,7 @@ return view.extend({
 							].filter(Boolean)),
 							E('div', { 'class': 'bf-item-sub' }, [ bf.text(metaLine1) ]),
 							metaLine2 ? E('div', { 'class': 'bf-item-sub' }, [ bf.text(metaLine2) ]) : null,
+							lvSum ? E('div', { 'class': 'bf-item-sub', 'style': lvSum.tone === 'warn' ? 'color:var(--bf-warn);' : '' }, [ bf.text(lvSum.text) ]) : null,
 							quotaEl
 						].filter(Boolean)),
 						E('div', { 'class': 'bf-item-actions' }, [ updBtn, menu ])

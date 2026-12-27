@@ -300,22 +300,36 @@ function pollBgJob(jobId, opts) {
 	const pollMs = opts.pollMs || 600;
 	const timeoutMs = opts.timeoutMs || 240000;
 	const reconnect = Boolean(opts.reconnect);
+	const cancelOnTimeout = Boolean(opts.cancelOnTimeout);
 	const onPhase = typeof opts.onPhase === 'function' ? opts.onPhase : null;
+	const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
 	const deadline = Date.now() + timeoutMs;
 	let errStreak = 0;
+	let lastCancellable = true;
 
 	const poll = () => callJobStatus(jobId).then((st) => {
 		errStreak = 0;
 		if (!st || !st.ok)
 			throw new Error(st?.error || _('Background task failed.'));
 		if (st.status === 'running') {
+			if (st.cancellable === false) lastCancellable = false;
+			else if (st.cancellable === true) lastCancellable = true;
 			if (onPhase && st.phase) onPhase(st.phase);
-			if (Date.now() >= deadline)
-				throw new Error(_('Operation timed out. Check status after refreshing.'));
+			if (onProgress) onProgress(st);
+			if (Date.now() >= deadline) {
+				if (cancelOnTimeout && lastCancellable)
+					callJobCancel(jobId).catch(() => {});
+				const err = new Error(_('Operation timed out. Check status after refreshing.'));
+				err.timedOut = true;
+				throw err;
+			}
 			return new Promise((r) => setTimeout(r, pollMs)).then(poll);
 		}
-		if (st.status === 'cancelled')
-			throw new Error(_('Operation cancelled.'));
+		if (st.status === 'cancelled') {
+			const err = new Error(_('Operation cancelled.'));
+			err.cancelled = true;
+			throw err;
+		}
 		if (st.status !== 'done') {
 			const err = new Error(st.result?.error || st.error || _('Background task failed.'));
 			if (st.result) err.result = st.result;
@@ -339,9 +353,11 @@ function pollBgJob(jobId, opts) {
 // like package installs, geodata/list downloads, or DNS verification never hit LuCI's 20s RPC timeout.
 function runBgJob(kind, params, opts) {
 	opts = opts || {};
+	const onStart = typeof opts.onStart === 'function' ? opts.onStart : null;
 	return callJobStart(kind, params || {}).then((job) => {
 		if (!job?.ok || !job.id)
 			throw new Error(job?.error || _('Failed to start background task.'));
+		if (onStart) onStart(job);
 		return pollBgJob(job.id, opts);
 	});
 }
@@ -432,7 +448,8 @@ function allNodes(uciObj, stData) {
 			subscription: sn.subscription || '',
 			detour: sn.detour || '',
 			group: sn.group || '',
-			from_sub_cache: true
+			from_sub_cache: true,
+			liveness_protected: Boolean(sn.liveness_protected)
 		});
 	}
 	return out;
@@ -1281,6 +1298,91 @@ function formatSubUserinfo(userinfo, nowSec) {
 
 	if (!quotaText && !expiryText) return null;
 	return { quotaText, pct, tone, expiryText, expiryTone };
+}
+
+function formatSubLivenessMethod(method) {
+	if (method === 'urltest') return 'URLTest';
+	if (method === 'tcp') return _('TCP ping');
+	if (method === 'icmp') return _('ICMP ping');
+	return _('Off');
+}
+
+function buildSubFilterPayload(draft) {
+	const d = draft || {};
+	return {
+		name_match: d.name_match || 'text',
+		include: Array.isArray(d.include) ? d.include : [],
+		exclude: Array.isArray(d.exclude) ? d.exclude : [],
+		filter_proto: Array.isArray(d.filter_proto) ? d.filter_proto : [],
+		filter_transport: Array.isArray(d.filter_transport) ? d.filter_transport : [],
+		filter_security: Array.isArray(d.filter_security) ? d.filter_security : [],
+		filter_info_nodes: d.filter_info_nodes === '0' ? '0' : '1',
+		liveness_method: d.liveness_method || 'off'
+	};
+}
+
+function formatSubLivenessSummary(meta, configuredMethod) {
+	const method = (configuredMethod && configuredMethod !== 'off') ? String(configuredMethod) : 'off';
+	if (method === 'off') return null;
+	const mLabel = formatSubLivenessMethod(method);
+	const lv = (meta && typeof meta.liveness === 'object' && meta.liveness) ? meta.liveness : null;
+	const fpMismatch = Boolean(meta?.liveness_fp_mismatch);
+	if (!lv || lv.method !== method || fpMismatch) {
+		return {
+			text: _('%s · Not checked yet').format(mLabel),
+			pending: true,
+			tone: 'neutral',
+			method
+		};
+	}
+	const tested = Number(lv.tested || 0);
+	const passed = Number(lv.passed || 0);
+	const unsupported = Number(lv.unsupported_core || 0);
+	const skipped = Number(lv.skipped || 0);
+	const dnsPolicy = Number(lv.dns_policy || 0);
+	const retained = Number((meta && meta.liveness_protected != null) ? meta.liveness_protected : (lv.retained_references || 0));
+	const parts = [ mLabel ];
+	if (tested > 0)
+		parts.push(_('%d of %d passed').format(passed, tested));
+	else if (skipped > 0)
+		parts.push(_('0 testable'));
+	else if (Number(lv.candidates || 0) === 0)
+		parts.push(_('0 matching nodes'));
+	if (unsupported > 0)
+		parts.push(_('%d unsupported').format(unsupported));
+	if (skipped > 0)
+		parts.push(_('%d skipped (UDP-only)').format(skipped));
+	if (dnsPolicy > 0)
+		parts.push(_('%d blocked by DNS').format(dnsPolicy));
+	if (retained > 0)
+		parts.push(_('%d kept (in use)').format(retained));
+	return {
+		text: parts.join(' · '),
+		pending: false,
+		tone: (retained > 0 || dnsPolicy > 0) ? 'warn' : 'ok',
+		method
+	};
+}
+
+function formatSubJobProgress(st, fallbackLabel) {
+	if (!st || typeof st !== 'object') return fallbackLabel || _('Working...');
+	const phase = st.phase || '';
+	const done = Number(st.done || 0);
+	const total = Number(st.total || 0);
+	const mLabel = formatSubLivenessMethod(st.method || 'urltest');
+	if (phase === 'fetch') return _('Downloading subscription...');
+	if (phase === 'parse') return _('Parsing subscription...');
+	if (phase === 'resolve')
+		return total > 0 ? _('Resolving hosts (%d of %d)...').format(done, total) : _('Resolving hosts...');
+	if (phase === 'probe')
+		return total > 0
+			? _('Checking availability (%d of %d, %s)...').format(done, total, mLabel)
+			: _('Checking availability (%s)...').format(mLabel);
+	if (phase === 'retry')
+		return total > 0 ? _('Retrying failed nodes (%d of %d)...').format(done, total) : _('Retrying failed nodes...');
+	if (phase === 'save') return _('Saving subscription...');
+	if (phase === 'apply') return _('Applying changes...');
+	return fallbackLabel || _('Working...');
 }
 
 // Shared helper used by both Overview and Nodes to compute active "In use" nodes
@@ -2638,7 +2740,7 @@ return baseclass.extend({
 	commitUci, stageUci, revertUci, createPendingBar, createRollbackBar, waitActionDone, describeApplyResult, allNodes, setNodeLatency, setNodeLatencies, pollVisible, getNodeLatency, formatProfileName,
 	BALANCER_STRATEGY_LABELS, formatDestinationLabel, formatNodeSpec, formatNodeProtocolParts, buildDestinationSelect,
 	loadCss, text, dot, pill, svgIcon, help, section, card, kv, table, feedback, link, killSwitchDocsUrl, uninstallDocsUrl, feedDocsUrl,
-	copyText, countryName, countryFlag, fmtCountryWithFlag, coreDisplayName, fmtShort, fmtRelative, fmtBytes, fmtRate, fmtCount, fmtExactCount, countTitle, fmtUptime, formatSubUserinfo,
+	copyText, countryName, countryFlag, fmtCountryWithFlag, coreDisplayName, fmtShort, fmtRelative, fmtBytes, fmtRate, fmtCount, fmtExactCount, countTitle, fmtUptime, formatSubUserinfo, formatSubLivenessMethod, buildSubFilterPayload, formatSubLivenessSummary, formatSubJobProgress,
 	computeUsedNodes, computeHealth, warningText, filterOverviewWarnings, renderRegionStack, renderRegionPanel,
 	renderGeoviewLookup, buildJsonConfigSection, openDnsSetupModal, openDnsRollbackModal
 });

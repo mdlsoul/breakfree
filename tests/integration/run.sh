@@ -2647,6 +2647,239 @@ fi
 
 ip link del awg0 2>/dev/null || true
 
+# T18: Subscription liveness filtering (subfilter, Model B cache, fail-safes, preview, catch-all probe config, cron)
+check "T18.1 subfilter liveness helpers, UDP-only classification, explicit refs, and cache fingerprint" sh -c 'ucode -e "
+	let sf = loadfile(\"/usr/share/breakfree/load.uc\")()(\"subfilter\");
+	if (!sf.normalize_liveness_method(\"\").ok || sf.normalize_liveness_method(\"\").method != \"off\") exit(1);
+	if (!sf.normalize_liveness_method(\"urltest\").ok || sf.normalize_liveness_method(\"urltest\").method != \"urltest\") exit(2);
+	if (sf.normalize_liveness_method(\"invalid_m\").ok) exit(3);
+	for (let p in [ \"hysteria2\", \"tuic\", \"wireguard\", \"amneziawg\" ])
+		if (!sf.is_udp_only_node({ protocol: p })) exit(4);
+	if (!sf.is_udp_only_node({ protocol: \"naive\", naive_quic: \"1\" })) exit(5);
+	if (sf.is_udp_only_node({ protocol: \"naive\" }) || sf.is_udp_only_node({ protocol: \"vless\" })) exit(6);
+	let dead = { id: \"n1\", _liveness: { method: \"tcp\", state: \"failed\" } };
+	if (!sf.liveness_verdict(dead, \"off\").keep) exit(7);
+	if (sf.liveness_verdict(dead, \"tcp\").keep || sf.liveness_verdict(dead, \"tcp\").reason != \"liveness_failed\") exit(8);
+	if (!sf.liveness_verdict(dead, \"urltest\").keep) exit(9);
+	let unsup = { id: \"n2\", _liveness: { method: \"urltest\", state: \"unsupported_core\" } };
+	if (sf.liveness_verdict(unsup, \"urltest\").keep || sf.liveness_verdict(unsup, \"urltest\").reason != \"liveness_unsupported\") exit(10);
+	let refs = sf.collect_explicit_refs({
+		profiles: [ { default_node: \"n_def\" } ],
+		rules: [ { enabled: \"1\", action: \"proxy\", node: \"n_rule\" }, { enabled: \"0\", action: \"proxy\", node: \"n_off\" } ],
+		acls: [ { enabled: \"1\", action: \"proxy\", node: \"n_acl\" } ],
+		servers: [ { enabled: \"1\", outbound_mode: \"node\", outbound_node: \"n_srv\" } ],
+		balancers: [ { enabled: \"1\", _static_member: [ \"n_bal\" ], member: [ \"n_bal\", \"n_dyn\" ] } ],
+		subscriptions: [ { fetch_via: \"n_via\" } ]
+	}, {
+		n_rule: { id: \"n_rule\", detour: \"n_det1\" },
+		n_det1: { id: \"n_det1\", detour: \"n_det2\" },
+		n_manual: { id: \"n_manual\", enabled: \"1\", detour: \"n_mdet\" }
+	});
+	for (let id in [ \"n_def\", \"n_rule\", \"n_acl\", \"n_srv\", \"n_bal\", \"n_via\", \"n_det1\", \"n_det2\", \"n_mdet\" ])
+		if (!refs[id]) exit(11);
+	if (refs.n_off || refs.n_dyn) exit(12);
+	let fp1 = sf.cache_fingerprint([ { id: \"a\", enabled: \"1\" } ]);
+	let fp2 = sf.cache_fingerprint([ { id: \"a\", enabled: \"1\", _liveness: { method: \"tcp\", state: \"failed\" } } ]);
+	if (!fp1 || fp1 == fp2) exit(13);
+"'
+
+check "T18.2 subscription liveness update (Model B cache, UDP skip, protected refs, 0-passed & emptied-balancer fail-safes)" sh -c '
+	rc=0
+	uhttpd -f -p 127.0.0.1:18443 -h /tmp/bf >/dev/null 2>&1 &
+	uh_pid=$!
+	i=0; while [ $i -lt 30 ] && ! grep -q ":480B " /proc/net/tcp 2>/dev/null; do ucode -e "sleep(100)"; i=$((i + 1)); done
+
+	cat > /tmp/bf/sub-lv.txt <<SUB
+vless://11111111-1111-1111-1111-111111111111@127.0.0.1:18443?security=none#NL%20Alive
+vless://22222222-2222-2222-2222-222222222222@127.0.0.1:18444?security=none#NL%20Dead
+hysteria2://passlv@198.51.100.55:443?sni=hy2.example.test#NL%20HY2
+vless://33333333-3333-3333-3333-333333333333@127.0.0.1:18444?security=none#RU%20Excluded
+SUB
+	cat > /tmp/bf/sub-lv-dead.txt <<SUB
+vless://22222222-2222-2222-2222-222222222222@127.0.0.1:18444?security=none#NL%20Dead
+SUB
+
+	uci -q batch <<U
+set breakfree.sub_lv=subscription
+set breakfree.sub_lv.name=LivenessSub
+set breakfree.sub_lv.url=http://127.0.0.1:18443/sub-lv.txt
+set breakfree.sub_lv.enabled=0
+set breakfree.sub_lv.liveness_method=tcp
+add_list breakfree.sub_lv.exclude=RU
+U
+	uci commit breakfree
+
+	out1=$(ucode /usr/share/breakfree/subscribe.uc update sub_lv --file /tmp/bf/sub-lv.txt)
+	echo "$out1" > /tmp/bf/lv-out1.json
+	ino1=$(ls -i /etc/breakfree/subs/sub_lv.json | awk "{print \$1}")
+	out2=$(ucode /usr/share/breakfree/subscribe.uc update sub_lv --file /tmp/bf/sub-lv.txt)
+	echo "$out2" > /tmp/bf/lv-out2.json
+	ino2=$(ls -i /etc/breakfree/subs/sub_lv.json | awk "{print \$1}")
+
+	ucode -e "
+		let fs = require(\"fs\");
+		let load = loadfile(\"/usr/share/breakfree/load.uc\")();
+		let st = load(\"status\");
+		let o1 = json(fs.readfile(\"/tmp/bf/lv-out1.json\"));
+		let o2 = json(fs.readfile(\"/tmp/bf/lv-out2.json\"));
+		if (!o1.ok || o1.liveness?.method != \"tcp\" || o1.liveness?.tested != 2 || o1.liveness?.passed != 1 || o1.liveness?.failed != 1 || o1.liveness?.skipped != 1) exit(1);
+		if (!o2.ok || o2.reload_needed !== false) exit(2);
+		let raw = json(fs.readfile(\"/etc/breakfree/subs/sub_lv.json\"));
+		let meta = json(fs.readfile(\"/etc/breakfree/subs/sub_lv.meta.json\"));
+		if (length(raw) != 4 || !meta.liveness?.cache_fp || meta.liveness.cache_fp != st.subfilter.cache_fingerprint(raw)) exit(3);
+		let by_name = {};
+		for (let n in raw) by_name[n.name] = n;
+		if (by_name[\"NL Dead\"]?._liveness?.method != \"tcp\" || by_name[\"NL Dead\"]?._liveness?.state != \"failed\") exit(4);
+		if (by_name[\"NL Dead\"]._liveness.rtt_ms != null || by_name[\"NL Alive\"]._liveness != null || by_name[\"NL HY2\"]._liveness != null || by_name[\"RU Excluded\"]._liveness != null) exit(5);
+		let cfg = st.load_config();
+		let names = map(filter(cfg.nodes, (n) => n.subscription == \"sub_lv\"), (n) => n.name);
+		if (length(names) != 2 || !(\"NL Alive\" in names) || !(\"NL HY2\" in names)) exit(6);
+		let sm = st.live().sub_meta?.sub_lv;
+		if (!sm || sm.liveness_hidden != 1 || sm.liveness_fp_mismatch) exit(7);
+
+		// Toggling liveness_method=off immediately unhides NL Dead without re-fetch
+		system(\"uci set breakfree.sub_lv.liveness_method=off && uci commit breakfree\");
+		let cfg_off = st.load_config();
+		let names_off = map(filter(cfg_off.nodes, (n) => n.subscription == \"sub_lv\"), (n) => n.name);
+		if (length(names_off) != 3 || !(\"NL Dead\" in names_off)) exit(8);
+
+		// Pinning failed node in a rule keeps it as _liveness_protected, while dynamic source_sub balancer excludes it
+		let dead_id = by_name[\"NL Dead\"].id;
+		system(\"uci -q batch <<U\\nset breakfree.sub_lv.liveness_method=tcp\\nset breakfree.rule_lv=rule\\nset breakfree.rule_lv.name=RuleLv\\nset breakfree.rule_lv.enabled=1\\nset breakfree.rule_lv.action=proxy\\nset breakfree.rule_lv.node=\" + dead_id + \"\\nset breakfree.bal_lv=balancer\\nset breakfree.bal_lv.name=BalLv\\nset breakfree.bal_lv.enabled=1\\nadd_list breakfree.bal_lv.source_sub=sub_lv\\nU\\nuci commit breakfree\");
+		let cfg_ref = st.load_config();
+		let dead_vis = filter(cfg_ref.nodes, (n) => n.id == dead_id)[0];
+		let bal_lv = filter(cfg_ref.balancers, (b) => b.id == \"bal_lv\")[0];
+		if (!dead_vis || !dead_vis._liveness_protected) exit(9);
+		if (!bal_lv || (dead_id in (bal_lv.member || [])) || length(bal_lv.member || []) != 2) exit(10);
+
+		// 0-passed fail-safe preserves previous cache and records liveness_last_attempt
+		global.BREAKFREE_SUB_LIB = true;
+		let sub = loadfile(\"/usr/share/breakfree/subscribe.uc\")();
+		let r_zero = sub.update_subscription(\"sub_lv\", { file: \"/tmp/bf/sub-lv-dead.txt\", apply: false });
+		if (r_zero.ok) exit(11);
+		let raw_after_zero = json(fs.readfile(\"/etc/breakfree/subs/sub_lv.json\"));
+		let meta_after_zero = json(fs.readfile(\"/etc/breakfree/subs/sub_lv.meta.json\"));
+		if (length(raw_after_zero) != 4 || !meta_after_zero.liveness_last_attempt || !meta_after_zero.last_error) exit(12);
+
+		// Retry recovery via library probe_fn hook
+		let attempt = 0;
+		let r_retry = sub.update_subscription(\"sub_lv\", {
+			file: \"/tmp/bf/sub-lv.txt\",
+			apply: false,
+			probe_fn: (nodes, m) => {
+				attempt++;
+				let results = {};
+				for (let n in nodes) {
+					if (n.protocol == \"hysteria2\")
+						results[n.id] = { ok: false, unsupported: true, reason: \"unsupported_method\", method: m };
+					else if (n.name == \"NL Dead\" && attempt == 1)
+						results[n.id] = { ok: false, method: m, error: \"Timeout\" };
+					else
+						results[n.id] = { ok: true, method: m, rtt_ms: 15 };
+				}
+				return { ok: true, results };
+			}
+		});
+		if (!r_retry.ok || r_retry.liveness?.passed != 2 || attempt != 2) exit(13);
+
+		// Dynamic balancer emptied fail-safe preserves cache when Alive fails
+		system(\"uci -q batch <<U\\nset breakfree.bal_lv_only=balancer\\nset breakfree.bal_lv_only.name=BalLvOnly\\nset breakfree.bal_lv_only.enabled=1\\nadd_list breakfree.bal_lv_only.source_sub=sub_lv\\nadd_list breakfree.bal_lv_only.sub_include=Alive\\nU\\nuci commit breakfree\");
+		let r_emp = sub.update_subscription(\"sub_lv\", {
+			file: \"/tmp/bf/sub-lv.txt\",
+			apply: false,
+			probe_fn: (nodes, m) => {
+				let results = {};
+				for (let n in nodes) {
+					if (n.name == \"NL Alive\") results[n.id] = { ok: false, method: m, error: \"Timeout\" };
+					else if (n.protocol == \"hysteria2\") results[n.id] = { ok: false, unsupported: true, reason: \"unsupported_method\", method: m };
+					else results[n.id] = { ok: true, method: m, rtt_ms: 20 };
+				}
+				return { ok: true, results };
+			}
+		});
+		if (r_emp.ok || index(r_emp.error || \"\", \"BalLvOnly\") < 0) exit(14);
+	" || rc=$?
+	[ "$ino1" = "$ino2" ] || { echo "cache rewritten on identical update ($ino1 vs $ino2)"; rc=15; }
+
+	kill "$uh_pid" 2>/dev/null; wait "$uh_pid" 2>/dev/null || true
+	uci -q delete breakfree.sub_lv; uci -q delete breakfree.rule_lv; uci -q delete breakfree.bal_lv; uci -q delete breakfree.bal_lv_only; uci commit breakfree
+	rm -f /etc/breakfree/subs/sub_lv.* /tmp/bf/sub-lv*.txt /tmp/bf/lv-out*.json
+	[ "$rc" -eq 0 ] || echo "T18.2 failed with code $rc"
+	exit $rc
+'
+
+check "T18.3 liveness preview snapshot redaction, batch probe catch-all reject, sync RPC guard, and flock -n cron" sh -c '
+	rc=0
+	uhttpd -f -p 127.0.0.1:18443 -h /tmp/bf >/dev/null 2>&1 &
+	uh_pid=$!
+	i=0; while [ $i -lt 30 ] && ! grep -q ":480B " /proc/net/tcp 2>/dev/null; do ucode -e "sleep(100)"; i=$((i + 1)); done
+
+	cat > /tmp/bf/sub-lv-prev.txt <<SUB
+vless://11111111-1111-1111-1111-111111111111@127.0.0.1:18443?security=none#NL%20Alive
+vless://22222222-2222-2222-2222-222222222222@127.0.0.1:18444?security=none#NL%20Dead
+hysteria2://LV_SENTINEL_SECRET_999@198.51.100.55:443?sni=hy2.example.test#NL%20HY2
+SUB
+
+	uci -q batch <<U
+set breakfree.sub_lvp=subscription
+set breakfree.sub_lvp.name=PrevSub
+set breakfree.sub_lvp.url=http://127.0.0.1:18443/sub-lv-prev.txt
+set breakfree.sub_lvp.enabled=0
+set breakfree.sub_lvp.liveness_method=tcp
+U
+	uci commit breakfree
+
+	ucode -e "
+		let fs = require(\"fs\");
+		let load = loadfile(\"/usr/share/breakfree/load.uc\")();
+		let st = load(\"status\");
+		global.BREAKFREE_SUB_LIB = true;
+		let sub = loadfile(\"/usr/share/breakfree/subscribe.uc\")();
+		let prev = sub.preview_subscription(\"\", { url: \"http://127.0.0.1:18443/sub-lv-prev.txt\", liveness_method: \"tcp\" }, { force_fetch: true });
+		if (!prev.ok || !prev.token || prev.counts?.tested != 2 || prev.counts?.passed != 1 || prev.counts?.liveness_skipped != 1) exit(1);
+		let snap_raw = fs.readfile(\"/var/run/breakfree/sub-preview/\" + prev.token + \".json\") || \"\";
+		if (snap_raw == \"\" || index(snap_raw, \"LV_SENTINEL_SECRET_999\") >= 0) exit(2);
+		let pf1 = sub.preview_filter(prev.token, \"\", { liveness_method: \"tcp\", include: [ \"Alive\" ] });
+		if (!pf1.ok || pf1.liveness_stale || pf1.counts?.kept != 1) exit(3);
+		let pf2 = sub.preview_filter(prev.token, \"\", { liveness_method: \"icmp\" });
+		if (!pf2.ok || !pf2.liveness_stale) exit(4);
+		let pf3 = sub.preview_filter(prev.token, \"\", { liveness_method: \"off\" });
+		if (!pf3.ok || pf3.counts?.kept != 3) exit(5);
+		fs.unlink(\"/var/run/breakfree/sub-preview/\" + prev.token + \".json\");
+
+		// Batch probe config catch-all reject on both cores + schema validation
+		let caps = st.core.detect_cores();
+		let n = { id: \"n_p1\", name: \"P1\", protocol: \"socks\", address: \"198.51.100.1\", port: \"1080\" };
+		if (caps[\"sing-box\"]?.installed) {
+			let gsb = st.core.generate_batch_probe_config(\"sing-box\", [ n ], 18491, { host: \"127.0.0.1\", port: 53 }, caps, { n_p1: n }, \"pass1234\");
+			let rules = gsb.config?.route?.rules || [];
+			if (!gsb.config || rules[length(rules) - 1]?.action != \"reject\") exit(6);
+			fs.writefile(\"/tmp/bf/bp-sb.json\", sprintf(\"%.J\\n\", gsb.config));
+			if (system(caps[\"sing-box\"].bin + \" check -c /tmp/bf/bp-sb.json >/dev/null 2>&1\") != 0) exit(7);
+		}
+		if (caps.xray?.installed) {
+			let gxr = st.core.generate_batch_probe_config(\"xray\", [ n ], 18492, { host: \"127.0.0.1\", port: 53 }, caps, { n_p1: n }, \"pass1234\");
+			let rules = gxr.config?.routing?.rules || [];
+			if (!gxr.config || rules[length(rules) - 1]?.outboundTag != \"block\") exit(8);
+			fs.writefile(\"/tmp/bf/bp-xr.json\", sprintf(\"%.J\\n\", gxr.config));
+			if (system(caps.xray.bin + \" run -test -c /tmp/bf/bp-xr.json >/dev/null 2>&1\") != 0) exit(9);
+		}
+	" || rc=$?
+
+	sync_out=$(ubus call luci.breakfree update_subscription "{\"id\":\"sub_lvp\"}")
+	echo "$sync_out" | grep -q "\"use_job\": true" || { echo "sync RPC did not return use_job: $sync_out"; rc=10; }
+	grep -q "flock -n /var/lock/breakfree-sub.lock" /etc/init.d/breakfree || { echo "init.d missing flock -n"; rc=11; }
+	if grep -q "# breakfree-subs" /etc/crontabs/root 2>/dev/null; then
+		grep "# breakfree-subs" /etc/crontabs/root | grep -q "flock -n" || { echo "breakfree-subs cron missing flock -n"; rc=12; }
+	fi
+
+	kill "$uh_pid" 2>/dev/null; wait "$uh_pid" 2>/dev/null || true
+	uci -q delete breakfree.sub_lvp; uci commit breakfree
+	rm -f /tmp/bf/sub-lv-prev.txt /tmp/bf/bp-sb.json /tmp/bf/bp-xr.json
+	[ "$rc" -eq 0 ] || echo "T18.3 failed with code $rc"
+	exit $rc
+'
+
 # T10: Clean uninstall restores dnscrypt-proxy.toml and removes guards
 pkg_remove luci-i18n-breakfree-ru luci-app-breakfree breakfree >/tmp/bf/uninstall.log 2>&1 || { cat /tmp/bf/uninstall.log; exit 1; }
 check "T10.1 dnscrypt-proxy.toml detached cleanly (no # breakfree markers)" sh -c '! grep -q "# breakfree" /etc/dnscrypt-proxy2/dnscrypt-proxy.toml'

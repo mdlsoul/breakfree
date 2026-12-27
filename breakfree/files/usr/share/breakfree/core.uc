@@ -3239,7 +3239,7 @@ function generate_probe_config(node, socks_port, dnscrypt_listen, caps, node_map
 	node_map ??= {};
 	let warnings = [];
 	let pref = (node.core && node.core != 'auto') ? node.core : (preferred_core || 'auto');
-	let req = node_required_core(node);
+	let req = node_required_core(node, caps);
 	let chosen = null;
 
 	if (node.protocol == 'naive' && node.json_mode != 'custom') {
@@ -3414,6 +3414,8 @@ function generate_batch_probe_config(chosen_core, nodes_list, socks_port, dnscry
 			return { error: 'no testable nodes in batch', skipped };
 		if (!seen_tags['direct'])
 			push(outbounds, { type: 'direct', tag: 'direct' });
+		// Unmatched probe traffic must never fall through to direct (would cause false positives).
+		push(rules, { action: 'reject' });
 
 		let cfg = {
 			log: { level: 'error' },
@@ -3488,6 +3490,13 @@ function generate_batch_probe_config(chosen_core, nodes_list, socks_port, dnscry
 		settings: { domainStrategy: 'AsIs' },
 		streamSettings: { sockopt: { mark: CORE_MARK } }
 	});
+	push(outbounds, {
+		tag: 'block',
+		protocol: 'blackhole',
+		settings: {}
+	});
+	// Unmatched probe traffic must never fall through to outbounds[0].
+	push(rules, { type: 'field', inboundTag: [ 'probe-in' ], outboundTag: 'block' });
 
 	return {
 		core: 'xray',
