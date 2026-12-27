@@ -389,6 +389,7 @@ function export_bundle() {
 
 		// 5. Network, nftables, sockets, memory, conntrack
 		write_file('nft-breakfree.txt', replace(run_sh('nft list table inet breakfree').out, /([0-9a-f]{2}:){5}[0-9a-f]{2}/gi, '[MAC]'));
+		write_file('nft-breakfree-stats.txt', run_sh('nft list table inet breakfree_stats').out);
 		write_file('nft-breakfree-zapret.txt', run_sh('nft list table inet breakfree_zapret').out);
 		write_file('nft-fw4-guard.txt', run_sh('for c in forward acl protected strict; do nft list chain inet breakfree_guard $c; done; echo "---"; nft list chain inet fw4 dstnat').out);
 		write_file('system-metrics.txt', run_sh('free -h; echo "---"; cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null; echo "---"; ss -uanpm 2>/dev/null | head -n 60').out);

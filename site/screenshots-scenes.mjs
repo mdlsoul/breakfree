@@ -76,7 +76,7 @@ export async function scenes({ T, lang, cutAfter, open, click, set, has, shot, s
 			let n = 0;
 			bf.callStatusLive = () => real().then((d) => {
 				n++;
-				Object.assign(d.live.counters, { ok: true, blocked_packets: 0, active_devices: 6, table: 'sample', tproxy_down_bytes: 3.4e9 + n * 21e6, tproxy_up_bytes: 2.6e8 + n * 1.4e6 });
+				Object.assign(d.live.counters, { ok: true, blocked_packets: 0, active_devices: 6, table: 'sample', tproxy_bytes: 3.66e9, tproxy_down_bytes: 3.4e9 + n * 21e6, tproxy_up_bytes: 2.6e8 + n * 1.4e6 });
 				d.live.proxy.connections = { total: 84, tcp: 65, udp: 19 };
 				d.live.proxy.uptime_sec = 191000;
 				d.live.memory = { rss_kb: 71000, available_kb: 246000, total_kb: 498000 };

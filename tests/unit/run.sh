@@ -46,6 +46,7 @@ for f in \
 	"$ROOT/tests/integration/packets.sh" \
 	"$ROOT/tests/integration/packets-guest.sh" \
 	"$ROOT/tests/ui/smoke.sh" \
+	"$ROOT/tests/unit/test_tproxy_stats.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/dnscrypt.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/zapret.sh" \
 	"$ROOT/breakfree/files/usr/share/breakfree/tproxy.sh" \
@@ -135,6 +136,12 @@ if node "$ROOT/tests/unit/test_balancer_ui.js"; then
 	ok "common.js balancer node list: short list, results, active node"
 else
 	fail "test_balancer_ui.js failed"
+fi
+
+if sh "$ROOT/tests/unit/test_tproxy_stats.sh"; then
+	ok "tproxy.sh resets the traffic totals only for a new core"
+else
+	fail "test_tproxy_stats.sh failed"
 fi
 
 # 5. ucode POSIX-ERE regex check (ucode does not support /m, (?:, \s, \d, \w)

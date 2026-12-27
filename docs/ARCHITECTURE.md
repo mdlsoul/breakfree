@@ -64,7 +64,17 @@ The bitmasks are disjoint by design so `breakfree` and `zapret2` never collide.
 
 ## Traffic Counters
 
-The numbers of the Overview page come from `inet breakfree`: packets from devices are counted in `prerouting`, answers of the core in `output`, where its sockets are recognized by `socket transparent 1`. The set `active_devices` holds the MAC addresses that sent traffic to the core in the last 5 minutes. It is updated in rules of its own, so a full set cannot affect traffic, and the support archive hides the addresses. A new table starts at zero.
+The traffic totals of the Overview page come from a table of their own, `inet breakfree_stats`, with the named counters `up_tcp`, `up_udp`, `down_tcp` and `down_udp`. It is loaded in the same transaction as `inet breakfree` and runs right after it (`mangle + 1`): packets from devices that carry the TProxy mark are counted in `prerouting`, answers of the core in `output`, where its sockets are recognized by `socket transparent 1`. Dropped packets are not counted.
+
+| Event | Traffic totals |
+|---|---|
+| `breakfree reload` without a core restart, `fw4 reload`, `firewall restart` | Kept: `flush table` removes only the rules, and declaring a named counter again keeps its value |
+| Core start or restart, also after a crash | Reset by `tproxy.sh started` before the new core starts, so they cover the same time as **Core uptime** |
+| `firewall stop`, `nft flush ruleset` | Lost with the table. Counting starts from zero when the rules are loaded again |
+
+If the reset fails, the table is removed and the page shows no totals until the rules are loaded again. The counters in `inet breakfree` and in the guard are for diagnostics and start again with each new table.
+
+The set `active_devices` in `inet breakfree` holds the MAC addresses that sent traffic to the core in the last 5 minutes. It is updated in rules of its own, so a full set cannot affect traffic, and the support archive hides the addresses.
 
 ## UDP Receive Buffers
 
@@ -100,9 +110,9 @@ Not covered, because the decision needs packet contents or data nftables does no
    - `/usr/share/nftables.d/ruleset-post/10-breakfree.nft` includes `/var/run/breakfree/fw4.d/*.nft`, so every firewall start loads the guard, TProxy and zapret2 tables in the same transaction. These files are copies of the tables in use, so a firewall reload during a core swap cannot load rules that the running core does not have yet. `firewall stop` still removes every table on the router, including these.
 5. Diff-Aware Proxy Core Swap:
    - Compare the SHA-256 of the staged `core.json` with the one the running core was started with (`core.running.sha256`), and its launch parameters.
-   - On a normal reload with unchanged hash and launch parameters, refresh `inet breakfree` via `nft -f` without restarting the running core. Device rule changes can still reset active connections.
+   - On a normal reload with unchanged hash and launch parameters, refresh `inet breakfree` via `nft -f` without restarting the running core. The traffic totals are kept. Device rule changes can still reset active connections.
    - If changed, swap `core.json` and re-register `procd` instances. The new `inet breakfree` replaces the old one after the old core has exited, so a core never gets traffic steered for other rules. Every table names the core config it was made for, and `tproxy.sh` refuses to load it while a core with another config runs. A core that is still there after 15 seconds is killed. If nftables refuses a table, no core runs until it is loaded, so the traffic it covers is dropped. In `strict` mode the gate can be closed without free space, and it opens only when the running core, the table in the kernel and the accepted config belong together. `inet breakfree` always drops captured traffic while no core listens, so no kind of restart lets it out. In `strict` mode the guard also drops all forwarded traffic until the new core listens.
-   - If the core crashes, in per-service mode `logwrap.sh` removes `inet breakfree` until the core listens again: unprotected traffic goes direct, protected traffic stays blocked by the guard. In `strict` mode it blocks all forwarded traffic, normally within a few milliseconds of the crash. A core that does not listen within 60 seconds is restarted.
+   - If the core crashes, in per-service mode `logwrap.sh` removes `inet breakfree` and `inet breakfree_stats` until the core listens again: unprotected traffic goes direct, protected traffic stays blocked by the guard. In `strict` mode it blocks all forwarded traffic, normally within a few milliseconds of the crash. A core that does not listen within 60 seconds is restarted.
 6. Sync `zapret2` independently without restarting the proxy core.
 
 ## Atomic Geodata & Scheduled Updates

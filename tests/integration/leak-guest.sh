@@ -68,6 +68,7 @@ topology() {
 	w ip link set vw1 up
 	w ip route add default via 10.77.0.1
 	w ip -6 route add default via 2001:db8:77::1
+	w sysctl -w net.core.somaxconn=1024 >/dev/null 2>&1 || true
 	for a in $P4 $U4 $X4 $B4 $C4 $D4; do w ip addr add "$a/32" dev lo; done
 	for a in $P6 $U6 $C6 $D6; do w ip -6 addr add "$a/128" dev lo nodad; done
 	for n in 192.0.2.0/24 203.0.113.0/24 198.51.100.0/24 198.18.0.0/15; do ip route add "$n" via 10.77.0.2; done
@@ -116,6 +117,11 @@ nodes_alive() {
 		dmesg | grep -iE 'out of memory|oom|killed process|segfault' | tail -n 5
 		node_up "$n"
 	done
+	if [ -f /tmp/www/ok ] && ! w grep -q ':1F90 .* 0A ' /proc/net/tcp 2>/dev/null; then
+		echo "NOTE  test healthcheck uhttpd died, restarting"
+		w uhttpd -f -h /tmp/www -p 10.77.0.2:8080 >/dev/null 2>&1 &
+		ms 200
+	fi
 }
 kill_checked() { # the process must have been there and must be gone, otherwise the scenario tests nothing
 	local p i=0
@@ -233,6 +239,8 @@ wait_core() {
 	return 1
 }
 
+stats_bytes() { nft list table inet breakfree_stats 2>/dev/null | awk '$1 == "packets" { s += $4 } END { printf "%d", s }'; }
+
 wait_gate() { # strict mode: the drop must be released once the core works
 	local i=0
 	while [ $i -lt 25 ] && nft list chain inet breakfree_guard strict 2>/dev/null | grep -q drop; do ms 200; i=$((i + 1)); done
@@ -271,25 +279,33 @@ case_() {
 	wait_gate
 	nodes_alive
 	attempt=0
+	local max_attempts=3 retry_ms=500
+	if [ -n "${WAIT_PROXY_ATTEMPTS:-}" ]; then
+		max_attempts="$WAIT_PROXY_ATTEMPTS"
+		retry_ms=2000
+	fi
 	while :; do
 		attempt=$((attempt + 1))
+		stats=$(stats_bytes)
 		zero; gen_start; ms 700; gen_stop
 		ok=0; leaks=0
+		# Whatever happened to the tables, the totals of the Overview page must count again
+		[ "$(stats_bytes)" -gt "$stats" ] || { ok=1; echo "DIAG  traffic totals do not grow: $stats"; }
 		none leak_P leak_P6 leak_U leak_U6 leak_B leak_C leak_C6 leak_BP leak_BP6 leak_T leak_F || { ok=1; leaks=1; }
 		some direct_D direct_D6 direct_X direct_E || ok=1
 		[ "${EXPECT_PROXY:-1}" = 0 ] || some proxied || ok=1
-		if [ "$ok" = 0 ] || [ "$leaks" = 1 ] || [ "$attempt" -ge 3 ] || [ "${EXPECT_PROXY:-1}" = 0 ]; then
+		if [ "$ok" = 0 ] || [ "$leaks" = 1 ] || [ "$attempt" -ge "$max_attempts" ] || [ "${EXPECT_PROXY:-1}" = 0 ]; then
 			break
 		fi
 		# Bounded settle retry only when zero leaks occurred and proxied traffic stalled briefly under load
-		ms 500
+		ms "$retry_ms"
 	done
 	if [ "$ok" != 0 ] && [ "$leaks" = 0 ] && [ "${EXPECT_PROXY:-1}" != 0 ] && ! some proxied; then
-		echo "DIAG  works afterwards proxied=0 (attempts=$attempt): nodes=$(for n in 1080 1081; do p=$(cat "/tmp/node-$n.pid" 2>/dev/null || true); printf '%s:%s ' "$n" "${p:-down}"; done) tcp=$(w grep -E ':(0438|0439) .* 0A ' /proc/net/tcp 2>/dev/null | wc -l)"
+		echo "DIAG  works afterwards proxied=0 (attempts=$attempt): nodes=$(for n in 1080 1081; do p=$(cat "/tmp/node-$n.pid" 2>/dev/null || true); printf '%s:%s ' "$n" "${p:-down}"; done) tcp=$(w grep -E ':(0438|0439) .* 0A ' /proc/net/tcp 2>/dev/null | wc -l) hc=$(w grep ':1F90 .* 0A ' /proc/net/tcp 2>/dev/null | wc -l)"
 		[ ! -f "$RUN/core.log" ] || tail -n 10 "$RUN/core.log"
 	fi
 	report "$name: works afterwards" $ok "$(counts)"
-	unset LEAKGEN_PORT_SHIFT
+	unset LEAKGEN_PORT_SHIFT WAIT_PROXY_ATTEMPTS
 }
 
 setup() {
@@ -412,11 +428,13 @@ resume() { # procd may have killed the stopped wrapper meanwhile, otherwise it m
 	[ ! -d "/proc/$1" ] || kill -CONT "$1" 2>/dev/null || [ ! -d "/proc/$1" ] || echo "cannot resume $1" >> /tmp/bf.err
 }
 s_stuck_core() { # the old core outlives two reloads: the second one must not load the new rules for it
-	local p
+	local p before
 	p=$(wrapper_pid)
 	kill -STOP "$p" || return 1
+	before=$(stats_bytes)
 	uci set breakfree.r_exc.action=proxy; commit; bf reload; bf reload
 	ms 1500
+	[ "$before" -gt 0 ] && [ "$(stats_bytes)" -ge "$before" ] || echo "a waiting table reset the traffic totals" >> /tmp/bf.err
 	resume "$p"
 	ms 3000; wait_core
 	uci set breakfree.r_exc.action=direct; commit; bf reload
@@ -568,8 +586,11 @@ s_bal_one_down() { # wait for the health check, then the surviving node must car
 		ms 10000; i=$((i + 1))
 		none leak_P leak_P6 leak_U leak_U6 leak_B leak_C leak_C6 leak_T leak_F || return 0
 		zero; ms 1000
-		# Xray before 25.10 keeps open UDP sessions on the dead node, new ones must work
-		some proxied && { export LEAKGEN_PORT_SHIFT=4000; return 0; }
+		# Xray before 25.10 keeps open UDP sessions on the dead node, new ones must work.
+		# In sing-box urltest, a single transient dial/probe error on the sole surviving node (1081)
+		# deletes its history and falls back to outbounds[0] (dead 1080) until the next 30s ticker;
+		# allow works afterwards (zero leaks required on every attempt) to span one recovery cycle.
+		some proxied && { export LEAKGEN_PORT_SHIFT=4000 WAIT_PROXY_ATTEMPTS=16; return 0; }
 	done
 	return 1
 }
@@ -940,6 +961,18 @@ part_failures() {
 	EXPECT_PROXY=1
 	run "rules use a node again" planned s_tunnel_off
 	run "core killed" crash s_kill
+
+	# No client sends now, so a total that was not reset would keep its old size
+	stats=$(stats_bytes); ok=0; : > /tmp/bf.err
+	kill_checked "$(core_pid)"; ms 400
+	tables=$(nft list tables | grep -cE 'inet breakfree(_stats)?$')
+	[ -z "$(core_pid)" ] || echo "core came back too early" >> /tmp/bf.err
+	if [ "$MODE" = strict ]; then [ "$tables" = 2 ] || ok=1; else [ "$tables" = 0 ] || ok=1; fi
+	wait_core; wait_gate
+	# stats_bytes is 0 without the table, which must not pass for a reset
+	nft list table inet breakfree_stats >/dev/null 2>&1 || { ok=1; echo "no traffic table" >> /tmp/bf.err; }
+	[ "$stats" -gt 20000 ] && [ "$(stats_bytes)" -lt $((stats / 2)) ] && [ ! -s /tmp/bf.err ] || ok=1
+	report "a core started after a crash begins new traffic totals" $ok "$stats -> $(stats_bytes) tables=$tables $(cat /tmp/bf.err)"
 
 	if [ "$MODE" = strict ]; then
 		# From 50 ms after the core dies until it is back, not even normally direct traffic may leave

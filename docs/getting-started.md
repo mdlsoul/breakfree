@@ -88,4 +88,4 @@ Reopen the site on home Wi-Fi. [More options](choose.md#more-options)
 - **Memory** is used by breakfree itself. Below it is the memory the router still has available.
 - **Destinations in use** lists the rules of each server in the order they are checked.
 
-Counters start again when the rules are reloaded. Zapret2 packets are under **Diagnostics > Firewall counters**.
+Captured traffic starts from zero when the proxy core restarts or all firewall rules are cleared. Zapret2 packets are under **Diagnostics > Firewall counters**.

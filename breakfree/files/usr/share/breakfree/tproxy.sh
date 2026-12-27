@@ -9,6 +9,7 @@
 # fw4.d/20-tproxy.nft is a copy of the table in use: fw4 includes it, so a firewall reload in the
 # middle of a core swap cannot load rules that the running core does not have.
 # The fw4 lock keeps a reload that has already read the old copy from committing it after ours.
+# The same file holds inet breakfree_stats, the traffic totals. Loading it again keeps them, `started` resets them.
 #
 # shellcheck shell=sh
 # shellcheck disable=SC3043
@@ -67,6 +68,21 @@ install_table() {
 	rm -f "$RUN/core-down" "$PENDING" "$RUN/table-refused"
 }
 
+# A new core starts new totals. If they cannot be reset, the table goes: no numbers are better than those of
+# the last core. It is only for show, so this never keeps the core from starting.
+reset_stats() {
+	nft list table inet breakfree_stats >/dev/null 2>&1 || return 0
+	nft reset counters table inet breakfree_stats >/dev/null 2>&1 && return 0
+	logger -t breakfree -p daemon.err "cannot reset the traffic counters; they are off until the rules are loaded again"
+	nft delete table inet breakfree_stats 2>/dev/null || true
+}
+
+delete_tables() {
+	nft delete table inet breakfree 2>/dev/null
+	nft delete table inet breakfree_stats 2>/dev/null
+	return 0
+}
+
 case "${1:-}" in
 	started)
 		# Exit 1: the core must not start, because the table for its config is not in the kernel
@@ -75,6 +91,7 @@ case "${1:-}" in
 			[ "$(table_core "$RUN/tproxy.nft")" = "$cfg" ] || exit 1
 			install_table || { : > "$RUN/table-refused"; exit 1; }
 		fi
+		reset_stats
 		printf '%s\n' "$cfg" > "$RUNNING"
 		;;
 	load)
@@ -92,7 +109,7 @@ case "${1:-}" in
 	unload|crashed)
 		rm -f "$RUN/core-down" "$PENDING" "$ACTIVE"
 		[ "$1" = unload ] || : > "$RUN/core-down"
-		nft delete table inet breakfree 2>/dev/null || true
+		delete_tables
 		;;
 	close-gate)
 		# Needs no space: the link makes fw4 load the drop rule again after the guard table. The next guard
@@ -106,12 +123,12 @@ case "${1:-}" in
 	uninstall)
 		# Whatever state the service is in, nothing may keep steering traffic to a core that is gone
 		rm -f "$RUN/core-down" "$PENDING" "$ACTIVE"
-		nft delete table inet breakfree 2>/dev/null
+		delete_tables
 		for fam in -4 -6; do
 			while ip $fam rule del fwmark 0x1 lookup 100 2>/dev/null; do :; done
 			ip $fam route flush table 100 2>/dev/null
 		done
-		! nft list table inet breakfree >/dev/null 2>&1
+		! nft list table inet breakfree >/dev/null 2>&1 && ! nft list table inet breakfree_stats >/dev/null 2>&1
 		;;
 	*) echo "usage: $0 load|started|unload|crashed|close-gate|uninstall|flush|flush-offloaded" >&2; exit 2 ;;
 esac

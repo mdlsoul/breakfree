@@ -419,6 +419,37 @@ function udp_steering_chains(steer, ports, families, drop_rule, cap) {
 	return { sets, chains };
 }
 
+// Traffic totals of the Overview page, in a table of their own next to inet breakfree. `flush table` removes
+// only the rules, and declaring an existing named counter keeps its value, so the totals survive every
+// reload of these rules and of the firewall. tproxy.sh resets them when a core starts.
+// One step after mangle: packets that inet breakfree has dropped do not get here. The mark is compared as a
+// whole, because 0xff of the core has the same lowest bit.
+// `flush table` also keeps the base chains, and nftables refuses to declare one again with another type, hook
+// or priority. To change those, rename the table or delete the old one before this is loaded.
+function stats_table(ifset) {
+	return [
+		'table inet breakfree_stats',
+		'flush table inet breakfree_stats',
+		'table inet breakfree_stats {',
+		'  counter up_tcp { }',
+		'  counter up_udp { }',
+		'  counter down_tcp { }',
+		'  counter down_udp { }',
+		'  chain prerouting {',
+		'    type filter hook prerouting priority mangle + 1; policy accept;',
+		`    iifname ${ifset} meta mark ${TPROXY_MARK} meta l4proto tcp counter name up_tcp`,
+		`    iifname ${ifset} meta mark ${TPROXY_MARK} meta l4proto udp counter name up_udp`,
+		'  }',
+		// Answers of the core to the devices. Its sockets are transparent, others are not
+		'  chain output {',
+		'    type filter hook output priority mangle + 1; policy accept;',
+		`    oifname ${ifset} meta l4proto tcp socket transparent 1 counter name down_tcp`,
+		`    oifname ${ifset} meta l4proto udp socket transparent 1 counter name down_udp`,
+		'  }',
+		'}'
+	];
+}
+
 // Render atomic inet breakfree table (TProxy + DNS hijack at dstnat - 1 + ordered Device ACLs).
 // Captured traffic is dropped whenever no core listens, so no kind of core restart can leak it. In
 // per-service mode logwrap.sh deletes the whole table when the core has crashed, which lets
@@ -602,9 +633,6 @@ function render_tproxy_table(cfg, lan_ifaces, node_ips_v4, node_ips_v6, fail_clo
 		'    type filter hook output priority mangle; policy accept;',
 		`    oifname ${ifset} meta l4proto udp ct mark and ${CAPTURED_CT} == 0 fib saddr type != local ${CAPTURED_SET}`,
 		`    oifname "lo" meta l4proto udp fib saddr type != local counter drop comment "breakfree: answer for a flow with an old nat entry"`,
-		// Answers of the core to the devices. Its sockets are transparent, others are not
-		`    oifname ${ifset} meta l4proto tcp socket transparent 1 counter comment "breakfree: tproxy reply tcp"`,
-		`    oifname ${ifset} meta l4proto udp socket transparent 1 counter comment "breakfree: tproxy reply udp"`,
 		'  }',
 		'',
 		'  chain prerouting {',
@@ -649,7 +677,8 @@ function render_tproxy_table(cfg, lan_ifaces, node_ips_v4, node_ips_v6, fail_clo
 		ipv6 ? `    meta nfproto ipv6 meta l4proto tcp ${tcp_match ? tcp_match + ' ' : ''}counter ${tp_act('v6', 'tcp')} comment "breakfree: tproxy real v6 tcp"` : '',
 		(ipv6 && udp) ? `    meta nfproto ipv6 meta l4proto udp ${udp_match ? udp_match + ' ' : ''}counter ${tp_act('v6', 'udp')} comment "breakfree: tproxy real v6 udp"` : '',
 		'  }',
-		'}'
+		'}',
+		...stats_table(ifset)
 	];
 
 	return join('\n', filter(lines, (l) => l != '')) + '\n';
