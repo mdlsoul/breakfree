@@ -2,6 +2,17 @@
 
 Notable changes to `breakfree`. Each `## vX.Y.Z` section is published directly as the GitHub Release notes when tagging `vX.Y.Z`.
 
+## v1.1.2
+
+Persistent captured traffic totals, optional subscription availability filtering, improved balancer member display, and dependency updates.
+
+- Kept captured traffic totals across rule, firewall, and config reloads via dedicated nftables named counters (`inet breakfree_stats`), resetting totals when the proxy core restarts (or all firewall rules are cleared) so traffic totals match core uptime
+- Added optional per-subscription node availability filtering (`URLTest`, `TCP`, or `ICMP`) during preview, creation, and scheduled or manual updates to hide unreachable nodes automatically while keeping local DNS errors inconclusive, honoring kill-switch DNS exemptions, and protecting active dynamic balancers from becoming empty
+- Displayed balancer members as a compact vertical list with expand/collapse on **Nodes > Balancers** matching **Overview**, and highlighted the active node after running **Test** on both views
+- Updated Go dependencies (`golang.org/x/crypto`, `golang.org/x/net`, `golang.org/x/sys`) in `breakfree-awg` to patched versions
+
+[Update guide](https://mdlsoul.github.io/breakfree/docs/update.html) | [Обновление](https://mdlsoul.github.io/breakfree/ru/docs/update.html)
+
 ## v1.1.1
 
 Compact LuCI counters, readable mobile route diagrams, and improved AI agent setup and migration experience.
