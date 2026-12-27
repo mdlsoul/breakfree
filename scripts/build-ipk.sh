@@ -85,16 +85,16 @@ extract_mk_define() {
 }
 
 extract_mk_depends() {
-	local mk="$1" var="$2" raw deps tok
+	local mk="$1" var="$2" raw deps tok pkg
 	raw=$(sed -n "s/^[[:space:]]*${var}:=//p" "$mk" | head -n 1)
 	[ -n "$raw" ] || die "cannot parse ${var} from ${mk}"
 	deps="libc"
 	for tok in $raw; do
-		case "$tok" in
-			*:*|@*) die "unsupported dependency expression in ${mk}: ${tok}" ;;
-			+*) deps="${deps}, ${tok#+}" ;;
-			*) deps="${deps}, ${tok}" ;;
+		pkg="${tok#+}"
+		case "$pkg" in
+			''|*[!A-Za-z0-9._+-]*) die "unsupported dependency expression in ${mk}: ${tok}" ;;
 		esac
+		deps="${deps}, ${pkg}"
 	done
 	printf '%s\n' "$deps"
 }

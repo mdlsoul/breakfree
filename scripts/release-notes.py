@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
-HEADING_RE = re.compile(r"^##[ \t]+(.+?)[ \t]*$")
+HEADING_RE = re.compile(r"^##(?:[ \t]+(.*?))?[ \t]*$")
 FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -26,6 +26,7 @@ def parse_changelog(text: str) -> tuple[dict[str, str], list[str]]:
     current_lines: list[str] = []
     fence_char: str | None = None
     fence_len = 0
+    fence_start_line = 0
 
     def flush() -> None:
         if current_key is None:
@@ -40,9 +41,11 @@ def parse_changelog(text: str) -> tuple[dict[str, str], list[str]]:
             if fence_char is None:
                 fence_char = marker[0]
                 fence_len = len(marker)
+                fence_start_line = lineno
             elif marker[0] == fence_char and len(marker) >= fence_len and line.strip() == marker:
                 fence_char = None
                 fence_len = 0
+                fence_start_line = 0
             if current_key is not None:
                 current_lines.append(line)
             continue
@@ -52,7 +55,11 @@ def parse_changelog(text: str) -> tuple[dict[str, str], list[str]]:
             if heading:
                 flush()
                 current_lines = []
-                raw = heading.group(1)
+                raw = (heading.group(1) or "").strip()
+                if not raw:
+                    errors.append(f"line {lineno}: empty release heading '##' (expected '## vX.Y.Z')")
+                    current_key = None
+                    continue
                 token = raw.split()[0]
                 if token.lower() == "unreleased":
                     current_key = None
@@ -72,6 +79,9 @@ def parse_changelog(text: str) -> tuple[dict[str, str], list[str]]:
 
         if current_key is not None:
             current_lines.append(line)
+
+    if fence_char is not None:
+        errors.append(f"line {fence_start_line}: unclosed code fence")
 
     flush()
 
