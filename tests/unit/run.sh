@@ -131,6 +131,12 @@ if [ -f "$ROOT/tests/unit/test_sub_ui.js" ]; then
 	fi
 fi
 
+if node "$ROOT/tests/unit/test_balancer_ui.js"; then
+	ok "common.js balancer node list: short list, results, active node"
+else
+	fail "test_balancer_ui.js failed"
+fi
+
 # 5. ucode POSIX-ERE regex check (ucode does not support /m, (?:, \s, \d, \w)
 if grep -rnE '\(\?:|\\s|\\d|\\w|/[a-z]*m[a-z]*\)' \
 	"$ROOT/breakfree/files/usr/share/breakfree" "$ROOT/luci-app-breakfree/root/usr/share/rpcd/ucode" 2>/dev/null; then

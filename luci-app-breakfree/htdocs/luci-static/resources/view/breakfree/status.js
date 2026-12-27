@@ -650,18 +650,7 @@ return view.extend({
 			return chips.length ? E('div', { 'class': 'bf-item-sub bf-metrics' }, chips) : null;
 		};
 
-		const renderMoreButton = (key, hidden) => {
-			const expanded = Boolean(openCells[key]);
-			return E('button', {
-				'type': 'button',
-				'class': 'bf-cell-link bf-bal-more',
-				'aria-expanded': expanded ? 'true' : 'false',
-				'click': () => { openCells[key] = !expanded; renderNodesInUse(); }
-			}, [
-				E('span', { 'class': 'bf-bal-arrow', 'aria-hidden': 'true' }, [ bf.text(expanded ? '▾' : '▸') ]),
-				bf.text(expanded ? _('Show less') : _('%d more').format(hidden))
-			]);
-		};
+		const toggleCell = (key) => () => { openCells[key] = !openCells[key]; renderNodesInUse(); };
 
 		const renderRulesCell = (dest, u) => {
 			const names = u.ruleNames;
@@ -671,7 +660,7 @@ return view.extend({
 				names.length
 					? E('div', { 'class': 'bf-rule-names' }, [
 						...shown.map((name) => E('div', {}, [ bf.text(name) ])),
-						names.length > 3 ? renderMoreButton(key, names.length - 3) : null
+						names.length > 3 ? bf.renderMoreButton(Boolean(openCells[key]), names.length - 3, toggleCell(key)) : null
 					].filter(Boolean))
 					: E('span', { 'class': 'bf-meta' }, [ bf.text('—') ])
 			]);
@@ -714,45 +703,6 @@ return view.extend({
 				const u = usedMap['bal:' + b.id];
 				const stLabel = _(bf.BALANCER_STRATEGY_LABELS[b.strategy || 'lowest_latency'] || 'Lowest latency');
 				const bc = balCache[b.id];
-				const mList = b.members || [];
-				const expanded = Boolean(openCells['bal:' + b.id]);
-				const shownMembers = expanded ? mList : mList.slice(0, 3);
-				const memberResMap = {};
-				if (bc?.res?.members) {
-					for (const mr of bc.res.members)
-						memberResMap[mr.target || mr.id] = mr;
-				}
-
-				const memberItems = shownMembers.map((m) => {
-					const mLabel = bf.formatDestinationLabel(m, uci, ifaces);
-					const mr = memberResMap[m];
-					let mBadge = null;
-					if (mr) {
-						if (mr.ok) {
-							const ms = mr.rtt_ms;
-							const msCls = (ms == null || ms < 150) ? 'bf-ms-ok' : (ms < 350 ? 'bf-ms-warn' : 'bf-ms-bad');
-							mBadge = E('span', { 'class': msCls, 'style': 'font-variant-numeric:tabular-nums;white-space:nowrap;' }, [
-								bf.text(ms != null ? _('%d ms').format(ms) : _('Healthy'))
-							]);
-						}
-						else {
-							mBadge = E('span', { 'class': 'bf-ms-bad' }, [ bf.text(mr.error || _('Failed')) ]);
-						}
-					}
-					return E('div', { 'class': 'bf-bal-member' }, [
-						E('span', { 'class': 'bf-bal-member-name' }, [ bf.text(mLabel) ]),
-						mBadge ? bf.text(' ') : null,
-						mBadge
-					].filter(Boolean));
-				});
-
-				if (!mList.length) {
-					memberItems.push(E('div', { 'class': 'bf-bal-member' }, [
-						bf.dot(_('No matching nodes, traffic blocked'), 'bad')
-					]));
-				}
-				if (mList.length > 3)
-					memberItems.push(renderMoreButton('bal:' + b.id, mList.length - 3));
 
 				let latCell;
 				if (bc?.loading) {
@@ -790,9 +740,13 @@ return view.extend({
 					E('td', { 'class': 'bf-col-node', 'data-label': _('Node') }, [
 						E('div', { 'class': 'bf-item-title' }, [ bf.text(b.name || b.id) ]),
 						renderUsageMetrics(u),
-						memberItems.length
-							? E('div', { 'class': 'bf-bal-members' }, memberItems)
-							: E('div', { 'class': 'bf-item-sub' }, [ bf.text(_('No members')) ])
+						bf.renderBalancerMembers(b.members || [], {
+							label: (m) => bf.formatDestinationLabel(m, uci, ifaces),
+							res: bc?.res,
+							strategy: b.strategy,
+							expanded: Boolean(openCells['bal:' + b.id]),
+							onToggle: toggleCell('bal:' + b.id)
+						})
 					].filter(Boolean)),
 					renderRulesCell('bal:' + b.id, u),
 					E('td', { 'class': 'bf-col-lat', 'data-label': _('Latency') }, [ latCell ]),

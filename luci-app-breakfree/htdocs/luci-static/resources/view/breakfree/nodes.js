@@ -121,6 +121,7 @@ return view.extend({
 		const latencyCache = {}; // { [sid]: { [method]: { loading, res, ts } } }
 		const latencyDom = {};
 		const balCache = {};
+		const openBals = {};
 		const selectedIds = new Set();
 		let testMethod = loadTestMethod(); // 'urltest' | 'tcp' | 'icmp'
 		let sortMode = 'default'; // 'default' | 'latency'
@@ -2195,6 +2196,7 @@ return view.extend({
 								setOrUnset('sub_security', chosenSubs.length ? subSecChips.values() : []);
 								const capVal = Math.max(1, Math.min(64, parseInt(subMaxInp.value, 10) || 30));
 								setOrUnset('sub_max', chosenSubs.length ? String(capVal) : '');
+								delete balCache[id]; // Results of the old settings
 								ui.hideModal();
 								if (isNew) activeTab = 'balancers';
 								commitAndApply(isNew ? _('Adding balancer...') : _('Saving balancer...'));
@@ -3063,37 +3065,13 @@ return view.extend({
 				const stLabel = _(bf.BALANCER_STRATEGY_LABELS[b.strategy || 'lowest_latency'] || 'Lowest latency');
 				const bc = balCache[bid];
 
-				let midNode;
-				if (bc?.loading) {
+				let midNode = null;
+				if (bc?.loading)
 					midNode = E('span', { 'class': 'bf-meta' }, [ bf.text(_('Testing %d members...').format(members.length)) ]);
-				}
-				else if (bc?.res) {
-					const r = bc.res;
-					if (r.healthy > 0) {
-						const top = r.active_member ? (r.active_member.node || r.active_member.name || '') : '';
-						const rtt = r.active_member?.rtt_ms != null ? (' (' + _('%d ms').format(r.active_member.rtt_ms) + ')') : '';
-						midNode = E('div', {}, [
-							bf.dot(b.strategy === 'load_balance'
-								? _('%d of %d healthy').format(r.healthy, r.total)
-								: (top ? (top + rtt) : _('%d of %d healthy').format(r.healthy, r.total)), 'ok'),
-							b.strategy !== 'load_balance'
-								? E('div', { 'class': 'bf-item-sub' }, [ bf.text(_('%d of %d healthy').format(r.healthy, r.total)) ])
-								: null
-						].filter(Boolean));
-					}
-					else {
-						midNode = bf.dot(_('Traffic blocked. No healthy nodes.'), 'bad');
-					}
-				}
-				else if (!members.length) {
-					midNode = bf.dot(_('No matching nodes, traffic blocked'), 'bad');
-				}
-				else {
-					const names = members.slice(0, 3).map((m) => bf.formatDestinationLabel(m, uci, stData?.live?.interfaces || [])).join(', ');
-					midNode = E('div', { 'class': 'bf-meta' }, [
-						bf.text(members.length > 3 ? (names + ` +${members.length - 3}`) : names)
-					]);
-				}
+				else if (bc?.res)
+					midNode = bc.res.healthy > 0
+						? bf.dot(_('%d of %d healthy').format(bc.res.healthy, bc.res.total), 'ok')
+						: bf.dot(_('Traffic blocked. No healthy nodes.'), 'bad');
 
 				const dynSubNames = dyn && Array.isArray(dyn.subs) && dyn.subs.length
 					? dyn.subs.map((sid) => uci.get('breakfree', sid, 'name') || sid).join(', ')
@@ -3136,18 +3114,25 @@ return view.extend({
 				]);
 				menu.addEventListener('toggle', () => { if (menu.open) closeMenus(menu); });
 
-				const wrap = E('div', { 'class': 'bf-item-wrap' }, [
-					E('div', { 'class': 'bf-item bf-item-no-check' + (enabled ? '' : ' bf-item-disabled') }, [
+				return E('div', { 'class': 'bf-item-wrap' }, [
+					E('div', { 'class': 'bf-item bf-item-no-check bf-item-top' + (enabled ? '' : ' bf-item-disabled') }, [
 						E('div', { 'class': 'bf-item-main' }, [
 							E('div', {}, [
 								E('div', { 'class': 'bf-item-title' }, [ bf.text(b.name || bid) ]),
 								E('div', { 'class': 'bf-item-sub' }, [
 									bf.text(_('%s (%s)').format(stLabel, members.length === 1 ? _('1 node') : _('%d nodes').format(members.length)))
 								]),
-								subLine ? E('div', { 'class': 'bf-item-sub' }, [ bf.text(subLine) ]) : null
+								subLine ? E('div', { 'class': 'bf-item-sub' }, [ bf.text(subLine) ]) : null,
+								bf.renderBalancerMembers(members, {
+									label: (m) => bf.formatDestinationLabel(m, uci, stData?.live?.interfaces || []),
+									res: bc?.res,
+									strategy: b.strategy,
+									expanded: Boolean(openBals[bid]),
+									onToggle: () => { openBals[bid] = !openBals[bid]; renderBody(); }
+								})
 							].filter(Boolean))
 						]),
-						E('div', { 'class': 'bf-item-mid' }, [ midNode ]),
+						E('div', { 'class': 'bf-item-mid' }, midNode ? [ midNode ] : []),
 						E('div', { 'class': 'bf-item-actions' }, [
 							E('button', { 'type': 'button', 'class': 'btn bf-btn-sm', 'disabled': bc?.loading ? 'disabled' : null, 'click': runTest }, [ bf.text(_('Test')) ]),
 							E('button', { 'type': 'button', 'class': 'btn bf-btn-sm', 'click': () => openBalancerModal(bid) }, [ bf.text(_('Edit')) ]),
@@ -3155,18 +3140,6 @@ return view.extend({
 						])
 					])
 				]);
-
-				if (bc?.res?.members?.length) {
-					wrap.appendChild(E('div', { 'class': 'bf-region-panel' }, [
-						bf.kv(bc.res.members.map((mr) => [
-							mr.node || mr.name || mr.target,
-							mr.ok
-								? bf.dot(mr.rtt_ms != null ? `${mr.rtt_ms} ms` : _('Healthy'), 'ok')
-								: bf.dot(mr.error || _('Failed'), 'bad')
-						]))
-					]));
-				}
-				return wrap;
 			});
 
 			dom.content(bodySlot, [ E('div', { 'class': 'bf-list' }, rows) ]);
