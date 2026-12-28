@@ -3,7 +3,7 @@ name: breakfree
 description: Safely install, configure, verify, or migrate an OpenWrt router (23.05, 24.10, 25.12+) to breakfree over SSH. Use when setting up breakfree transparent proxy, Zapret2, secure DNS, leak protection, or migrating from Podkop, Forkop, Passwall2, OpenClash, Nikki, PBR, standalone Zapret/Zapret2, youtubeUnblock, AdGuard Home, SmartDNS, dnsproxy, https-dns-proxy, Unbound, or existing dnscrypt-proxy2.
 license: MIT
 metadata:
-  target_breakfree_version: "1.1.1"
+  target_breakfree_version: "1.1.2"
   openwrt: "23.05, 24.10, 25.12+"
 ---
 
@@ -57,7 +57,7 @@ Check these gates before proposing a plan:
 - **Free `/overlay`:** >= 31 MB for `xray`, >= 47 MB for `sing-box`, >= 61 MB for `both`. Stop if `/overlay` is below these thresholds unless freeing old packages first.
 - **Flow offloading:** if `flow_offloading='1'` or `flow_offloading_hw='1'`, note it in your plan — offloaded flows bypass TProxy and Zapret2. Disable only **after** backup and user approval (Step 2).
 - **Existing proxy, DPI, or DNS services:** if any appear above, read [references/migration.md](references/migration.md) before proposing changes.
-- **Version check (after install):** compare installed `breakfree` version (`apk info breakfree` / `opkg list-installed breakfree`) with `metadata.target_breakfree_version` (`1.1.1`).
+- **Version check (after install):** compare installed `breakfree` version (`apk info breakfree` / `opkg list-installed breakfree`) with `metadata.target_breakfree_version` (`1.1.2`).
 
 ## Step 2: Install or Migrate
 

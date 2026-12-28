@@ -1,6 +1,6 @@
 # breakfree Migration Reference (OpenWrt)
 
-Verified migration recipes for replacing existing OpenWrt proxy, DPI bypass, and DNS services with `breakfree` (v1.1.1). Always follow the pre-seed + detached `start-stop-daemon` cutover flow in [../SKILL.md](../SKILL.md) so you do not cut your own SSH/API connection mid-switch.
+Verified migration recipes for replacing existing OpenWrt proxy, DPI bypass, and DNS services with `breakfree` (v1.1.2). Always follow the pre-seed + detached `start-stop-daemon` cutover flow in [../SKILL.md](../SKILL.md) so you do not cut your own SSH/API connection mid-switch.
 
 ## Support & Verification Matrix
 

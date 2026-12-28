@@ -127,6 +127,9 @@ return view.extend({
 			delete balCache[bid];
 			balRuns[bid] = (balRuns[bid] || 0) + 1;
 		};
+		const resetAllBalTests = () => {
+			Object.keys(balCache).forEach(resetBalTest);
+		};
 		const selectedIds = new Set();
 		let testMethod = loadTestMethod(); // 'urltest' | 'tcp' | 'icmp'
 		let sortMode = 'default'; // 'default' | 'latency'
@@ -243,7 +246,7 @@ return view.extend({
 			feedbackEl,
 			onApplied: (st) => {
 				if (st) stData = st;
-				Object.keys(balCache).forEach(resetBalTest);
+				resetAllBalTests();
 				renderAll();
 			},
 			onReverted: () => {
@@ -269,6 +272,7 @@ return view.extend({
 			return bf.commitUci(uci, { mutate: mutateFn, reload: true, fetchStatus: true })
 				.then((st) => {
 					if (st) stData = st;
+					resetAllBalTests();
 					const res = bf.describeApplyResult(st);
 					feedbackEl.textContent = res.message;
 					if (res.ok)
@@ -365,6 +369,7 @@ return view.extend({
 			}).then(() => Promise.all([ uci.load('breakfree'), bf.callStatus() ]).then(([ , fresh ]) => {
 				updatingSubs.delete(sid);
 				if (fresh) stData = fresh;
+				resetAllBalTests();
 				renderAll();
 			}).catch(() => {})).finally(() => {
 				updatingSubs.delete(sid);
@@ -2276,7 +2281,7 @@ return view.extend({
 					dynMatchHint.textContent = '';
 					return;
 				}
-				const pool = getAllNodes().filter((n) => n.enabled !== '0' && chosen.includes(n.subscription));
+				const pool = getAllNodes().filter((n) => n.enabled !== '0' && !n.liveness_protected && chosen.includes(n.subscription));
 				const protos = new Set(subProtoChips.values());
 				const trans = new Set(subTransChips.values());
 				const secs = new Set(subSecChips.values());
@@ -2784,6 +2789,7 @@ return view.extend({
 						.then(() => bf.callStatus())
 						.then((fresh) => {
 							if (fresh) stData = fresh;
+							resetAllBalTests();
 							const res = bf.describeApplyResult(fresh);
 							feedbackEl.textContent = res.message;
 							if (res.ok)
