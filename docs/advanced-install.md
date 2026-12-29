@@ -40,7 +40,7 @@ The installer detects the package architecture. If yours is missing from the com
 | `--dir` | Uses local breakfree packages |
 | `--force` | Skips safety checks, including space and conflicts |
 
-The Russian preset excludes Russian networks from Zapret2. Under **Routing > Profile**, Global Proxy gets a `RU Direct` rule and Selective gets four disabled site rules. Before enabling them, open **Nodes**, click the star beside your preferred server and click **Apply**.
+The Russian preset excludes Russian networks from Zapret2. Under **Routing > Profile**, Global Proxy gets a `RU Direct` rule and Selective gets seven disabled starter rules (AI, YouTube, Discord, Telegram, WhatsApp, Social, and Media). Before enabling them, open **Nodes**, click the star beside your preferred server and click **Apply**.
 
 To erase settings, backups and keys in `/etc/breakfree/`, append `--purge` to the [uninstall command](update.md#uninstalling). If DNS restoration fails, fix DNS before retrying.
 

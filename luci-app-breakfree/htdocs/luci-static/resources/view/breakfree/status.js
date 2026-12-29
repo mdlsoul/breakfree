@@ -195,9 +195,6 @@ return view.extend({
 			statBlockedBox,
 			E('div', { 'class': 'bf-stat' }, [ E('div', { 'class': 'bf-meta' }, [ bf.text(_('Core uptime')) ]), statUptimeEl ])
 		]));
-		summaryBox.appendChild(E('div', { 'class': 'bf-meta bf-stats-note' }, [
-			bf.text(_('Captured traffic resets when the core restarts or all firewall rules are cleared. Firewall counters may reset on reload.'))
-		]));
 		summaryBox.appendChild(summaryFeedback);
 
 		const openActiveDevicesModal = (triggerEl) => {

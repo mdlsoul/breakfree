@@ -3503,10 +3503,6 @@ msgid "Core uptime"
 msgstr "Время работы ядра"
 
 #: htdocs/luci-static/resources/view/breakfree/status.js
-msgid "Captured traffic resets when the core restarts or all firewall rules are cleared. Firewall counters may reset on reload."
-msgstr "Перехваченный трафик обнуляется при перезапуске ядра или полной очистке правил. Счётчики межсетевого экрана могут сбрасываться при перезагрузке правил."
-
-#: htdocs/luci-static/resources/view/breakfree/status.js
 msgid "%s..."
 msgstr "%s..."
 
@@ -4313,12 +4309,12 @@ msgid "source %s"
 msgstr "источник %s"
 
 #: htdocs/luci-static/resources/view/breakfree/settings.js
-msgid "Fallback TCP capture for traffic not matched by FakeDNS, IP/CIDR, geoip:, or IP lists (e.g. rules with FakeDNS off). Matched FakeDNS domains, IP/CIDR/geoip rules, IP lists, and rules with custom TCP ports are captured automatically, while unmatched direct traffic stays on the fast kernel path. Automatic captures common ports while the active profile sends other traffic directly, and all ports when it sends it through a proxy or blocks it."
-msgstr "Базовый перехват TCP для трафика, не попавшего под FakeDNS, IP/CIDR, geoip: и IP-списки (например, правила без FakeDNS). Домены с FakeDNS, правила с IP/CIDR/geoip:, IP-списки и правила со своими TCP-портами перехватываются автоматически, а прямой трафик остаётся в ядре Linux. «Автоматически»: основные порты, пока активный профиль отправляет остальной трафик напрямую, и все порты, если он отправляет его через прокси или блокирует."
+msgid "Usually you do not need to add ports here: breakfree automatically captures all ports for your rules and lists (with FakeDNS or IPs), plus custom rule ports, while direct traffic bypasses the proxy. This setting only applies to remaining TCP traffic (e.g. rules without FakeDNS): Automatic uses 80 and 443 when the default route is direct, or all ports otherwise."
+msgstr "Обычно указывать порты здесь не нужно: breakfree сам перехватывает все порты для ваших правил и списков (с FakeDNS или IP) и порты из правил, а прямой трафик идёт мимо прокси. Эта настройка нужна только для остального TCP-трафика (например, правил без FakeDNS): «Автоматически» берёт 80 и 443 при прямом маршруте по умолчанию, иначе все порты."
 
 #: htdocs/luci-static/resources/view/breakfree/settings.js
-msgid "Fallback UDP capture for traffic not matched by FakeDNS, IP/CIDR, geoip:, or IP lists. Matched FakeDNS domains, IP/CIDR/geoip rules, IP lists, and rules with custom UDP ports are captured automatically, keeping unmatched direct traffic (such as games) on the fast kernel path. Automatic captures common ports while the active profile sends other traffic directly, and all ports when it sends it through a proxy or blocks it."
-msgstr "Базовый перехват UDP для трафика, не попавшего под FakeDNS, IP/CIDR, geoip: и IP-списки. Домены с FakeDNS, правила с IP/CIDR/geoip:, IP-списки и правила со своими UDP-портами перехватываются автоматически, а прямой трафик (игры, торренты) остаётся в ядре Linux без нагрузки на прокси. «Автоматически»: основные порты, пока активный профиль отправляет остальной трафик напрямую, и все порты, если он отправляет его через прокси или блокирует."
+msgid "Usually you do not need to add ports here: breakfree automatically captures all ports for your rules and lists (with FakeDNS or IPs), plus custom rule ports, while direct traffic like games stays off the proxy. This setting only applies to remaining UDP traffic (e.g. rules without FakeDNS): Automatic uses port 443 when the default route is direct, or all ports otherwise."
+msgstr "Обычно указывать порты здесь не нужно: breakfree сам перехватывает все порты для ваших правил и списков (с FakeDNS или IP) и порты из правил, а игры и прямой трафик идут мимо прокси. Эта настройка нужна только для остального UDP-трафика (например, правил без FakeDNS): «Автоматически» берёт порт 443 при прямом маршруте по умолчанию, иначе все порты."
 
 #: htdocs/luci-static/resources/view/breakfree/settings.js
 msgid "Excluded IP lists"
@@ -5655,6 +5651,18 @@ msgstr "Cloudflare сейчас не выдаёт новые конфиги. П�
 
 msgid "AmneziaWG parameters"
 msgstr "Параметры AmneziaWG"
+
+msgid "One per line, e.g. Jc, Jmin, Jmax, I1-I5. Only client-side parameters work with WARP."
+msgstr "По одному в строке, например Jc, Jmin, Jmax, I1-I5. Для WARP работают только клиентские параметры."
+
+msgid "Enter AmneziaWG parameters."
+msgstr "Введите параметры AmneziaWG."
+
+msgid "Invalid AmneziaWG parameters: %s"
+msgstr "Неверные параметры AmneziaWG: %s"
+
+msgid "Invalid AmneziaWG parameters."
+msgstr "Неверные параметры AmneziaWG."
 
 msgid "One per line, as in the config file of the server. Most of them must match the server."
 msgstr "По одному в строке, как в файле конфигурации. Большинство должно совпадать с сервером."

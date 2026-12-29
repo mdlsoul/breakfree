@@ -878,7 +878,7 @@ return view.extend({
 		o.value('common', _('Common (TCP 80, 443)'));
 		o.value('all', _('All ports'));
 		o.value('custom', _('Custom'));
-		o.description = _('Fallback TCP capture for traffic not matched by FakeDNS, IP/CIDR, geoip:, or IP lists (e.g. rules with FakeDNS off). Matched FakeDNS domains, IP/CIDR/geoip rules, IP lists, and rules with custom TCP ports are captured automatically, while unmatched direct traffic stays on the fast kernel path. Automatic captures common ports while the active profile sends other traffic directly, and all ports when it sends it through a proxy or blocks it.');
+		o.description = _('Usually you do not need to add ports here: breakfree automatically captures all ports for your rules and lists (with FakeDNS or IPs), plus custom rule ports, while direct traffic bypasses the proxy. This setting only applies to remaining TCP traffic (e.g. rules without FakeDNS): Automatic uses 80 and 443 when the default route is direct, or all ports otherwise.');
 		o.default = 'auto';
 		o.rmempty = false;
 		regOpt('main', 'capture_tcp_mode', 'network');
@@ -898,7 +898,7 @@ return view.extend({
 		o.value('common', _('Common (QUIC, UDP 443)'));
 		o.value('all', _('All ports'));
 		o.value('custom', _('Custom'));
-		o.description = _('Fallback UDP capture for traffic not matched by FakeDNS, IP/CIDR, geoip:, or IP lists. Matched FakeDNS domains, IP/CIDR/geoip rules, IP lists, and rules with custom UDP ports are captured automatically, keeping unmatched direct traffic (such as games) on the fast kernel path. Automatic captures common ports while the active profile sends other traffic directly, and all ports when it sends it through a proxy or blocks it.');
+		o.description = _('Usually you do not need to add ports here: breakfree automatically captures all ports for your rules and lists (with FakeDNS or IPs), plus custom rule ports, while direct traffic like games stays off the proxy. This setting only applies to remaining UDP traffic (e.g. rules without FakeDNS): Automatic uses port 443 when the default route is direct, or all ports otherwise.');
 		o.default = 'auto';
 		o.rmempty = false;
 		o.retain = true;
