@@ -5869,10 +5869,10 @@ msgid "%d min ago"
 msgstr "%d мин назад"
 
 msgid "View"
-msgstr "Посмотреть"
+msgstr "Открыть"
 
 msgid "View active devices"
-msgstr "Посмотреть активные устройства"
+msgstr "Открыть активные устройства"
 
 msgid "View rules"
 msgstr "К правилам"

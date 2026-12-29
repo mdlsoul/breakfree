@@ -136,9 +136,9 @@ assert_eval "Overview: Active devices View link button is visible and enabled wi
 	if (!btn) return "missing_stat_link_button";
 	if (btn.getAttribute("aria-haspopup") !== "dialog") return "missing_aria_haspopup";
 	if (btn.disabled || btn.hidden) return "button_unavailable";
-	if (!/^(View|Посмотреть)$/.test(btn.textContent.trim())) return "bad_link_text:" + btn.textContent.trim();
+	if (!/^(View|Открыть)$/.test(btn.textContent.trim())) return "bad_link_text:" + btn.textContent.trim();
 	const aria = btn.getAttribute("aria-label") || "";
-	if (!/^(View active devices|Посмотреть активные устройства)$/.test(aria)) return "bad_aria_label:" + aria;
+	if (!/^(View active devices|Открыть активные устройства)$/.test(aria)) return "bad_aria_label:" + aria;
 	return "OK";
 })()
 '
