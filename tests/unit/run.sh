@@ -341,6 +341,93 @@ else
 	fail "missing settings rmempty, keep.d server cert/key, or xn--p1ai invariant"
 fi
 
+# 8b. Russia installer preset (--preset ru) UCI batch invariants
+if python3 - "$ROOT" <<'PY'
+import re, sys
+from pathlib import Path
+
+src = (Path(sys.argv[1]) / "scripts" / "install.sh").read_text(encoding="utf-8")
+m = re.search(
+    r'if \[ "\$PRESET" = "ru" \]; then.*?uci batch <<-\x27EOF\x27\n(.*?)\n\t+EOF\n',
+    src,
+    re.S,
+)
+if not m:
+    print("missing --preset ru uci batch block in scripts/install.sh", file=sys.stderr)
+    sys.exit(1)
+
+sections = {}
+lists = {}
+for raw_line in m.group(1).splitlines():
+    if not raw_line.startswith("\t") or raw_line.lstrip("\t").startswith(" "):
+        print(f"non-tab indentation in <<-'EOF' heredoc: {raw_line!r}", file=sys.stderr)
+        sys.exit(1)
+    line = raw_line.lstrip("\t")
+    ms = re.fullmatch(r"set breakfree\.([a-z0-9_]+)(?:\.([a-z0-9_]+))?='([^']*)'", line)
+    ml = re.fullmatch(r"add_list breakfree\.([a-z0-9_]+)\.([a-z0-9_]+)='([^']*)'", line)
+    if ms:
+        sec, opt, val = ms.groups()
+        d = sections.setdefault(sec, {})
+        d["_type" if opt is None else opt] = val
+    elif ml:
+        sec, opt, val = ml.groups()
+        lists.setdefault((sec, opt), []).append(val)
+    else:
+        print(f"unexpected uci batch line: {line!r}", file=sys.stderr)
+        sys.exit(1)
+
+assert lists.get(("zapret", "exclude_list")) == ["ru_cidr_v4", "ru_cidr_v6"]
+assert sections.get("ru_cidr_v4", {}).get("_type") == "rule_list"
+assert sections.get("ru_cidr_v6", {}).get("_type") == "rule_list"
+
+ru_direct = sections.get("r_ru_direct", {})
+assert ru_direct.get("profile") == "global_proxy"
+assert ru_direct.get("enabled") == "1"
+assert ru_direct.get("action") == "direct"
+assert lists.get(("r_ru_direct", "entry")) == ["domain:ru", "domain:xn--p1ai", "domain:su"]
+assert lists.get(("r_ru_direct", "remote_list")) == ["ru_cidr_v4", "ru_cidr_v6"]
+
+expected_selective = [
+    ("r_ai", "10", "1", [
+        "geosite:anthropic",
+        "geosite:openai",
+        "geosite:google-gemini",
+        "geosite:xai",
+        "geosite:perplexity",
+        "geosite:huggingface",
+        "geosite:cursor",
+        "geosite:github-copilot",
+    ]),
+    ("r_youtube", "20", "0", ["geosite:youtube"]),
+    ("r_discord", "30", "0", ["geosite:discord"]),
+    ("r_telegram", "40", "0", ["geosite:telegram", "geoip:telegram"]),
+    ("r_whatsapp", "50", "0", ["geosite:whatsapp"]),
+    ("r_social", "60", "0", ["geosite:instagram", "geosite:facebook", "geosite:twitter"]),
+    ("r_media", "70", "0", ["geosite:netflix", "geosite:spotify"]),
+]
+
+actual_selective = [
+    sid for sid, cfg in sections.items()
+    if cfg.get("_type") == "rule" and cfg.get("profile") == "selective"
+]
+assert actual_selective == [x[0] for x in expected_selective], f"selective rules mismatch: {actual_selective}"
+
+for sid, order, ks, entries in expected_selective:
+    cfg = sections[sid]
+    assert cfg.get("name"), f"{sid} missing name"
+    assert cfg.get("enabled") == "0", f"{sid} should start disabled"
+    assert cfg.get("order") == order, f"{sid} order={cfg.get('order')} != {order}"
+    assert cfg.get("action") == "proxy", f"{sid} action != proxy"
+    assert cfg.get("kill_switch") == ks, f"{sid} kill_switch={cfg.get('kill_switch')} != {ks}"
+    assert cfg.get("fakedns") == "1", f"{sid} fakedns != 1"
+    assert lists.get((sid, "entry")) == entries, f"{sid} entries={lists.get((sid, 'entry'))}"
+PY
+then
+	ok "Russia installer preset (--preset ru) rules and entries"
+else
+	fail "Russia installer preset (--preset ru) invariants failed"
+fi
+
 # 9. Agent skill validation (frontmatter, size, relative links, UCI schema option coverage)
 if python3 - "$ROOT" <<'PY'
 import os, re, sys
