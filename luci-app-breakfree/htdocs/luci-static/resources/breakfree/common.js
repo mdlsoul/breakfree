@@ -1384,64 +1384,77 @@ function activeDeviceRulePresentation(dev, rulesKnown, canEdit, identity) {
 	const editable = (typeof canEdit === 'boolean')
 		? canEdit
 		: ((typeof L !== 'undefined' && typeof L.hasViewPermission === 'function') ? (L.hasViewPermission() !== false) : true);
+	const idObj = identity || activeDeviceIdentity(dev);
+	const title = idObj.title || '';
+	const viewAction = () => ({
+		kind: 'view',
+		label: _('View rules'),
+		ariaLabel: title ? _('View device rules for %s').format(title) : ''
+	});
+
 	if (!rulesKnown)
-		return { badge: null, details: [], action: { kind: 'view', label: _('View rules') } };
+		return { badge: null, statusLabel: '', details: [], action: viewAction() };
 	if (dev?.mixed)
 		return {
 			badge: { label: _('Rules vary by address'), tone: 'warn' },
+			statusLabel: '',
 			details: [],
-			action: { kind: 'view', label: _('View rules') }
+			action: viewAction()
 		};
 	const rule = (dev?.rule && typeof dev.rule === 'object') ? dev.rule : null;
 	if (!rule)
 		return {
 			badge: null,
+			statusLabel: _('Profile rules'),
 			details: [],
-			action: editable ? { kind: 'add', label: _('Add rule') } : null
+			action: editable ? {
+				kind: 'add',
+				label: _('Add rule', 'active_devices'),
+				ariaLabel: title ? _('Add rule for %s').format(title) : ''
+			} : null
 		};
 
 	const isBlocked = Boolean(rule.fail_closed || rule.action === 'block');
 	const actLabel = isBlocked ? _('Blocked') : (rule.action === 'proxy' ? _('Proxy') : _('Direct'));
 	const tone = isBlocked ? 'bad' : (rule.action === 'proxy' ? 'ok' : 'neutral');
-	const idObj = identity || activeDeviceIdentity(dev);
-	const rName = String(rule.name || '').trim();
 	const rTarget = String(rule.target || '').trim();
 	const details = [];
 
 	if (rule.match_type === 'cidr') {
-		if (rName && rName.toLowerCase() !== rTarget.toLowerCase())
-			details.push(rName);
+		if (rTarget)
+			details.push(rTarget);
 		if (rule.limited_ports && !isBlocked && rule.action === 'proxy')
-			details.push(_('Selected ports only'));
+			details.push(_('Selected ports'));
 		return {
-			badge: { label: rTarget ? `${actLabel} · ${rTarget}` : actLabel, tone },
+			badge: { label: actLabel, tone },
+			statusLabel: '',
 			details,
-			action: { kind: 'view', label: _('View rules') }
+			action: viewAction()
 		};
 	}
 
-	if (rName && rName.toLowerCase() !== idObj.title.toLowerCase() && rName.toLowerCase() !== rTarget.toLowerCase())
-		details.push(rName);
 	if (rule.limited_ports && !isBlocked && rule.action === 'proxy')
-		details.push(_('Selected ports only'));
+		details.push(_('Selected ports'));
 
 	let action = null;
 	if (editable) {
 		if (rule.id) {
 			action = {
 				kind: 'edit',
-				label: _('Edit rule'),
+				label: _('Edit'),
+				ariaLabel: title ? _('Edit rule for %s').format(title) : '',
 				sid: String(rule.id),
 				target: rTarget.toLowerCase(),
 				match_type: rule.match_type
 			};
 		}
 		else {
-			action = { kind: 'view', label: _('View rules') };
+			action = viewAction();
 		}
 	}
 	return {
 		badge: { label: actLabel, tone },
+		statusLabel: '',
 		details,
 		action
 	};
@@ -1467,29 +1480,36 @@ function renderActiveDeviceRow(dev, opts) {
 	const midKids = [];
 	if (pres.badge)
 		midKids.push(E('div', {}, [ pill(pres.badge.label, pres.badge.tone) ]));
-	for (const det of pres.details)
-		midKids.push(E('div', { 'class': 'bf-item-sub' }, [ text(det) ]));
+	else if (pres.statusLabel)
+		midKids.push(E('div', {}, [ text(pres.statusLabel) ]));
+	const subParts = (pres.details || []).slice();
 	const ageText = formatActiveDeviceAge(dev?.age_s);
 	if (ageText)
-		midKids.push(E('div', { 'class': 'bf-item-sub' }, [ text(ageText) ]));
+		subParts.push(ageText);
+	if (subParts.length)
+		midKids.push(E('div', { 'class': 'bf-item-sub' }, [ text(subParts.join(' · ')) ]));
 
 	const actKids = [];
 	if (pres.action) {
 		if (pres.action.kind === 'view') {
-			actKids.push(E('a', {
+			const attrs = {
 				'class': 'btn bf-btn-sm',
 				'href': link('rules', 'devices')
-			}, [ text(pres.action.label) ]));
+			};
+			if (pres.action.ariaLabel) attrs['aria-label'] = pres.action.ariaLabel;
+			actKids.push(E('a', attrs, [ text(pres.action.label) ]));
 		}
 		else {
-			actKids.push(E('button', {
+			const attrs = {
 				'type': 'button',
 				'class': 'btn bf-btn-sm',
 				'click': () => {
 					if (typeof opts.onAction === 'function')
 						opts.onAction(pres.action, dev);
 				}
-			}, [ text(pres.action.label) ]));
+			};
+			if (pres.action.ariaLabel) attrs['aria-label'] = pres.action.ariaLabel;
+			actKids.push(E('button', attrs, [ text(pres.action.label) ]));
 		}
 	}
 

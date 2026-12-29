@@ -5866,8 +5866,24 @@ msgstr "К правилам"
 msgid "Rules vary by address"
 msgstr "Для разных адресов действуют разные правила"
 
-msgid "Selected ports only"
-msgstr "Только выбранные порты"
+msgid "Profile rules"
+msgstr "По правилам профиля"
+
+msgid "Selected ports"
+msgstr "Выбранные порты"
+
+msgctxt "active_devices"
+msgid "Add rule"
+msgstr "Правило"
+
+msgid "Add rule for %s"
+msgstr "Добавить правило для %s"
+
+msgid "Edit rule for %s"
+msgstr "Изменить правило для %s"
+
+msgid "View device rules for %s"
+msgstr "Открыть правила устройств для %s"
 
 msgid "Device rules unavailable"
 msgstr "Правила устройств недоступны"

@@ -1632,7 +1632,12 @@
 	grid-template-columns: minmax(0, 1fr);
 }
 
+.bf.bf-active-devices .bf-item {
+	grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) 110px;
+}
+
 .bf.bf-active-devices .bf-item-actions .btn {
+	width: 100%;
 	white-space: normal;
 	text-align: center;
 }
@@ -1798,6 +1803,14 @@
 	.bf .bf-item.bf-item-no-check .bf-item-mid,
 	.bf .bf-item.bf-item-no-check .bf-item-actions {
 		padding-inline-start: 0;
+	}
+
+	.bf.bf-active-devices .bf-item {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.bf.bf-active-devices .bf-item-actions .btn {
+		width: auto;
 	}
 
 	.bf :is(.btn, .bf-details > summary) {

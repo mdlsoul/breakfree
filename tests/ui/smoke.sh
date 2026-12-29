@@ -211,14 +211,19 @@ assert_eval "Overview: Escape after Refresh dismisses Active devices modal and r
 })()
 '
 
-# Show more with >50 devices must keep focus inside modal across both rebuild and removal so Escape still works
+# Show more with >50 devices (mixed rule types): verify desktop column alignment, responsive widths (320/375/768/1280), focus & Escape
 ab eval '
 (() => {
 	window.__bfOrigRequest = L.Request.request;
 	const devs = Array.from({ length: 55 }, (_, i) => {
 		const h = (i + 1).toString(16).padStart(2, "0");
+		const mac = "02:00:5e:00:00:" + h;
+		if (i === 0) return { mac, hostname: "MacBook-Pro", ipv4: ["192.168.1.101"], ipv6: ["2001:db8::101"], age_s: 39, rule: null, mixed: false };
+		if (i === 1) return { mac, hostname: "Work-Laptop", ipv4: ["192.168.1.102"], ipv6: [], age_s: 5, rule: { id: "acl_1", name: "Work", match_type: "mac", target: mac, action: "proxy", limited_ports: true, fail_closed: false }, mixed: false };
+		if (i === 2) return { mac, hostname: "Guest-Phone", ipv4: ["192.168.1.140"], ipv6: [], age_s: 65, rule: { id: "acl_2", name: "Guest", match_type: "cidr", target: "192.168.1.128/25", action: "direct", limited_ports: false, fail_closed: false }, mixed: false };
+		if (i === 3) return { mac, hostname: "Dual-Host", ipv4: ["192.168.1.141"], ipv6: ["2001:db8::141"], age_s: 120, rule: null, mixed: true };
 		return {
-			mac: "02:00:5e:00:00:" + h,
+			mac,
 			hostname: "smoke-dev-" + (i + 1),
 			ipv4: ["192.168.1." + (100 + i)],
 			ipv6: [],
@@ -256,6 +261,58 @@ ab eval '
 })()
 ' >/dev/null
 ab wait '.modal.bf-dialog .bf-active-devices .bf-pagination button' >/dev/null
+assert_eval "Overview: Active devices desktop columns align cleanly with uniform buttons and concise copy" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	if (!dlg) return "missing_modal";
+	if (dlg.scrollWidth > dlg.clientWidth + 1) return "desktop_overflow:" + dlg.scrollWidth + ">" + dlg.clientWidth;
+	const rows = Array.from(dlg.querySelectorAll(".bf-active-devices .bf-item")).slice(0, 4);
+	if (rows.length < 4) return "too_few_rows:" + rows.length;
+	const midLefts = rows.map((r) => Math.round(r.querySelector(".bf-item-mid").getBoundingClientRect().left));
+	if (Math.max(...midLefts) - Math.min(...midLefts) > 1) return "misaligned_mid:" + midLefts.join(",");
+	const btnRects = rows.map((r) => r.querySelector(".bf-item-actions .btn").getBoundingClientRect());
+	const btnWidths = btnRects.map((b) => Math.round(b.width));
+	if (Math.max(...btnWidths) - Math.min(...btnWidths) > 1 || btnWidths[0] < 108 || btnWidths[0] > 112)
+		return "bad_btn_widths:" + btnWidths.join(",");
+	const r0Mid = rows[0].querySelector(".bf-item-mid").textContent;
+	const r0Btn = rows[0].querySelector(".bf-item-actions .btn").textContent.trim();
+	if (!/Profile rules|По правилам профиля/.test(r0Mid)) return "missing_profile_rules:" + r0Mid;
+	if (!/^(Add rule|Правило)$/.test(r0Btn)) return "bad_add_btn:" + r0Btn;
+	const r1Mid = rows[1].querySelector(".bf-item-mid").textContent;
+	const r1Btn = rows[1].querySelector(".bf-item-actions .btn").textContent.trim();
+	if (!/Selected ports|Выбранные порты/.test(r1Mid)) return "missing_selected_ports:" + r1Mid;
+	if (!/^(Edit|Изменить)$/.test(r1Btn)) return "bad_edit_btn:" + r1Btn;
+	const r2Pill = rows[2].querySelector(".bf-item-mid .bf-pill")?.textContent.trim() || "";
+	const r2Sub = rows[2].querySelector(".bf-item-mid .bf-item-sub")?.textContent || "";
+	const r2Btn = rows[2].querySelector(".bf-item-actions .btn").textContent.trim();
+	if (r2Pill.includes("/25") || !/^(Direct|Напрямую)$/.test(r2Pill)) return "bad_subnet_pill:" + r2Pill;
+	if (!r2Sub.includes("192.168.1.128/25")) return "missing_subnet_sub:" + r2Sub;
+	if (!/^(View rules|К правилам)$/.test(r2Btn)) return "bad_view_btn:" + r2Btn;
+	return "OK";
+})()
+'
+for vw in 768 375 320; do
+	ab set viewport "$vw" 812 >/dev/null
+	ab wait 120 >/dev/null
+	assert_eval "Overview: Active devices populated modal stacks cleanly with zero overflow at ${vw}px" '
+	(() => {
+		const dlg = document.querySelector(".modal.bf-dialog");
+		if (!dlg) return "missing_modal";
+		if (dlg.scrollWidth > dlg.clientWidth + 1 || document.documentElement.scrollWidth > document.documentElement.clientWidth + 1)
+			return "overflow:dlg=" + dlg.scrollWidth + "/" + dlg.clientWidth + ",doc=" + document.documentElement.scrollWidth + "/" + document.documentElement.clientWidth;
+		const row = dlg.querySelector(".bf-active-devices .bf-item");
+		const mainR = row.querySelector(".bf-item-main").getBoundingClientRect();
+		const midR = row.querySelector(".bf-item-mid").getBoundingClientRect();
+		const btnR = row.querySelector(".bf-item-actions .btn").getBoundingClientRect();
+		const rowR = row.getBoundingClientRect();
+		if (midR.top < mainR.bottom - 2) return "not_stacked_mid";
+		if (btnR.width > rowR.width * 0.8) return "mobile_btn_stretched:" + Math.round(btnR.width) + "/" + Math.round(rowR.width);
+		return "OK";
+	})()
+	'
+done
+ab set viewport 1280 860 >/dev/null
+ab wait 150 >/dev/null
 assert_eval "Overview: Show more keeps focus inside modal across rebuild and removal" '
 (() => {
 	const dlg = document.querySelector(".modal.bf-dialog");

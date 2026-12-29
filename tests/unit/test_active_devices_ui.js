@@ -255,7 +255,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	const lessBtn = collectNodes(rowExp, (n) => n.attrs?.class?.includes('bf-bal-more'))[0];
 	assert.ok(textOf(lessBtn).includes('Show less'));
 
-	// MAC-only fallback row renders MAC once inside bf-item-title bf-mono
+	// MAC-only fallback row renders MAC once inside bf-item-title bf-mono; calm "Profile rules" shown when rulesKnown
 	const macOnlyRow = bf.renderActiveDeviceRow({
 		mac: '02:00:00:00:00:99',
 		hostname: '',
@@ -270,17 +270,74 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	const macTitle = collectNodes(macOnlyRow, (n) => n.attrs?.class === 'bf-item-title bf-mono')[0];
 	assert.ok(macTitle, 'MAC title uses bf-mono');
 	const midEl = collectNodes(macOnlyRow, (n) => n.attrs?.class === 'bf-item-mid')[0];
-	assert.strictEqual(midEl.children.length, 0, 'unknown age with no rule leaves mid empty');
+	assert.strictEqual(midEl.children.length, 1, 'no-rule device shows calm Profile rules label even when age is unknown');
+	assert.strictEqual(textOf(midEl.children[0]), 'Profile rules');
+
+	// Rules unavailable + unknown age leaves mid empty (must NOT show Profile rules)
+	const unkRow = bf.renderActiveDeviceRow({
+		mac: '02:00:00:00:00:98',
+		hostname: '',
+		ipv4: [],
+		ipv6: [],
+		age_s: null,
+		rule: null,
+		mixed: false
+	}, { rulesKnown: false, canEdit: true });
+	const unkMid = collectNodes(unkRow, (n) => n.attrs?.class === 'bf-item-mid')[0];
+	assert.strictEqual(unkMid.children.length, 0, 'rules unavailable with unknown age leaves mid empty');
+
+	// Subnet row keeps short pill and combines CIDR + activity time in subtitle
+	const subnetRow = bf.renderActiveDeviceRow({
+		mac: '02:00:00:00:00:97',
+		hostname: 'guest-phone',
+		ipv4: [ '192.168.1.140' ],
+		ipv6: [],
+		age_s: 65,
+		rule: {
+			id: 'acl_sub', name: 'Guest VLAN', match_type: 'cidr', target: '192.168.1.128/25',
+			action: 'direct', limited_ports: false, fail_closed: false
+		},
+		mixed: false
+	}, { rulesKnown: true, canEdit: true });
+	const subMid = collectNodes(subnetRow, (n) => n.attrs?.class === 'bf-item-mid')[0];
+	const subPill = collectNodes(subMid, (n) => n.attrs?.class === 'bf-pill')[0];
+	assert.strictEqual(textOf(subPill), 'Direct', 'subnet pill stays short without CIDR');
+	const subMeta = collectNodes(subMid, (n) => n.attrs?.class === 'bf-item-sub')[0];
+	assert.strictEqual(textOf(subMeta), '192.168.1.128/25 · 1 min ago');
+
+	// Exact proxy rule with limited ports combines Selected ports + activity time and omits repeating rule name
+	const portsRow = bf.renderActiveDeviceRow({
+		mac: '02:00:00:00:00:96',
+		hostname: 'work-laptop',
+		ipv4: [ '192.168.1.42' ],
+		ipv6: [],
+		age_s: 5,
+		rule: {
+			id: 'acl_exact', name: 'Work override', match_type: 'mac', target: '02:00:00:00:00:96',
+			action: 'proxy', limited_ports: true, fail_closed: false
+		},
+		mixed: false
+	}, { rulesKnown: true, canEdit: true });
+	const portsMid = collectNodes(portsRow, (n) => n.attrs?.class === 'bf-item-mid')[0];
+	assert.strictEqual(textOf(collectNodes(portsMid, (n) => n.attrs?.class === 'bf-pill')[0]), 'Proxy');
+	assert.strictEqual(textOf(collectNodes(portsMid, (n) => n.attrs?.class === 'bf-item-sub')[0]), 'Selected ports · Just now');
+	const editBtn = collectNodes(portsRow, (n) => n.tag === 'button' && n.attrs?.class?.includes('bf-btn-sm'))[0];
+	assert.strictEqual(textOf(editBtn), 'Edit');
+	assert.strictEqual(editBtn.attrs['aria-label'], 'Edit rule for work-laptop');
 }
 
 // 4. Rule badges, details & action selection across all 5 states
 {
-	// None -> no badge, Add rule
-	const pNone = bf.activeDeviceRulePresentation({ mac: '02:00:00:00:00:01', rule: null, mixed: false }, true, true);
+	// None -> calm Profile rules status label, no pill badge, Add rule
+	const pNone = bf.activeDeviceRulePresentation({
+		mac: '02:00:00:00:00:01', hostname: 'MacBook-Pro', rule: null, mixed: false
+	}, true, true);
 	assert.strictEqual(pNone.badge, null);
-	assertDeep(pNone.action, { kind: 'add', label: 'Add rule' });
+	assert.strictEqual(pNone.statusLabel, 'Profile rules');
+	assertDeep(pNone.details, []);
+	assertDeep(pNone.action, { kind: 'add', label: 'Add rule', ariaLabel: 'Add rule for MacBook-Pro' });
 
-	// Exact MAC proxy with restricted ports + distinct rule name
+	// Exact MAC proxy with restricted ports -> short Proxy pill, Selected ports detail (rule name omitted), Edit
 	const pExact = bf.activeDeviceRulePresentation({
 		mac: '02:00:00:00:00:01',
 		hostname: 'work-laptop',
@@ -291,9 +348,11 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 		mixed: false
 	}, true, true);
 	assertDeep(pExact.badge, { label: 'Proxy', tone: 'ok' });
-	assertDeep(pExact.details, [ 'Work rule', 'Selected ports only' ]);
+	assert.strictEqual(pExact.statusLabel, '');
+	assertDeep(pExact.details, [ 'Selected ports' ]);
 	assertDeep(pExact.action, {
-		kind: 'edit', label: 'Edit rule', sid: 'acl_1', target: '02:00:00:00:00:01', match_type: 'mac'
+		kind: 'edit', label: 'Edit', ariaLabel: 'Edit rule for work-laptop',
+		sid: 'acl_1', target: '02:00:00:00:00:01', match_type: 'mac'
 	});
 
 	// Exact IP direct
@@ -309,8 +368,9 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	assertDeep(pDirect.badge, { label: 'Direct', tone: 'neutral' });
 	assertDeep(pDirect.details, []);
 	assert.strictEqual(pDirect.action.kind, 'edit');
+	assert.strictEqual(pDirect.action.label, 'Edit');
 
-	// Fail-closed proxy rule -> Blocked, no "Selected ports only"
+	// Fail-closed proxy rule -> Blocked, no "Selected ports", rule name omitted
 	const pFailClosed = bf.activeDeviceRulePresentation({
 		mac: '02:00:00:00:00:03',
 		hostname: 'box',
@@ -321,10 +381,10 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 		mixed: false
 	}, true, true);
 	assertDeep(pFailClosed.badge, { label: 'Blocked', tone: 'bad' });
-	assertDeep(pFailClosed.details, [ 'Broken Proxy' ]);
+	assertDeep(pFailClosed.details, []);
 	assert.strictEqual(pFailClosed.action.kind, 'edit');
 
-	// Subnet rule -> Action and subnet badge, View rules (never Edit rule)
+	// Subnet rule -> short action pill, CIDR + Selected ports in details, View rules (never Edit)
 	const pSubnet = bf.activeDeviceRulePresentation({
 		mac: '02:00:00:00:00:04',
 		hostname: 'phone',
@@ -334,9 +394,10 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 		},
 		mixed: false
 	}, true, true);
-	assertDeep(pSubnet.badge, { label: 'Proxy · 192.168.2.0/24', tone: 'ok' });
-	assertDeep(pSubnet.details, [ 'Guest subnet', 'Selected ports only' ]);
-	assertDeep(pSubnet.action, { kind: 'view', label: 'View rules' });
+	assertDeep(pSubnet.badge, { label: 'Proxy', tone: 'ok' });
+	assert.strictEqual(pSubnet.statusLabel, '');
+	assertDeep(pSubnet.details, [ '192.168.2.0/24', 'Selected ports' ]);
+	assertDeep(pSubnet.action, { kind: 'view', label: 'View rules', ariaLabel: 'View device rules for phone' });
 
 	// Different rules across addresses -> Rules vary by address, View rules
 	const pMixed = bf.activeDeviceRulePresentation({
@@ -346,9 +407,10 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 		mixed: true
 	}, true, true);
 	assertDeep(pMixed.badge, { label: 'Rules vary by address', tone: 'warn' });
-	assertDeep(pMixed.action, { kind: 'view', label: 'View rules' });
+	assert.strictEqual(pMixed.statusLabel, '');
+	assertDeep(pMixed.action, { kind: 'view', label: 'View rules', ariaLabel: 'View device rules for dual' });
 
-	// Applied rules unavailable -> no badge, View rules
+	// Applied rules unavailable -> no badge, no Profile rules, View rules
 	const pUnk = bf.activeDeviceRulePresentation({
 		mac: '02:00:00:00:00:06',
 		hostname: 'laptop',
@@ -356,7 +418,8 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 		mixed: false
 	}, false, true);
 	assert.strictEqual(pUnk.badge, null);
-	assertDeep(pUnk.action, { kind: 'view', label: 'View rules' });
+	assert.strictEqual(pUnk.statusLabel, '');
+	assertDeep(pUnk.action, { kind: 'view', label: 'View rules', ariaLabel: 'View device rules for laptop' });
 }
 
 // 5. Read-only access (L.hasViewPermission() === false) omits Add/Edit actions, keeps View rules
@@ -377,7 +440,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 		rule: { id: 'acl_sub', name: 'Sub', match_type: 'cidr', target: '192.168.1.0/24', action: 'proxy' },
 		mixed: false
 	}, true);
-	assertDeep(roView.action, { kind: 'view', label: 'View rules' }, 'read-only keeps View rules');
+	assertDeep(roView.action, { kind: 'view', label: 'View rules', ariaLabel: 'View device rules for 02:00:00:00:00:01' }, 'read-only keeps View rules');
 
 	const roRow = bf.renderActiveDeviceRow({ mac: '02:00:00:00:00:01', hostname: 'ro', ipv4: [], ipv6: [], rule: null, mixed: false }, { rulesKnown: true });
 	const actEl = collectNodes(roRow, (n) => n.attrs?.class === 'bf-item-actions')[0];
