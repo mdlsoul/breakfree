@@ -878,7 +878,7 @@ return view.extend({
 		o.value('common', _('Common (TCP 80, 443)'));
 		o.value('all', _('All ports'));
 		o.value('custom', _('Custom'));
-		o.description = _('Fallback TCP capture for traffic not matched by FakeDNS, IP/CIDR, geoip:, or IP lists (e.g. rules with FakeDNS off). Matched FakeDNS domains, IP/CIDR/geoip rules, IP lists, and rules with custom TCP ports are captured automatically, while unmatched direct traffic stays on the fast kernel path. Automatic captures common ports while the active profile sends other traffic directly, and all ports when it sends it through a proxy or blocks it.');
+		o.description = _('Applies to unmatched TCP traffic: sites and networks matched by FakeDNS, IP rules, IP lists, or custom rule ports are already captured automatically. Automatic uses web ports 80 and 443 when the profile sends other traffic directly so regular connections stay untouched, or all ports when other traffic goes through a proxy or is blocked.');
 		o.default = 'auto';
 		o.rmempty = false;
 		regOpt('main', 'capture_tcp_mode', 'network');
@@ -898,7 +898,7 @@ return view.extend({
 		o.value('common', _('Common (QUIC, UDP 443)'));
 		o.value('all', _('All ports'));
 		o.value('custom', _('Custom'));
-		o.description = _('Fallback UDP capture for traffic not matched by FakeDNS, IP/CIDR, geoip:, or IP lists. Matched FakeDNS domains, IP/CIDR/geoip rules, IP lists, and rules with custom UDP ports are captured automatically, keeping unmatched direct traffic (such as games) on the fast kernel path. Automatic captures common ports while the active profile sends other traffic directly, and all ports when it sends it through a proxy or blocks it.');
+		o.description = _('Applies to unmatched UDP traffic: sites and networks matched by FakeDNS, IP rules, IP lists, or custom rule ports are already captured automatically. Automatic uses port 443 when the profile sends other traffic directly so traffic like games stays fast and untouched, or all ports when other traffic goes through a proxy or is blocked.');
 		o.default = 'auto';
 		o.rmempty = false;
 		o.retain = true;
