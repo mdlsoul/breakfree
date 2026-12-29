@@ -878,7 +878,7 @@ return view.extend({
 		o.value('common', _('Common (TCP 80, 443)'));
 		o.value('all', _('All ports'));
 		o.value('custom', _('Custom'));
-		o.description = _('Applies to unmatched TCP traffic: sites and networks matched by FakeDNS, IP rules, IP lists, or custom rule ports are already captured automatically. Automatic uses web ports 80 and 443 when the profile sends other traffic directly so regular connections stay untouched, or all ports when other traffic goes through a proxy or is blocked.');
+		o.description = _('Usually you do not need to add ports here: breakfree automatically captures all ports for your rules and lists (with FakeDNS or IPs), plus custom rule ports, while direct traffic bypasses the proxy. This setting only applies to remaining TCP traffic (e.g. rules without FakeDNS): Automatic uses 80 and 443 when the default route is direct, or all ports otherwise.');
 		o.default = 'auto';
 		o.rmempty = false;
 		regOpt('main', 'capture_tcp_mode', 'network');
@@ -898,7 +898,7 @@ return view.extend({
 		o.value('common', _('Common (QUIC, UDP 443)'));
 		o.value('all', _('All ports'));
 		o.value('custom', _('Custom'));
-		o.description = _('Applies to unmatched UDP traffic: sites and networks matched by FakeDNS, IP rules, IP lists, or custom rule ports are already captured automatically. Automatic uses port 443 when the profile sends other traffic directly so traffic like games stays fast and untouched, or all ports when other traffic goes through a proxy or is blocked.');
+		o.description = _('Usually you do not need to add ports here: breakfree automatically captures all ports for your rules and lists (with FakeDNS or IPs), plus custom rule ports, while direct traffic like games stays off the proxy. This setting only applies to remaining UDP traffic (e.g. rules without FakeDNS): Automatic uses port 443 when the default route is direct, or all ports otherwise.');
 		o.default = 'auto';
 		o.rmempty = false;
 		o.retain = true;
