@@ -2064,6 +2064,7 @@ if (ARGV[0] == 'run-job' && ARGV[1]) {
 			let extra = [];
 			if (type(params?.draft?.url) == 'string') push(extra, params.draft.url);
 			if (type(params?.draft?.hwid) == 'string') push(extra, params.draft.hwid);
+			if (type(params?.params) == 'string') red.collect_item_secrets({ awg_params: params.params }, extra);
 			err_msg = red.redact_text(err_msg, red.collect_config_secrets(cfg, `${RUN}/bridge.secret`, extra));
 		} catch (e2) {}
 		write_job_state(job_path, { id: job_id, kind, status: 'failed', started, finished: time(), error: err_msg });

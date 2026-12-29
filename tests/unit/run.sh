@@ -138,6 +138,12 @@ else
 	fail "test_balancer_ui.js failed"
 fi
 
+if node "$ROOT/tests/unit/test_awg_ui.js"; then
+	ok "awg.js Add WARP dialog: custom AmneziaWG parameters"
+else
+	fail "test_awg_ui.js failed"
+fi
+
 if sh "$ROOT/tests/unit/test_tproxy_stats.sh"; then
 	ok "tproxy.sh resets the traffic totals only for a new core"
 else

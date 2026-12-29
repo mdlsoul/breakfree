@@ -356,11 +356,43 @@ function warp_register() {
 function warp_add(params, resolver, on_phase, cancelled) {
 	if (params?.accept_terms !== true) return { ok: false, error: 'the terms of Cloudflare WARP are not accepted' };
 	if (!installed()) return { ok: false, missing: true, error: 'AmneziaWG support is not installed' };
+	let mask = params?.mask || 'auto';
+	if (!(mask in [ 'auto', 'simple', 'quic', 'strong', 'custom' ]))
+		return { ok: false, error: 'unknown packet option' };
+	let custom_params = '';
+	if (mask == 'custom') {
+		if (type(params?.params) != 'string')
+			return { ok: false, code: 'missing_params', error: 'AmneziaWG parameters are required' };
+		if (length(params.params) > 65536)
+			return { ok: false, code: 'invalid_params', error: 'the config is too large' };
+		custom_params = trim(replace(replace(params.params, '\r\n', '\n'), '\r', '\n'));
+		let has_param = length(filter(split(custom_params, '\n'), (l) => {
+			let s = trim(l);
+			return s != '' && substr(s, 0, 1) != '#' && substr(s, 0, 1) != ';';
+		})) > 0;
+		if (!has_param)
+			return { ok: false, code: 'missing_params', error: 'AmneziaWG parameters are required' };
+		let chk = check({
+			protocol: 'amneziawg',
+			warp: '1',
+			awg_mask: 'custom',
+			awg_params: custom_params,
+			address: WARP_HOST,
+			port: '2408',
+			wg_private_key: b64enc('0123456789abcdef0123456789abcdef'),
+			wg_public_key: b64enc('fedcba9876543210fedcba9876543210'),
+			wg_address: '172.16.0.2',
+			wg_mtu: '1280'
+		});
+		if (!chk.ok)
+			return chk.missing ? chk : { ok: false, code: 'invalid_params', error: chk.error || 'AmneziaWG parameters are invalid' };
+	}
 	on_phase('register', null);
 	let r = warp_register();
 	if (!r.ok) return r;
 	let node = r.node;
-	if (params.mask in [ 'auto', 'simple', 'quic', 'strong' ]) node.awg_mask = params.mask;
+	node.awg_mask = mask;
+	if (mask == 'custom') node.awg_params = custom_params;
 	on_phase('connect', null);
 	let t = start_temporary({ ...node }, resolver, {
 		wait: 240, one_round: true, no_choice: true, cancelled, on_state: (st) => on_phase('connect', st)

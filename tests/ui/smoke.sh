@@ -256,6 +256,33 @@ ab wait ".modal.bf-dialog" >/dev/null
 assert_eval "Nodes: Import a link or config modal opens" 'document.querySelector(".modal.bf-dialog") ? "OK" : "no_import_modal"'
 close_modal
 
+ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add WARP|Добавить WARP/.test(b.textContent))?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+assert_eval "Nodes: Add WARP modal toggles Own parameters textarea and validates non-empty input" '
+(() => {
+	const m = document.querySelector(".modal.bf-dialog");
+	if (!m) return "no_warp_modal";
+	const sel = m.querySelector("select");
+	const ta = m.querySelector("textarea.bf-mono");
+	const cb = m.querySelector("input[type=checkbox]");
+	const add = m.querySelector("button.cbi-button-action");
+	if (!sel || !ta || !cb || !add) return "missing_warp_controls";
+	const hasCustom = Array.from(sel.options).some((o) => o.value === "custom");
+	if (!hasCustom) return "missing_custom_option";
+	const initiallyHidden = (getComputedStyle(ta.closest(".bf-field")).display === "none");
+	if (!initiallyHidden) return "params_should_be_hidden_initially";
+	cb.click();
+	sel.value = "custom";
+	sel.dispatchEvent(new Event("change", { bubbles: true }));
+	const revealed = (getComputedStyle(ta.closest(".bf-field")).display !== "none");
+	if (!revealed || !add.disabled) return "custom_empty_state_wrong:rev=" + revealed + ",dis=" + add.disabled;
+	ta.value = "Jc = 4\nJmin = 40\nJmax = 70";
+	ta.dispatchEvent(new Event("input", { bubbles: true }));
+	return !add.disabled ? "OK" : "add_still_disabled_with_params";
+})()
+'
+close_modal
+
 ab eval 'Array.from(document.querySelectorAll(".bf-subtab")).find((b) => /Balancers|Балансировщики/.test(b.textContent))?.click(); "OK"' >/dev/null
 ab wait 200 >/dev/null
 ab eval 'Array.from(document.querySelectorAll("button")).find((b) => /Add balancer|Добавить балансировщик/.test(b.textContent))?.click(); "OK"' >/dev/null

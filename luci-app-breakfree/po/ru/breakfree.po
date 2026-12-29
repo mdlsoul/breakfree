@@ -5652,6 +5652,18 @@ msgstr "Cloudflare сейчас не выдаёт новые конфиги. П�
 msgid "AmneziaWG parameters"
 msgstr "Параметры AmneziaWG"
 
+msgid "One per line, e.g. Jc, Jmin, Jmax, I1-I5. Only client-side parameters work with WARP."
+msgstr "По одному в строке, например Jc, Jmin, Jmax, I1-I5. Для WARP работают только клиентские параметры."
+
+msgid "Enter AmneziaWG parameters."
+msgstr "Введите параметры AmneziaWG."
+
+msgid "Invalid AmneziaWG parameters: %s"
+msgstr "Неверные параметры AmneziaWG: %s"
+
+msgid "Invalid AmneziaWG parameters."
+msgstr "Неверные параметры AmneziaWG."
+
 msgid "One per line, as in the config file of the server. Most of them must match the server."
 msgstr "По одному в строке, как в файле конфигурации. Большинство должно совпадать с сервером."
 
