@@ -271,21 +271,26 @@ assert_eval "Overview: Active devices desktop columns align cleanly with natural
 	const midLefts = rows.map((r) => Math.round(r.querySelector(".bf-item-mid").getBoundingClientRect().left));
 	if (Math.max(...midLefts) - Math.min(...midLefts) > 1) return "misaligned_mid:" + midLefts.join(",");
 	const btnRects = rows.map((r) => r.querySelector(".bf-item-actions .btn").getBoundingClientRect());
+	const cellRects = rows.map((r) => r.querySelector(".bf-item-actions").getBoundingClientRect());
 	const btnRights = btnRects.map((b) => Math.round(b.right));
 	if (Math.max(...btnRights) - Math.min(...btnRights) > 1) return "misaligned_btn_right:" + btnRights.join(",");
+	for (let i = 0; i < btnRects.length; i++) {
+		if (btnRects[i].left < cellRects[i].left - 1 || btnRects[i].right > cellRects[i].right + 1)
+			return "btn_overflow_track:" + i + ":" + Math.round(btnRects[i].width) + ">" + Math.round(cellRects[i].width);
+	}
 	const btnWidths = btnRects.map((b) => Math.round(b.width));
-	if (Math.max(...btnWidths) > 106 || Math.min(...btnWidths) >= 96)
-		return "bad_btn_widths:" + btnWidths.join(",");
+	if (Math.min(...btnWidths) >= 120)
+		return "buttons_stretched:" + btnWidths.join(",");
 	const btnHeights = btnRects.map((b) => Math.round(b.height));
 	if (Math.max(...btnHeights) > 34) return "wrapped_btn:" + btnHeights.join(",");
 	const r0Mid = rows[0].querySelector(".bf-item-mid").textContent;
 	const r0Btn = rows[0].querySelector(".bf-item-actions .btn").textContent.trim();
 	if (!/Profile rules|По правилам профиля/.test(r0Mid)) return "missing_profile_rules:" + r0Mid;
-	if (!/^(Add rule|Правило)$/.test(r0Btn)) return "bad_add_btn:" + r0Btn;
+	if (!/^(Add rule|Добавить правило)$/.test(r0Btn)) return "bad_add_btn:" + r0Btn;
 	const r1Mid = rows[1].querySelector(".bf-item-mid").textContent;
 	const r1Btn = rows[1].querySelector(".bf-item-actions .btn").textContent.trim();
 	if (!/Selected ports|Выбранные порты/.test(r1Mid)) return "missing_selected_ports:" + r1Mid;
-	if (!/^(Edit|Изменить)$/.test(r1Btn)) return "bad_edit_btn:" + r1Btn;
+	if (!/^(Edit rule|Редактировать правило)$/.test(r1Btn)) return "bad_edit_btn:" + r1Btn;
 	const r2Pill = rows[2].querySelector(".bf-item-mid .bf-pill")?.textContent.trim() || "";
 	const r2Sub = rows[2].querySelector(".bf-item-mid .bf-item-sub")?.textContent || "";
 	const r2Btn = rows[2].querySelector(".bf-item-actions .btn").textContent.trim();

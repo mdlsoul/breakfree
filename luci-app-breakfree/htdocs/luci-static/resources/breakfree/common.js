@@ -1411,7 +1411,7 @@ function activeDeviceRulePresentation(dev, rulesKnown, canEdit, identity) {
 			details: [],
 			action: editable ? {
 				kind: 'add',
-				label: _('Add rule', 'active_devices'),
+				label: _('Add rule'),
 				ariaLabel: title ? _('Add rule for %s').format(title) : ''
 			} : null
 		};
@@ -1444,7 +1444,7 @@ function activeDeviceRulePresentation(dev, rulesKnown, canEdit, identity) {
 		if (rule.id) {
 			action = {
 				kind: 'edit',
-				label: _('Edit'),
+				label: _('Edit rule'),
 				ariaLabel: title ? _('Edit rule for %s').format(title) : '',
 				sid: String(rule.id),
 				target: rTarget.toLowerCase(),

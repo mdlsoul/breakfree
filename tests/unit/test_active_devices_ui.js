@@ -349,7 +349,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	assert.strictEqual(textOf(collectNodes(portsMid, (n) => n.attrs?.class === 'bf-pill')[0]), 'Proxy');
 	assert.strictEqual(textOf(collectNodes(portsMid, (n) => n.attrs?.class === 'bf-item-sub')[0]), 'Selected ports · Just now');
 	const editBtn = collectNodes(portsRow, (n) => n.tag === 'button' && n.attrs?.class?.includes('bf-btn-sm'))[0];
-	assert.strictEqual(textOf(editBtn), 'Edit');
+	assert.strictEqual(textOf(editBtn), 'Edit rule');
 	assert.strictEqual(editBtn.attrs['aria-label'], 'Edit rule for work-laptop');
 }
 
@@ -386,7 +386,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	assert.strictEqual(pExact.statusLabel, '');
 	assertDeep(pExact.details, [ 'Selected ports' ]);
 	assertDeep(pExact.action, {
-		kind: 'edit', label: 'Edit', ariaLabel: 'Edit rule for work-laptop',
+		kind: 'edit', label: 'Edit rule', ariaLabel: 'Edit rule for work-laptop',
 		sid: 'acl_1', target: '02:00:00:00:00:01', match_type: 'mac'
 	});
 
@@ -403,7 +403,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	assertDeep(pDirect.badge, { label: 'Direct', tone: 'neutral' });
 	assertDeep(pDirect.details, []);
 	assert.strictEqual(pDirect.action.kind, 'edit');
-	assert.strictEqual(pDirect.action.label, 'Edit');
+	assert.strictEqual(pDirect.action.label, 'Edit rule');
 
 	// Fail-closed proxy rule -> Blocked, no "Selected ports", rule name omitted
 	const pFailClosed = bf.activeDeviceRulePresentation({
