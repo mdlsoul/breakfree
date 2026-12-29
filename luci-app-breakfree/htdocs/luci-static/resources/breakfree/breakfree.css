@@ -257,50 +257,21 @@
 	min-width: 0;
 }
 
-.bf .bf-stat-action {
-	appearance: none;
-	-webkit-appearance: none;
+.bf .bf-stat-val-row {
 	display: flex;
-	flex-direction: column;
-	align-items: stretch;
-	justify-content: flex-start;
-	width: 100%;
-	margin: 0;
-	padding: 0;
-	border: 0;
-	border-radius: var(--bf-radius);
-	background: transparent;
-	background-image: none;
-	box-shadow: none;
-	font: inherit;
-	line-height: inherit;
-	color: inherit;
-	text-align: start;
-	white-space: normal;
-	cursor: default;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 2px 8px;
+	margin-top: 4px;
 }
 
-.bf .bf-stat-action > span {
-	display: block;
+.bf .bf-stat-val-row .bf-stat-val {
+	margin-top: 0;
 }
 
-.bf .bf-stat-action:not(:disabled) {
-	cursor: pointer;
-}
-
-.bf .bf-stat-action:not(:disabled):hover {
-	background: var(--bf-soft);
-}
-
-.bf .bf-stat-action:not(:disabled):hover .bf-stat-count {
-	text-decoration: underline;
-	text-underline-offset: 2px;
-}
-
-.bf .bf-stat-chevron {
-	font-size: 0.9em;
+.bf .bf-stat-link {
+	font-size: 0.88em;
 	font-weight: 400;
-	color: var(--bf-muted);
 }
 
 .bf .bf-stat-val {

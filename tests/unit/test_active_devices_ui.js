@@ -567,6 +567,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 			this.style = {};
 			this.listeners = {};
 			this._disabled = false;
+			this.hidden = false;
 			this._textContent = '';
 			this.classList = {
 				add: (...cs) => {
@@ -586,6 +587,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 					if (v == null) continue;
 					if (k === 'click' && typeof v === 'function') this.addEventListener('click', v);
 					else if (k === 'disabled') this._disabled = Boolean(v);
+					else if (k === 'hidden') this.hidden = Boolean(v);
 					else this.attrs[k] = String(v);
 				}
 			}
@@ -824,11 +826,14 @@ String.prototype.format = function(...args) {
 	} ]);
 	doc.body.appendChild(rootEl);
 
-	const tileBtn = rootEl.querySelector('button.bf-stat-action');
-	assert.ok(tileBtn && !tileBtn.disabled, 'Active devices tile button enabled');
+	const devLink = rootEl.querySelector('button.bf-link-btn.bf-stat-link');
+	assert.ok(devLink && !devLink.disabled && !devLink.hidden, 'Active devices View link button enabled and visible');
+	assert.strictEqual(devLink.getAttribute('aria-haspopup'), 'dialog');
+	assert.strictEqual(devLink.getAttribute('aria-label'), 'View active devices');
+	assert.strictEqual(devLink.textContent, 'View');
 
 	// Open modal and resolve initial 60-device load
-	tileBtn.click();
+	devLink.click();
 	assert.strictEqual(doc.body.classList.contains('modal-overlay-active'), true, 'modal opened');
 	assert.strictEqual(doc.activeElement, modalDlg, 'dialog focused on open');
 	pendingResolve({ ok: true, rules_known: true, devices: nextDevices });
@@ -866,10 +871,10 @@ String.prototype.format = function(...args) {
 	assert.strictEqual(modalDlg.querySelectorAll('button').find((b) => b.textContent === 'Show more'), undefined, 'Show more removed');
 	assert.strictEqual(doc.activeElement, modalDlg, 'Focus restored to dialog when Show more disappears');
 
-	// Escape works after Refresh + Show more and restores focus to the tile
+	// Escape works after Refresh + Show more and restores focus to the View link
 	assert.strictEqual(pressEscape(), true, 'Escape dismissed modal via #modal_overlay');
 	assert.strictEqual(doc.body.classList.contains('modal-overlay-active'), false, 'modal hidden after Escape');
-	assert.strictEqual(doc.activeElement, tileBtn, 'focus restored to Active devices tile');
+	assert.strictEqual(doc.activeElement, devLink, 'focus restored to Active devices View link');
 
 	console.log('test_active_devices_ui.js: all assertions passed');
 })().catch((e) => {

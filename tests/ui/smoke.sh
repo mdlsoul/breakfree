@@ -130,19 +130,20 @@ assert_eval "Overview shows six numbers, without a raw Zapret2 packet count" '
 })()
 '
 
-assert_eval "Overview: Active devices tile is a dialog button with chevron" '
+assert_eval "Overview: Active devices View link button is visible and enabled with dialog semantics" '
 (() => {
-	const btn = document.querySelector(".bf-stats button.bf-stat.bf-stat-action");
-	if (!btn) return "missing_stat_action_button";
+	const btn = document.querySelector(".bf-stats button.bf-link-btn.bf-stat-link");
+	if (!btn) return "missing_stat_link_button";
 	if (btn.getAttribute("aria-haspopup") !== "dialog") return "missing_aria_haspopup";
-	if (btn.disabled) return "button_disabled";
-	const chev = btn.querySelector(".bf-stat-chevron");
-	if (!chev || chev.hidden || chev.getAttribute("aria-hidden") !== "true") return "bad_chevron";
+	if (btn.disabled || btn.hidden) return "button_unavailable";
+	if (!/^(View|Посмотреть)$/.test(btn.textContent.trim())) return "bad_link_text:" + btn.textContent.trim();
+	const aria = btn.getAttribute("aria-label") || "";
+	if (!/^(View active devices|Посмотреть активные устройства)$/.test(aria)) return "bad_aria_label:" + aria;
 	return "OK";
 })()
 '
 
-ab eval 'document.querySelector(".bf-stats button.bf-stat.bf-stat-action")?.click(); "OK"' >/dev/null
+ab eval 'document.querySelector(".bf-stats button.bf-link-btn.bf-stat-link")?.click(); "OK"' >/dev/null
 ab wait '.modal.bf-dialog .bf-active-devices button[aria-disabled="false"]' >/dev/null
 assert_eval "Overview: Active devices modal renders without overflow, focuses dialog, and isolates Close in .right" '
 (() => {
@@ -200,14 +201,14 @@ assert_eval "Overview: Refresh keeps focus inside Active devices modal after res
 })()
 '
 
-# Escape after Refresh closes Active devices modal and restores focus to the Active devices tile
+# Escape after Refresh closes Active devices modal and restores focus to the Active devices View link
 ab press Escape >/dev/null
 ab wait 250 >/dev/null
-assert_eval "Overview: Escape after Refresh dismisses Active devices modal and restores focus to the tile" '
+assert_eval "Overview: Escape after Refresh dismisses Active devices modal and restores focus to the View link" '
 (() => {
 	if (document.body.classList.contains("modal-overlay-active")) return "modal_still_open";
-	const tile = document.querySelector(".bf-stats button.bf-stat.bf-stat-action");
-	return document.activeElement === tile ? "OK" : ("focus=" + (document.activeElement?.tagName || "none"));
+	const link = document.querySelector(".bf-stats button.bf-link-btn.bf-stat-link");
+	return document.activeElement === link ? "OK" : ("focus=" + (document.activeElement?.tagName || "none"));
 })()
 '
 
@@ -256,7 +257,7 @@ ab eval '
 			return res;
 		});
 	};
-	document.querySelector(".bf-stats button.bf-stat.bf-stat-action")?.click();
+	document.querySelector(".bf-stats button.bf-link-btn.bf-stat-link")?.click();
 	return "OK";
 })()
 ' >/dev/null
@@ -345,11 +346,11 @@ assert_eval "Overview: Show more keeps focus inside modal across rebuild and rem
 ab eval 'if (window.__bfOrigRequest) { L.Request.request = window.__bfOrigRequest; delete window.__bfOrigRequest; } "OK"' >/dev/null
 ab press Escape >/dev/null
 ab wait 250 >/dev/null
-assert_eval "Overview: Escape after Show more dismisses modal and restores focus to the tile" '
+assert_eval "Overview: Escape after Show more dismisses modal and restores focus to the View link" '
 (() => {
 	if (document.body.classList.contains("modal-overlay-active")) return "modal_still_open";
-	const tile = document.querySelector(".bf-stats button.bf-stat.bf-stat-action");
-	return document.activeElement === tile ? "OK" : ("focus=" + (document.activeElement?.tagName || "none"));
+	const link = document.querySelector(".bf-stats button.bf-link-btn.bf-stat-link");
+	return document.activeElement === link ? "OK" : ("focus=" + (document.activeElement?.tagName || "none"));
 })()
 '
 
