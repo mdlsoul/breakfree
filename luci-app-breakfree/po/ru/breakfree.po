@@ -5868,9 +5868,6 @@ msgstr "%d с назад"
 msgid "%d min ago"
 msgstr "%d мин назад"
 
-msgid "View"
-msgstr "Открыть"
-
 msgid "View active devices"
 msgstr "Открыть активные устройства"
 

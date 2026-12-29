@@ -257,23 +257,6 @@
 	min-width: 0;
 }
 
-.bf .bf-stat-val-row {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: baseline;
-	gap: 2px 8px;
-	margin-top: 4px;
-}
-
-.bf .bf-stat-val-row .bf-stat-val {
-	margin-top: 0;
-}
-
-.bf .bf-stat-link {
-	font-size: 0.88em;
-	font-weight: 400;
-}
-
 .bf .bf-stat-val {
 	margin-top: 4px;
 	font-size: 1.15rem;
@@ -282,6 +265,54 @@
 	color: var(--bf-title);
 	font-variant-numeric: tabular-nums;
 	overflow-wrap: anywhere;
+}
+
+.bf .bf-stat-btn {
+	appearance: none;
+	-webkit-appearance: none;
+	display: inline-flex;
+	align-items: baseline;
+	gap: 5px;
+	max-width: 100%;
+	margin: 4px 0 0;
+	padding: 0;
+	border: 0;
+	border-radius: var(--bf-radius);
+	background: none;
+	background-image: none;
+	box-shadow: none;
+	font-family: inherit;
+	text-align: start;
+	cursor: default;
+}
+
+.bf .bf-stat-btn:disabled {
+	opacity: 1;
+}
+
+.bf .bf-stat-btn:not(:disabled) {
+	cursor: pointer;
+}
+
+.bf .bf-stat-btn:not(:disabled):hover .bf-stat-count {
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
+
+.bf .bf-stat-btn:focus-visible {
+	outline: 2px solid var(--primary-color-high, #2563eb);
+	outline-offset: 2px;
+}
+
+.bf .bf-stat-chevron {
+	color: var(--primary-color-high, #3b82f6);
+	font-weight: 600;
+	font-size: 1.1em;
+	line-height: 1;
+}
+
+.bf .bf-stat-chevron[hidden] {
+	display: none;
 }
 
 .bf .bf-stat-sub {

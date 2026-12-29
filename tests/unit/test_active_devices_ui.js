@@ -826,14 +826,15 @@ String.prototype.format = function(...args) {
 	} ]);
 	doc.body.appendChild(rootEl);
 
-	const devLink = rootEl.querySelector('button.bf-link-btn.bf-stat-link');
-	assert.ok(devLink && !devLink.disabled && !devLink.hidden, 'Active devices View link button enabled and visible');
-	assert.strictEqual(devLink.getAttribute('aria-haspopup'), 'dialog');
-	assert.strictEqual(devLink.getAttribute('aria-label'), 'View active devices');
-	assert.strictEqual(devLink.textContent, 'View');
+	const devBtn = rootEl.querySelector('button.bf-stat-val.bf-stat-btn');
+	assert.ok(devBtn && !devBtn.disabled, 'Active devices count button enabled');
+	assert.strictEqual(devBtn.getAttribute('aria-haspopup'), 'dialog');
+	assert.strictEqual(devBtn.getAttribute('aria-label'), 'View active devices');
+	const chev = devBtn.querySelector('.bf-stat-chevron');
+	assert.ok(chev && !chev.hidden && chev.getAttribute('aria-hidden') === 'true', 'chevron visible and aria-hidden');
 
 	// Open modal and resolve initial 60-device load
-	devLink.click();
+	devBtn.click();
 	assert.strictEqual(doc.body.classList.contains('modal-overlay-active'), true, 'modal opened');
 	assert.strictEqual(doc.activeElement, modalDlg, 'dialog focused on open');
 	pendingResolve({ ok: true, rules_known: true, devices: nextDevices });
@@ -871,10 +872,10 @@ String.prototype.format = function(...args) {
 	assert.strictEqual(modalDlg.querySelectorAll('button').find((b) => b.textContent === 'Show more'), undefined, 'Show more removed');
 	assert.strictEqual(doc.activeElement, modalDlg, 'Focus restored to dialog when Show more disappears');
 
-	// Escape works after Refresh + Show more and restores focus to the View link
+	// Escape works after Refresh + Show more and restores focus to the count button
 	assert.strictEqual(pressEscape(), true, 'Escape dismissed modal via #modal_overlay');
 	assert.strictEqual(doc.body.classList.contains('modal-overlay-active'), false, 'modal hidden after Escape');
-	assert.strictEqual(doc.activeElement, devLink, 'focus restored to Active devices View link');
+	assert.strictEqual(doc.activeElement, devBtn, 'focus restored to Active devices count button');
 
 	console.log('test_active_devices_ui.js: all assertions passed');
 })().catch((e) => {

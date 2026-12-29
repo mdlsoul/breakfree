@@ -152,17 +152,16 @@ return view.extend({
 		const statRateSubEl = E('div', { 'class': 'bf-stat-sub' });
 		const statConnEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
 		const statConnSubEl = E('div', { 'class': 'bf-stat-sub' });
-		const statDevValEl = E('span', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
-		const statDevLink = E('button', {
+		const statDevCountEl = E('span', { 'class': 'bf-stat-count' }, [ bf.text('-') ]);
+		const statDevChevEl = E('span', { 'class': 'bf-stat-chevron', 'aria-hidden': 'true', 'hidden': 'hidden' }, [ bf.text('›') ]);
+		const statDevBtn = E('button', {
 			'type': 'button',
-			'class': 'bf-link-btn bf-stat-link',
+			'class': 'bf-stat-val bf-stat-btn',
 			'aria-haspopup': 'dialog',
 			'aria-label': _('View active devices'),
-			'hidden': 'hidden',
 			'disabled': 'disabled',
-			'click': () => openActiveDevicesModal(statDevLink)
-		}, [ bf.text(_('View')) ]);
-		const statDevEl = E('div', { 'class': 'bf-stat-val-row' }, [ statDevValEl, statDevLink ]);
+			'click': () => openActiveDevicesModal(statDevBtn)
+		}, [ statDevCountEl, statDevChevEl ]);
 		const statMemEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
 		const statMemSubEl = E('div', { 'class': 'bf-stat-sub' });
 		const statBlockedEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
@@ -185,7 +184,7 @@ return view.extend({
 			]),
 			E('div', { 'class': 'bf-stat' }, [
 				E('div', { 'class': 'bf-meta' }, [ bf.text(_('Active devices')) ]),
-				statDevEl,
+				statDevBtn,
 				E('div', { 'class': 'bf-stat-sub' }, [ bf.text(_('in the last 5 minutes')) ])
 			]),
 			E('div', { 'class': 'bf-stat' }, [
@@ -224,7 +223,7 @@ return view.extend({
 			const dismiss = () => {
 				dismissed = true;
 				ui.hideModal();
-				if (triggerEl && triggerEl.isConnected && !triggerEl.disabled && !triggerEl.hidden)
+				if (triggerEl && triggerEl.isConnected && !triggerEl.disabled)
 					triggerEl.focus();
 			};
 
@@ -1453,16 +1452,16 @@ return view.extend({
 
 			if (proxyUp && ctr.ok && ctr.active_devices != null) {
 				const devN = Number(ctr.active_devices || 0);
-				statDevValEl.textContent = bf.fmtCount(devN);
-				statDevValEl.title = bf.countTitle(devN);
-				statDevLink.hidden = false;
-				statDevLink.disabled = false;
+				statDevCountEl.textContent = bf.fmtCount(devN);
+				statDevBtn.title = bf.countTitle(devN);
+				statDevChevEl.hidden = false;
+				statDevBtn.disabled = false;
 			}
 			else {
-				statDevValEl.textContent = '-';
-				statDevValEl.title = '';
-				statDevLink.hidden = true;
-				statDevLink.disabled = true;
+				statDevCountEl.textContent = '-';
+				statDevBtn.title = '';
+				statDevChevEl.hidden = true;
+				statDevBtn.disabled = true;
 			}
 
 			const mem = live.memory || {};
