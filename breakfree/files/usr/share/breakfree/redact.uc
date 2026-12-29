@@ -154,9 +154,10 @@ function redact_json(obj, parent_key) {
 function redact_macs(text) {
 	if (type(text) != 'string' || index(text, ':') < 0)
 		return text;
-	return replace(text, /[0-9a-zA-Z]*(:[0-9a-zA-Z]*){5,}/g, (tok) =>
-		match(tok, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i) ? '[MAC]' : tok
-	);
+	return replace(text, /[0-9a-zA-Z]*(:[0-9a-zA-Z]*){5,}/g, (tok) => {
+		let m = match(tok, /^([0-9a-zA-Z]*[g-zG-Z][0-9a-zA-Z]*:)?(([0-9a-f]{2}:){5}[0-9a-f]{2})(:?)$/i);
+		return m ? `${m[1] || ''}[MAC]${m[4] || ''}` : tok;
+	});
 }
 
 function redact_text(text, literals) {

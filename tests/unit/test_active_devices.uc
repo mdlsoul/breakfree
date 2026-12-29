@@ -222,12 +222,16 @@ let sample = join('\n', [
 	'mac1=02:00:5e:10:20:30 mac2=AA:BB:CC:DD:EE:FF',
 	'pair=02:00:00:00:00:01,02:00:00:00:00:02',
 	"uci='02:00:00:00:00:03' json=\"02:00:00:00:00:04\"",
+	'STA 02:00:5e:10:20:31: associated',
+	'mac:02:00:5e:10:20:31 label2:AA:BB:CC:DD:EE:11:',
 	'v6_full=2001:0db8:11:22:33:44:55:66',
 	'v6_short=2001:db8::42',
 	'v6_all2=11:22:33:44:55:66:77:88',
 	'v6_ll=fe80::11:22:33:44:55:66',
 	'v6_lead=::11:22:33:44:55:66',
 	'v6_trail=11:22:33:44:55:66::1',
+	'v6_trail_empty=11:22:33:44:55:66::',
+	'v6_hex_pfx=dead:11:22:33:44:55:66',
 	'v6_br=[2001:db8:11:22:33:44:55:66]:443',
 	'v6_cidr=2001:db8:11:22:33:44:55:66/64',
 	'ts=2026-12-29T12:34:56 hex7=01:02:03:04:05:06:07 wide1=0011:22:33:44:55:66 wide2=11:22:33:44:55:6677'
@@ -236,6 +240,8 @@ let scrubbed = red.redact_text(sample, []);
 assert_true(index(scrubbed, 'mac1=[MAC] mac2=[MAC]') >= 0, 'lower and upper MACs masked');
 assert_true(index(scrubbed, 'pair=[MAC],[MAC]') >= 0, 'adjacent comma-separated MACs both masked');
 assert_true(index(scrubbed, "uci='[MAC]' json=\"[MAC]\"") >= 0, 'quoted MACs masked');
+assert_true(index(scrubbed, 'STA [MAC]: associated') >= 0, 'MAC with trailing colon masked');
+assert_true(index(scrubbed, 'mac:[MAC] label2:[MAC]:') >= 0, 'MAC with non-hex label prefix masked');
 for (let keep in [
 	'v6_full=2001:0db8:11:22:33:44:55:66',
 	'v6_short=2001:db8::42',
@@ -243,6 +249,8 @@ for (let keep in [
 	'v6_ll=fe80::11:22:33:44:55:66',
 	'v6_lead=::11:22:33:44:55:66',
 	'v6_trail=11:22:33:44:55:66::1',
+	'v6_trail_empty=11:22:33:44:55:66::',
+	'v6_hex_pfx=dead:11:22:33:44:55:66',
 	'v6_br=[2001:db8:11:22:33:44:55:66]:443',
 	'v6_cidr=2001:db8:11:22:33:44:55:66/64',
 	'ts=2026-12-29T12:34:56',

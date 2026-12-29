@@ -1637,6 +1637,11 @@
 	text-align: center;
 }
 
+.bf.bf-active-devices .btn[aria-disabled="true"] {
+	opacity: 0.6;
+	cursor: not-allowed;
+}
+
 .bf.bf-active-devices .bf-pill {
 	max-width: 100%;
 	border-radius: 12px;

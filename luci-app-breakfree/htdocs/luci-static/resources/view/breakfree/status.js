@@ -260,12 +260,20 @@ return view.extend({
 				window.location.href = bf.link('rules', ok ? 'devices/open' : 'devices');
 			};
 
+			let targetDlg = null;
+
 			const isModalOpen = () => !dismissed && modalRoot.isConnected && document.body.classList.contains('modal-overlay-active');
+
+			const ensureModalFocus = () => {
+				if (targetDlg && document.activeElement !== targetDlg && !targetDlg.contains(document.activeElement))
+					targetDlg.focus({ preventScroll: true });
+			};
 
 			const renderModalBody = () => {
 				if (!isModalOpen())
 					return;
-				refreshBtn.disabled = loading;
+				const focusInMore = moreSlot.contains(document.activeElement);
+				refreshBtn.setAttribute('aria-disabled', loading ? 'true' : 'false');
 
 				if (!snapshot) {
 					updatedEl.textContent = '';
@@ -291,6 +299,7 @@ return view.extend({
 						]);
 						dom.content(bodySlot, []);
 					}
+					ensureModalFocus();
 					return;
 				}
 
@@ -310,6 +319,7 @@ return view.extend({
 						])
 					]);
 					dom.content(moreSlot, []);
+					ensureModalFocus();
 					return;
 				}
 
@@ -328,21 +338,28 @@ return view.extend({
 				]);
 
 				if (snapshot.devices.length > visibleCount) {
+					const showMoreBtn = E('button', {
+						'type': 'button',
+						'class': 'btn bf-btn-sm',
+						'click': () => {
+							visibleCount += 25;
+							renderModalBody();
+						}
+					}, [ bf.text(_('Show more')) ]);
 					dom.content(moreSlot, [
-						E('div', { 'class': 'bf-pagination' }, [
-							E('button', {
-								'type': 'button',
-								'class': 'btn bf-btn-sm',
-								'click': () => {
-									visibleCount += 25;
-									renderModalBody();
-								}
-							}, [ bf.text(_('Show more')) ])
-						])
+						E('div', { 'class': 'bf-pagination' }, [ showMoreBtn ])
 					]);
+					if (focusInMore)
+						showMoreBtn.focus({ preventScroll: true });
+					else
+						ensureModalFocus();
 				}
 				else {
 					dom.content(moreSlot, []);
+					if (focusInMore && targetDlg)
+						targetDlg.focus({ preventScroll: true });
+					else
+						ensureModalFocus();
 				}
 			};
 
@@ -392,7 +409,7 @@ return view.extend({
 			};
 
 			const dlg = ui.showModal(_('Active devices'), [ modalRoot ], 'bf-dialog');
-			const targetDlg = (dlg && typeof dlg.focus === 'function') ? dlg : modalRoot.closest?.('.modal');
+			targetDlg = (dlg && typeof dlg.focus === 'function') ? dlg : modalRoot.closest?.('.modal');
 			if (targetDlg) {
 				if (!targetDlg.hasAttribute('tabindex'))
 					targetDlg.setAttribute('tabindex', '-1');

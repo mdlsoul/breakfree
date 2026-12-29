@@ -143,8 +143,7 @@ assert_eval "Overview: Active devices tile is a dialog button with chevron" '
 '
 
 ab eval 'document.querySelector(".bf-stats button.bf-stat.bf-stat-action")?.click(); "OK"' >/dev/null
-ab wait ".modal.bf-dialog .bf-active-devices" >/dev/null
-ab wait 500 >/dev/null
+ab wait '.modal.bf-dialog .bf-active-devices button[aria-disabled="false"]' >/dev/null
 assert_eval "Overview: Active devices modal renders without overflow, focuses dialog, and isolates Close in .right" '
 (() => {
 	const dlg = document.querySelector(".modal.bf-dialog");
@@ -176,10 +175,111 @@ assert_eval "Overview: Active devices modal has zero horizontal overflow at 375p
 ab set viewport 1280 860 >/dev/null
 ab wait 150 >/dev/null
 
-# Escape closes Active devices modal and restores focus to the Active devices tile
+# Refresh inside Active devices modal must stay focusable while loading and keep focus inside modal so Escape still works
+assert_eval "Overview: Refresh keeps focus on button via aria-disabled while loading" '
+(() => {
+	const btn = Array.from(document.querySelectorAll(".modal.bf-dialog .bf-active-devices button"))
+		.find((b) => /Refresh|Обновить/.test(b.textContent));
+	if (!btn) return "missing_refresh";
+	btn.focus();
+	btn.click();
+	if (btn.disabled) return "refresh_natively_disabled";
+	if (btn.getAttribute("aria-disabled") !== "true") return "missing_aria_disabled";
+	if (document.activeElement !== btn) return "focus_lost_while_loading:" + (document.activeElement?.tagName || "none");
+	return "OK";
+})()
+'
+ab wait '.modal.bf-dialog .bf-active-devices button[aria-disabled="false"]' >/dev/null
+assert_eval "Overview: Refresh keeps focus inside Active devices modal after response" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	if (!dlg || !document.body.classList.contains("modal-overlay-active")) return "modal_not_open";
+	return (dlg === document.activeElement || dlg.contains(document.activeElement))
+		? "OK"
+		: ("focus_escaped=" + (document.activeElement?.tagName || "none"));
+})()
+'
+
+# Escape after Refresh closes Active devices modal and restores focus to the Active devices tile
 ab press Escape >/dev/null
 ab wait 250 >/dev/null
-assert_eval "Overview: Escape dismisses Active devices modal and restores focus to the tile" '
+assert_eval "Overview: Escape after Refresh dismisses Active devices modal and restores focus to the tile" '
+(() => {
+	if (document.body.classList.contains("modal-overlay-active")) return "modal_still_open";
+	const tile = document.querySelector(".bf-stats button.bf-stat.bf-stat-action");
+	return document.activeElement === tile ? "OK" : ("focus=" + (document.activeElement?.tagName || "none"));
+})()
+'
+
+# Show more with >50 devices must keep focus inside modal across both rebuild and removal so Escape still works
+ab eval '
+(() => {
+	window.__bfOrigRequest = L.Request.request;
+	const devs = Array.from({ length: 55 }, (_, i) => {
+		const h = (i + 1).toString(16).padStart(2, "0");
+		return {
+			mac: "02:00:5e:00:00:" + h,
+			hostname: "smoke-dev-" + (i + 1),
+			ipv4: ["192.168.1." + (100 + i)],
+			ipv6: [],
+			age_s: i + 1,
+			rule: null,
+			mixed: false
+		};
+	});
+	L.Request.request = function(target, options) {
+		const raw = options && options.content;
+		let parsed = raw;
+		if (typeof raw === "string") {
+			try { parsed = JSON.parse(raw); } catch (e) { parsed = null; }
+		}
+		const reqs = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
+		const ids = new Set(reqs
+			.filter((r) => Array.isArray(r?.params) && r.params[1] === "luci.breakfree" && r.params[2] === "active_devices")
+			.map((r) => r.id));
+		return window.__bfOrigRequest.call(this, target, options).then((res) => {
+			if (!ids.size) return res;
+			const origJson = res.json.bind(res);
+			const patch = (item) => (item && ids.has(item.id))
+				? Object.assign({}, item, { result: [0, { ok: true, rules_known: true, devices: devs }] })
+				: item;
+			const apply = (body) => Array.isArray(body) ? body.map(patch) : patch(body);
+			res.json = () => {
+				const body = origJson();
+				return (body && typeof body.then === "function") ? body.then(apply) : apply(body);
+			};
+			return res;
+		});
+	};
+	document.querySelector(".bf-stats button.bf-stat.bf-stat-action")?.click();
+	return "OK";
+})()
+' >/dev/null
+ab wait '.modal.bf-dialog .bf-active-devices .bf-pagination button' >/dev/null
+assert_eval "Overview: Show more keeps focus inside modal across rebuild and removal" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	const btn1 = dlg?.querySelector(".bf-active-devices .bf-pagination button");
+	if (!dlg || !btn1) return "missing_show_more_1";
+	if (dlg.querySelectorAll(".bf-active-devices .bf-item-wrap").length !== 25) return "bad_initial_count";
+	btn1.focus();
+	btn1.click();
+	const btn2 = dlg.querySelector(".bf-active-devices .bf-pagination button");
+	if (!btn2 || btn2 === btn1) return "missing_show_more_2";
+	if (dlg.querySelectorAll(".bf-active-devices .bf-item-wrap").length !== 50) return "bad_second_count";
+	if (document.activeElement !== btn2) return "focus_lost_after_first_show_more:" + (document.activeElement?.tagName || "none");
+	btn2.click();
+	if (dlg.querySelector(".bf-active-devices .bf-pagination button")) return "show_more_not_removed";
+	if (dlg.querySelectorAll(".bf-active-devices .bf-item-wrap").length !== 55) return "bad_final_count";
+	if (document.activeElement !== dlg && !dlg.contains(document.activeElement))
+		return "focus_lost_after_final_show_more:" + (document.activeElement?.tagName || "none");
+	return "OK";
+})()
+'
+ab eval 'if (window.__bfOrigRequest) { L.Request.request = window.__bfOrigRequest; delete window.__bfOrigRequest; } "OK"' >/dev/null
+ab press Escape >/dev/null
+ab wait 250 >/dev/null
+assert_eval "Overview: Escape after Show more dismisses modal and restores focus to the tile" '
 (() => {
 	if (document.body.classList.contains("modal-overlay-active")) return "modal_still_open";
 	const tile = document.querySelector(".bf-stats button.bf-stat.bf-stat-action");

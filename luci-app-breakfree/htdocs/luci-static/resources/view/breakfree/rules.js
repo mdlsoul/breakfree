@@ -1554,8 +1554,6 @@ return view.extend({
 		root.appendChild(listsPanel);
 		root.appendChild(devicesPanel);
 
-		renderAll();
-
 		document.addEventListener('click', (ev) => {
 			if (!ev.target.closest('.bf-menu')) closeMenus();
 		});
@@ -1609,6 +1607,7 @@ return view.extend({
 			handleDeviceOpenIntent();
 		}
 		else {
+			renderAll();
 			const hm = (window.location.hash || '').match(/edit=([A-Za-z0-9_]+)/);
 			if (hm && uci.get('breakfree', hm[1])) {
 				setTimeout(() => openRuleModal(hm[1]), 120);

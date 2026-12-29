@@ -994,7 +994,7 @@ function parse_ip_cidr(raw) {
 	let slash = index(s, '/');
 	let ip_str = (slash >= 0) ? substr(s, 0, slash) : s;
 	let pfx_str = (slash >= 0) ? substr(s, slash + 1) : null;
-	if (ip_str == '' || index(ip_str, '/') >= 0) return null;
+	if (ip_str == '') return null;
 	let bytes = iptoarr(ip_str);
 	if (type(bytes) != 'array' || (length(bytes) != 4 && length(bytes) != 16))
 		return null;

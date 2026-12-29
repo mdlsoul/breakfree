@@ -452,4 +452,329 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	);
 }
 
-console.log('test_active_devices_ui.js: all assertions passed');
+// 7. status.js modal focus preservation across Refresh and Show more (ensuring LuCI Escape works)
+(async () => {
+	const statusSrc = fs.readFileSync(
+		path.join(__dirname, '../../luci-app-breakfree/htdocs/luci-static/resources/view/breakfree/status.js'),
+		'utf8'
+	);
+
+	class MockNode {
+		constructor(tag, attrs, children) {
+			this.tag = tag;
+			this.tagName = String(tag || '').toUpperCase();
+			this.attrs = {};
+			this.children = [];
+			this.parentNode = null;
+			this.style = {};
+			this.listeners = {};
+			this._disabled = false;
+			this._textContent = '';
+			this.classList = {
+				add: (...cs) => {
+					const cur = new Set(String(this.attrs.class || '').split(/\s+/).filter(Boolean));
+					for (const c of cs) cur.add(c);
+					this.attrs.class = Array.from(cur).join(' ');
+				},
+				remove: (...cs) => {
+					const cur = new Set(String(this.attrs.class || '').split(/\s+/).filter(Boolean));
+					for (const c of cs) cur.delete(c);
+					this.attrs.class = Array.from(cur).join(' ');
+				},
+				contains: (c) => String(this.attrs.class || '').split(/\s+/).includes(c)
+			};
+			if (attrs) {
+				for (const [ k, v ] of Object.entries(attrs)) {
+					if (v == null) continue;
+					if (k === 'click' && typeof v === 'function') this.addEventListener('click', v);
+					else if (k === 'disabled') this._disabled = Boolean(v);
+					else this.attrs[k] = String(v);
+				}
+			}
+			for (const ch of [].concat(children || [])) {
+				if (ch != null) this.appendChild(ch);
+			}
+		}
+		get isConnected() {
+			let cur = this;
+			while (cur) {
+				if (cur === doc.body) return true;
+				cur = cur.parentNode;
+			}
+			return false;
+		}
+		get disabled() { return this._disabled; }
+		set disabled(v) {
+			this._disabled = Boolean(v);
+			// Real browsers blur a focused element when it becomes disabled
+			if (this._disabled && doc.activeElement === this)
+				doc.activeElement = doc.body;
+		}
+		get textContent() {
+			if (this.children.length) return this.children.map((c) => c.textNode ? c.value : c.textContent).join('');
+			return this._textContent;
+		}
+		set textContent(v) {
+			this.children = [];
+			this._textContent = String(v ?? '');
+		}
+		appendChild(child) {
+			if (child && typeof child === 'object') {
+				if (child.parentNode) child.parentNode.removeChild(child);
+				child.parentNode = this;
+			}
+			this.children.push(child);
+			return child;
+		}
+		removeChild(child) {
+			const idx = this.children.indexOf(child);
+			if (idx >= 0) {
+				this.children.splice(idx, 1);
+				if (child && typeof child === 'object') {
+					if (child === doc.activeElement || (typeof child.contains === 'function' && child.contains(doc.activeElement)))
+						doc.activeElement = doc.body;
+					child.parentNode = null;
+				}
+			}
+		}
+		contains(other) {
+			let cur = other;
+			while (cur) {
+				if (cur === this) return true;
+				cur = cur.parentNode;
+			}
+			return false;
+		}
+		setAttribute(k, v) { this.attrs[k] = String(v); }
+		getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+		hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+		removeAttribute(k) { delete this.attrs[k]; }
+		addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+		focus() {
+			if (!this._disabled)
+				doc.activeElement = this;
+		}
+		click() {
+			if (this._disabled) return;
+			this.focus();
+			for (const fn of (this.listeners.click || []))
+				fn({ currentTarget: this, target: this, preventDefault: () => {} });
+		}
+		closest(sel) {
+			let cur = this;
+			while (cur) {
+				if (matchesSel(cur, sel)) return cur;
+				cur = cur.parentNode;
+			}
+			return null;
+		}
+		querySelectorAll(sel) {
+			const out = [];
+			const walk = (n) => {
+				for (const c of (n.children || [])) {
+					if (c && !c.textNode) {
+						if (matchesSel(c, sel)) out.push(c);
+						walk(c);
+					}
+				}
+			};
+			walk(this);
+			return out;
+		}
+		querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+	}
+
+	function matchesSel(node, sel) {
+		for (const part of sel.split(',').map((s) => s.trim())) {
+			const m = part.match(/^([a-z0-9]*)((?:\.[A-Za-z0-9_-]+)*)$/i);
+			if (!m) continue;
+			if (m[1] && node.tag.toLowerCase() !== m[1].toLowerCase()) continue;
+			const cls = m[2] ? m[2].slice(1).split('.') : [];
+			if (cls.every((c) => node.classList.contains(c))) return true;
+		}
+		return false;
+	}
+
+	const doc = {
+		body: null,
+		activeElement: null,
+		head: null,
+		createTextNode: (s) => ({ textNode: true, value: String(s), parentNode: null }),
+		addEventListener: () => {},
+		removeEventListener: () => {},
+		querySelectorAll: () => [],
+		querySelector: () => null
+	};
+	doc.body = new MockNode('body');
+	doc.activeElement = doc.body;
+	const modalOverlay = new MockNode('div', { id: 'modal_overlay', tabindex: '-1' });
+	const modalDlg = new MockNode('div', { class: 'modal' });
+	modalOverlay.appendChild(modalDlg);
+	doc.body.appendChild(modalOverlay);
+
+	const domMock = {
+		content: (node, kids) => {
+			while (node.children.length) node.removeChild(node.children[0]);
+			for (const c of [].concat(kids || [])) {
+				if (c != null) node.appendChild(c);
+			}
+		}
+	};
+	const uiMock = {
+		showModal: (title, kids, ...classes) => {
+			modalDlg.attrs.class = [ 'modal', ...classes ].join(' ');
+			domMock.content(modalDlg, [ new MockNode('h4', {}, [ doc.createTextNode(title) ]), ...[].concat(kids || []) ]);
+			doc.body.classList.add('modal-overlay-active');
+			modalOverlay.focus();
+			return modalDlg;
+		},
+		hideModal: () => {
+			doc.body.classList.remove('modal-overlay-active');
+		}
+	};
+
+	// Simulates LuCI ui.js cancelModal attached on #modal_overlay (fires ONLY when focus is inside modalOverlay)
+	const pressEscape = () => {
+		if (!modalOverlay.contains(doc.activeElement))
+			return false;
+		const rightDiv = modalOverlay.querySelector('.right');
+		const btn = rightDiv ? rightDiv.querySelector('button') : null;
+		if (btn) {
+			btn.click();
+			return true;
+		}
+		return false;
+	};
+
+	const makeDevices = (count) => Array.from({ length: count }, (_, i) => ({
+		mac: `02:00:00:00:${String(Math.floor(i / 256)).padStart(2, '0')}:${String(i % 256).padStart(2, '0')}`,
+		hostname: `dev-${i + 1}`,
+		ipv4: [ `192.168.1.${(i % 250) + 2}` ],
+		ipv6: [],
+		age_s: i,
+		rule: null,
+		mixed: false
+	}));
+
+	let pendingResolve = null;
+	let rpcCalls = 0;
+	let nextDevices = makeDevices(60);
+	const bfMock = Object.assign({}, bf, {
+		loadCss: () => {},
+		callPackagesStatus: () => Promise.resolve({ ok: false }),
+		callStatus: () => Promise.resolve({}),
+		callStatusLive: () => Promise.resolve({}),
+		callActiveDevices: () => {
+			rpcCalls++;
+			return new Promise((resolve) => { pendingResolve = resolve; });
+		},
+		createPendingBar: () => ({ el: new MockNode('div'), refresh: () => Promise.resolve(0), rollback: { refresh: () => {} } }),
+		feedback: () => new MockNode('div'),
+		kv: () => new MockNode('dl'),
+		section: (_t, kids) => new MockNode('section', {}, kids),
+		dot: (lbl) => new MockNode('span', {}, [ doc.createTextNode(lbl) ]),
+		computeHealth: () => ({ tone: 'ok', sub: '', showSub: false }),
+		computeUsedNodes: () => ({}),
+		filterOverviewWarnings: () => [],
+		pollVisible: () => {},
+		text: (s) => doc.createTextNode(s == null ? '' : String(s)),
+		renderActiveDeviceRow: (dev) => new MockNode('div', { class: 'bf-item-wrap' }, [
+			new MockNode('div', { class: 'bf-item bf-item-no-check' }, [ doc.createTextNode(dev.hostname || dev.mac) ])
+		])
+	});
+
+	let viewDef = null;
+	const statusSandbox = {
+		console, setTimeout, clearTimeout,
+		_: (s) => String(s),
+		E: (tag, attrs, kids) => new MockNode(tag, attrs, kids),
+		L: { url: (...p) => '/' + p.join('/'), resource: (p) => '/res/' + p, hasViewPermission: () => true },
+		window: { innerWidth: 1280, location: { href: '' }, addEventListener: () => {} },
+		document: doc,
+		rpc: { declare: () => () => Promise.resolve({}) },
+		poll: { add: () => {} },
+		dom: domMock,
+		uci: { get: () => null, sections: () => [], load: () => Promise.resolve() },
+		ui: uiMock,
+		bf: bfMock,
+		view: { extend: (o) => { viewDef = o; return o; } }
+	};
+
+	const statusWrapped = `
+String.prototype.format = function(...args) {
+	let i = 0;
+	return this.replace(/%[sd]/g, (m) => {
+		const v = args[i++];
+		return m === '%d' ? String(Number(v)) : String(v);
+	});
+};
+(function(){\n` + statusSrc.replace(/^'require[^']*';\s*/gm, '') + '\n})()';
+	vm.runInNewContext(statusWrapped, statusSandbox);
+
+	const rootEl = viewDef.render([ {
+		live: {
+			proxy: { up: true, core: 'xray', uptime_sec: 120, connections: { total: 2, tcp: 2, udp: 0 } },
+			counters: { ok: true, active_devices: 60, tproxy_bytes: 100, tproxy_up_bytes: 40, tproxy_down_bytes: 60, blocked_packets: 0 },
+			killswitch: { enabled: true, active: true, mode: 'per_service' },
+			memory: { rss_kb: 1024, available_kb: 2048, total_kb: 4096 },
+			active_profile: 'selective'
+		},
+		status: { errors: [], warnings: [], rules: [] },
+		profiles: [ { id: 'selective', name: 'Selective', default_action: 'direct' } ],
+		nodes: [],
+		balancers: []
+	} ]);
+	doc.body.appendChild(rootEl);
+
+	const tileBtn = rootEl.querySelector('button.bf-stat-action');
+	assert.ok(tileBtn && !tileBtn.disabled, 'Active devices tile button enabled');
+
+	// Open modal and resolve initial 60-device load
+	tileBtn.click();
+	assert.strictEqual(doc.body.classList.contains('modal-overlay-active'), true, 'modal opened');
+	assert.strictEqual(doc.activeElement, modalDlg, 'dialog focused on open');
+	pendingResolve({ ok: true, rules_known: true, devices: nextDevices });
+	await Promise.resolve();
+	await Promise.resolve();
+
+	// Refresh keeps focus on Refresh button (via aria-disabled, NOT disabled), ignores second click while loading
+	const refreshBtn = modalDlg.querySelectorAll('button').find((b) => b.textContent === 'Refresh');
+	assert.ok(refreshBtn, 'Refresh button found');
+	refreshBtn.click();
+	assert.strictEqual(rpcCalls, 2, 'Refresh triggered RPC');
+	assert.strictEqual(refreshBtn.disabled, false, 'Refresh stays natively focusable while loading');
+	assert.strictEqual(refreshBtn.getAttribute('aria-disabled'), 'true', 'Refresh marks aria-disabled=true while loading');
+	assert.strictEqual(doc.activeElement, refreshBtn, 'Focus stays on Refresh while loading (not dropped to body)');
+	refreshBtn.click();
+	assert.strictEqual(rpcCalls, 2, 'Re-entrant Refresh click ignored while loading');
+	pendingResolve({ ok: true, rules_known: true, devices: nextDevices });
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.strictEqual(refreshBtn.getAttribute('aria-disabled'), 'false', 'Refresh clears aria-disabled after load');
+	assert.ok(modalOverlay.contains(doc.activeElement), 'Focus remains inside modal after Refresh resolves');
+
+	// Show more (25 -> 50): detached button hands focus to the new Show more button
+	const showMore1 = modalDlg.querySelectorAll('button').find((b) => b.textContent === 'Show more');
+	assert.ok(showMore1, 'Show more button present for 60 devices');
+	showMore1.click();
+	assert.strictEqual(modalDlg.querySelectorAll('.bf-item-wrap').length, 50, 'Show more expanded to 50 rows');
+	const showMore2 = modalDlg.querySelectorAll('button').find((b) => b.textContent === 'Show more');
+	assert.ok(showMore2 && showMore2 !== showMore1, 'New Show more button rendered');
+	assert.strictEqual(doc.activeElement, showMore2, 'Focus moved to new Show more button');
+
+	// Show more (50 -> 60): button disappears, focus returns to modalDlg (NOT document.body!)
+	showMore2.click();
+	assert.strictEqual(modalDlg.querySelectorAll('.bf-item-wrap').length, 60, 'Show more expanded to all 60 rows');
+	assert.strictEqual(modalDlg.querySelectorAll('button').find((b) => b.textContent === 'Show more'), undefined, 'Show more removed');
+	assert.strictEqual(doc.activeElement, modalDlg, 'Focus restored to dialog when Show more disappears');
+
+	// Escape works after Refresh + Show more and restores focus to the tile
+	assert.strictEqual(pressEscape(), true, 'Escape dismissed modal via #modal_overlay');
+	assert.strictEqual(doc.body.classList.contains('modal-overlay-active'), false, 'modal hidden after Escape');
+	assert.strictEqual(doc.activeElement, tileBtn, 'focus restored to Active devices tile');
+
+	console.log('test_active_devices_ui.js: all assertions passed');
+})().catch((e) => {
+	console.error(e);
+	process.exit(1);
+});
