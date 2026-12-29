@@ -25,6 +25,7 @@ const POPULAR_PRESETS = [
 	[ 'YouTube', 'geosite:youtube' ],
 	[ 'Telegram', [ 'geosite:telegram', 'geoip:telegram' ] ],
 	[ 'Discord', 'geosite:discord' ],
+	[ 'WhatsApp', 'geosite:whatsapp' ],
 	[ 'OpenAI', 'geosite:openai' ],
 	[ 'Anthropic / Claude', 'geosite:anthropic' ],
 	[ 'Gemini', 'geosite:google-gemini' ],
@@ -33,9 +34,11 @@ const POPULAR_PRESETS = [
 	[ 'Google', 'geosite:google' ],
 	[ 'Netflix', 'geosite:netflix' ],
 	[ 'Spotify', 'geosite:spotify' ],
+	[ 'Twitch', 'geosite:twitch' ],
 	[ 'Instagram', 'geosite:instagram' ],
 	[ 'Facebook', 'geosite:facebook' ],
 	[ 'X / Twitter', 'geosite:twitter' ],
+	[ 'Reddit', 'geosite:reddit' ],
 	[ 'GitHub', 'geosite:github' ],
 	[ 'Steam', 'geosite:steam' ]
 ];
