@@ -3503,10 +3503,6 @@ msgid "Core uptime"
 msgstr "Время работы ядра"
 
 #: htdocs/luci-static/resources/view/breakfree/status.js
-msgid "Captured traffic resets when the core restarts or all firewall rules are cleared. Firewall counters may reset on reload."
-msgstr "Перехваченный трафик обнуляется при перезапуске ядра или полной очистке правил. Счётчики межсетевого экрана могут сбрасываться при перезагрузке правил."
-
-#: htdocs/luci-static/resources/view/breakfree/status.js
 msgid "%s..."
 msgstr "%s..."
 
