@@ -261,7 +261,7 @@ ab eval '
 })()
 ' >/dev/null
 ab wait '.modal.bf-dialog .bf-active-devices .bf-pagination button' >/dev/null
-assert_eval "Overview: Active devices desktop columns align cleanly with uniform buttons and concise copy" '
+assert_eval "Overview: Active devices desktop columns align cleanly with natural right-aligned buttons and concise copy" '
 (() => {
 	const dlg = document.querySelector(".modal.bf-dialog");
 	if (!dlg) return "missing_modal";
@@ -271,9 +271,13 @@ assert_eval "Overview: Active devices desktop columns align cleanly with uniform
 	const midLefts = rows.map((r) => Math.round(r.querySelector(".bf-item-mid").getBoundingClientRect().left));
 	if (Math.max(...midLefts) - Math.min(...midLefts) > 1) return "misaligned_mid:" + midLefts.join(",");
 	const btnRects = rows.map((r) => r.querySelector(".bf-item-actions .btn").getBoundingClientRect());
+	const btnRights = btnRects.map((b) => Math.round(b.right));
+	if (Math.max(...btnRights) - Math.min(...btnRights) > 1) return "misaligned_btn_right:" + btnRights.join(",");
 	const btnWidths = btnRects.map((b) => Math.round(b.width));
-	if (Math.max(...btnWidths) - Math.min(...btnWidths) > 1 || btnWidths[0] < 108 || btnWidths[0] > 112)
+	if (Math.max(...btnWidths) > 106 || Math.min(...btnWidths) >= 96)
 		return "bad_btn_widths:" + btnWidths.join(",");
+	const btnHeights = btnRects.map((b) => Math.round(b.height));
+	if (Math.max(...btnHeights) > 34) return "wrapped_btn:" + btnHeights.join(",");
 	const r0Mid = rows[0].querySelector(".bf-item-mid").textContent;
 	const r0Btn = rows[0].querySelector(".bf-item-actions .btn").textContent.trim();
 	if (!/Profile rules|По правилам профиля/.test(r0Mid)) return "missing_profile_rules:" + r0Mid;
