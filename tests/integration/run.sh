@@ -78,6 +78,7 @@ vm_start
 echo "==> Uploading packages and install.sh"
 vm_ssh "mkdir -p /tmp/bf"
 vm_put "$ROOT/scripts/install.sh" "/tmp/bf/install.sh"
+vm_put "$ROOT/tests/unit/test_active_devices.uc" "/tmp/bf/test_active_devices.uc"
 for pkgf in "$CORE_APK" "$LUCI_APK" "$I18N_APK" "$CORE_IPK" "$LUCI_IPK" "$I18N_IPK"; do
 	[ -n "$pkgf" ] && [ -f "$pkgf" ] && vm_put "$pkgf" "/tmp/bf/$(basename "$pkgf")"
 done
@@ -3026,6 +3027,75 @@ check "T18.4 probe DNS regressions: uppercase IPv6 literal, local DNS error -> i
 	kill "$dm_pid" 2>/dev/null; wait "$dm_pid" 2>/dev/null || true
 	rm -f /tmp/bf/dns18.pid
 	[ "$rc" -eq 0 ] || echo "T18.4 failed with code $rc"
+	exit $rc
+'
+
+# T19: Active devices ucode fixtures, RPC, privacy & archive-wide MAC redaction
+check "T19.1 active devices ucode unit fixtures pass on router runtime" sh -c 'ucode /tmp/bf/test_active_devices.uc'
+
+check "T19.2 active_devices RPC joins discovery & accepted ACLs, handles empty/stopped, and status stays count-only" sh -c '
+	rc=0
+	uci -q batch <<U
+set breakfree.acl_ad_mac=acl
+set breakfree.acl_ad_mac.name="Active Dev Mac"
+set breakfree.acl_ad_mac.enabled=1
+set breakfree.acl_ad_mac.order=10
+set breakfree.acl_ad_mac.match_type=mac
+set breakfree.acl_ad_mac.target=02:00:5e:10:20:31
+set breakfree.acl_ad_mac.action=proxy
+set breakfree.acl_ad_mac.node=node_hy2
+set breakfree.acl_ad_mac.tcp_ports=80,443
+U
+	uci commit breakfree
+	/etc/init.d/breakfree reload >/dev/null 2>&1
+	sleep 2
+	nft flush set inet breakfree active_devices || rc=1
+	empty_out=$(ubus call luci.breakfree active_devices)
+	ucode -e "let r = json(ARGV[0]); if (r?.ok !== true || r.rules_known !== true || type(r.devices) != \"array\" || length(r.devices) != 0) exit(1);" -- "$empty_out" || { echo "bad empty: $empty_out"; rc=2; }
+
+	cp /tmp/dhcp.leases /tmp/bf/dhcp.leases.orig 2>/dev/null || : > /tmp/bf/dhcp.leases.orig
+	printf "9999999999 02:00:5e:10:20:31 192.168.10.77 ad-laptop *\n" >> /tmp/dhcp.leases
+	nft add element inet breakfree active_devices "{ 02:00:5e:10:20:31 }" || rc=3
+	full_out=$(ubus call luci.breakfree active_devices)
+	ucode -e "
+		let r = json(ARGV[0]);
+		if (!r?.ok || r.rules_known !== true || length(r.devices) != 1) exit(1);
+		let d = r.devices[0];
+		if (d.mac != \"02:00:5e:10:20:31\" || d.hostname != \"ad-laptop\" || d.ipv4?.[0] != \"192.168.10.77\") exit(2);
+		if (d.age_s == null || d.age_s < 0 || d.age_s > 10) exit(3);
+		if (d.mixed !== false || d.rule?.id != \"acl_ad_mac\" || d.rule?.action != \"proxy\" || d.rule?.limited_ports !== true || d.rule?.fail_closed !== false) exit(4);
+	" -- "$full_out" || { echo "bad full: $full_out"; rc=4; }
+
+	# Ordinary status & status_live must expose ONLY the count, never MACs or hostnames
+	st_out=$(ubus call luci.breakfree status)
+	sl_out=$(ubus call luci.breakfree status_live)
+	echo "$st_out" | grep -q "\"active_devices\": 1" || rc=5
+	echo "$sl_out" | grep -q "\"active_devices\": 1" || rc=6
+	echo "$st_out$sl_out" | grep -qiE "02:00:5e:10:20:31|ad-laptop" && rc=7
+
+	# Archive-wide MAC redaction: UCI, guard, nft-breakfree, and core.log all mask MAC while preserving IPv6
+	printf "active client 02:00:5e:10:20:31 v6 2001:db8:11:22:33:44:55:66\n" >> /var/run/breakfree/core.log
+	bpath=$(ucode /usr/share/breakfree/diag.uc bundle | jsonfilter -e "@.path")
+	[ -f "$bpath" ] || rc=8
+	if [ -f "$bpath" ]; then
+		tar -xzOf "$bpath" | grep -qi "02:00:5e:10:20:31" && rc=9
+		tar -xzOf "$bpath" ./uci-breakfree-redacted.txt | grep -q "\[MAC\]" || rc=10
+		tar -xzOf "$bpath" ./nft-fw4-guard.txt | grep -q "\[MAC\]" || rc=11
+		tar -xzOf "$bpath" ./core.log | grep -q "2001:db8:11:22:33:44:55:66" || rc=12
+		rm -f "$bpath"
+	fi
+
+	# Stopped proxy core returns ok:false, error:stopped, devices:[]
+	/etc/init.d/breakfree stop >/dev/null 2>&1
+	stop_out=$(ubus call luci.breakfree active_devices)
+	ucode -e "let r = json(ARGV[0]); if (r?.ok !== false || r.error != \"stopped\" || type(r.devices) != \"array\" || length(r.devices) != 0) exit(1);" -- "$stop_out" || { echo "bad stopped: $stop_out"; rc=13; }
+
+	cp /tmp/bf/dhcp.leases.orig /tmp/dhcp.leases 2>/dev/null || true
+	rm -f /tmp/bf/dhcp.leases.orig
+	uci -q delete breakfree.acl_ad_mac; uci commit breakfree
+	/etc/init.d/breakfree start >/dev/null 2>&1
+	sleep 2
+	[ "$rc" -eq 0 ] || echo "T19.2 failed with code $rc"
 	exit $rc
 '
 

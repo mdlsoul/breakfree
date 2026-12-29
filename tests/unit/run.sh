@@ -144,6 +144,22 @@ else
 	fail "test_awg_ui.js failed"
 fi
 
+if node "$ROOT/tests/unit/test_active_devices_ui.js"; then
+	ok "common.js active devices: formatting, identity, badges, read-only, handoff"
+else
+	fail "test_active_devices_ui.js failed"
+fi
+
+if command -v ucode >/dev/null 2>&1 && ucode -e 'import * as uci from "uci";' >/dev/null 2>&1; then
+	if BREAKFREE_LIB="$ROOT/breakfree/files/usr/share/breakfree" ucode "$ROOT/tests/unit/test_active_devices.uc"; then
+		ok "status.uc & redact.uc active devices ucode fixtures"
+	else
+		fail "test_active_devices.uc failed"
+	fi
+else
+	echo "SKIP  active devices ucode fixtures: ucode with uci module is not installed on host"
+fi
+
 if sh "$ROOT/tests/unit/test_tproxy_stats.sh"; then
 	ok "tproxy.sh resets the traffic totals only for a new core"
 else

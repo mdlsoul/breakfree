@@ -71,7 +71,7 @@ return view.extend({
 
 		let selectedProfile = uci.get('breakfree', 'main', 'active_profile') || '';
 		let showAllProfiles = false;
-		let activeTab = (window.location.hash === '#devices') ? 'devices'
+		let activeTab = (window.location.hash === '#devices' || window.location.hash === '#devices/open') ? 'devices'
 			: ((window.location.hash === '#lists') ? 'lists' : 'rules');
 
 		const root = E('div', { 'class': 'bf' });
@@ -804,9 +804,12 @@ return view.extend({
 			applyReorderedList('acl', list, sid);
 		};
 
-		const openDeviceModal = (sid) => {
+		const openDeviceModal = (sid, prefill) => {
 			const isNew = !sid;
 			const cur = sid ? (uci.get('breakfree', sid) || {}) : {};
+			const initName = isNew ? (prefill?.name || '') : (cur.name || '');
+			const initMatchType = isNew ? (prefill?.match_type || 'mac') : (cur.match_type || 'mac');
+			const initTarget = isNew ? (prefill?.target || '') : (cur.target || '');
 			const nodes = getNodes();
 			const ksEnabled = uci.get('breakfree', 'killswitch', 'enabled') !== '0';
 
@@ -815,13 +818,13 @@ return view.extend({
 			]);
 			const refreshBtn = E('button', { 'type': 'button', 'class': 'btn bf-btn-sm' }, [ bf.text(_('Refresh devices')) ]);
 
-			const nameInp = E('input', { 'type': 'text', 'value': cur.name || '', 'placeholder': _('e.g. Work laptop') });
+			const nameInp = E('input', { 'type': 'text', 'value': initName, 'placeholder': _('e.g. Work laptop') });
 			const matchSel = E('select', {}, [
-				E('option', { 'value': 'mac', 'selected': (cur.match_type || 'mac') === 'mac' ? 'selected' : null }, [ bf.text(_('MAC address')) ]),
-				E('option', { 'value': 'ip', 'selected': cur.match_type === 'ip' ? 'selected' : null }, [ bf.text(_('IP address')) ]),
-				E('option', { 'value': 'cidr', 'selected': cur.match_type === 'cidr' ? 'selected' : null }, [ bf.text(_('Subnet (CIDR)')) ])
+				E('option', { 'value': 'mac', 'selected': initMatchType === 'mac' ? 'selected' : null }, [ bf.text(_('MAC address')) ]),
+				E('option', { 'value': 'ip', 'selected': initMatchType === 'ip' ? 'selected' : null }, [ bf.text(_('IP address')) ]),
+				E('option', { 'value': 'cidr', 'selected': initMatchType === 'cidr' ? 'selected' : null }, [ bf.text(_('Subnet (CIDR)')) ])
 			]);
-			const targetInp = E('input', { 'type': 'text', 'value': cur.target || '', 'placeholder': 'aa:bb:cc:dd:ee:ff' });
+			const targetInp = E('input', { 'type': 'text', 'value': initTarget, 'placeholder': 'aa:bb:cc:dd:ee:ff' });
 			const matchHelp = E('div', { 'class': 'bf-help' });
 
 			const actSel = E('select', {}, [
@@ -874,6 +877,9 @@ return view.extend({
 						opts.push(E('option', { 'value': d.mac }, [ bf.text(lbl) ]));
 					}
 					dom.content(pickerSel, opts);
+					const curTarget = targetInp.value.trim().toLowerCase();
+					if (matchSel.value === 'mac' && curTarget && discovered.some((d) => d.mac === curTarget))
+						pickerSel.value = curTarget;
 				}).catch(() => {
 					dom.content(pickerSel, [ E('option', { 'value': '__manual__' }, [ bf.text(_('Enter manually (discovery unavailable)')) ]) ]);
 				}).finally(() => { refreshBtn.disabled = false; });
@@ -1551,14 +1557,33 @@ return view.extend({
 		root.appendChild(listsPanel);
 		root.appendChild(devicesPanel);
 
-		renderAll();
-
 		document.addEventListener('click', (ev) => {
 			if (!ev.target.closest('.bf-menu')) closeMenus();
 		});
 
+		const handleDeviceOpenIntent = () => {
+			const intent = bf.consumeDeviceIntent();
+			activeTab = 'devices';
+			if (window.history && typeof window.history.replaceState === 'function')
+				window.history.replaceState(null, '', '#devices');
+			else
+				window.location.hash = '#devices';
+			renderAll();
+			if (!intent || L.hasViewPermission() === false)
+				return;
+			const resolved = bf.resolveDeviceIntent(intent, getOrderedAcls());
+			if (resolved.action === 'edit' && resolved.sid)
+				setTimeout(() => openDeviceModal(resolved.sid), 80);
+			else if (resolved.action === 'add' && resolved.prefill)
+				setTimeout(() => openDeviceModal(null, resolved.prefill), 80);
+		};
+
 		const applyHash = () => {
 			const h = window.location.hash || '';
+			if (h === '#devices/open') {
+				handleDeviceOpenIntent();
+				return;
+			}
 			if (h === '#devices') {
 				activeTab = 'devices';
 				renderAll();
@@ -1581,9 +1606,15 @@ return view.extend({
 			}
 		};
 		window.addEventListener('hashchange', applyHash);
-		const hm = (window.location.hash || '').match(/edit=([A-Za-z0-9_]+)/);
-		if (hm && uci.get('breakfree', hm[1])) {
-			setTimeout(() => openRuleModal(hm[1]), 120);
+		if (window.location.hash === '#devices/open') {
+			handleDeviceOpenIntent();
+		}
+		else {
+			renderAll();
+			const hm = (window.location.hash || '').match(/edit=([A-Za-z0-9_]+)/);
+			if (hm && uci.get('breakfree', hm[1])) {
+				setTimeout(() => openRuleModal(hm[1]), 120);
+			}
 		}
 
 		return root;

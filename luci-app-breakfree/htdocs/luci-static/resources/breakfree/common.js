@@ -171,6 +171,12 @@ const callLanDevices = rpc.declare({
 	reject: true
 });
 
+const callActiveDevices = rpc.declare({
+	object: 'luci.breakfree',
+	method: 'active_devices',
+	reject: true
+});
+
 const callValidateNode = rpc.declare({
 	object: 'luci.breakfree',
 	method: 'validate_node',
@@ -1218,6 +1224,307 @@ function fmtShort(epoch, clock) {
 	const pad = (n) => String(n).padStart(2, '0');
 	return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()) +
 		' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
+}
+
+const DEVICE_INTENT_KEY = 'breakfree.deviceIntent.v1';
+const DEVICE_INTENT_TTL_MS = 60000;
+
+function writeDeviceIntent(intent, nowMs) {
+	if (!intent || typeof intent !== 'object')
+		return false;
+	const kind = (intent.kind === 'add' || intent.kind === 'edit') ? intent.kind : null;
+	if (!kind)
+		return false;
+	const record = {
+		kind,
+		mac: String(intent.mac || '').trim().toLowerCase(),
+		hostname: String(intent.hostname || '').trim(),
+		sid: intent.sid ? String(intent.sid).trim() : '',
+		target: intent.target ? String(intent.target).trim().toLowerCase() : '',
+		createdAt: Number.isFinite(nowMs) ? nowMs : Date.now()
+	};
+	try {
+		window.sessionStorage.setItem(DEVICE_INTENT_KEY, JSON.stringify(record));
+		return true;
+	}
+	catch (e) {
+		return false;
+	}
+}
+
+function consumeDeviceIntent(nowMs) {
+	let raw = null;
+	try {
+		raw = window.sessionStorage.getItem(DEVICE_INTENT_KEY);
+		window.sessionStorage.removeItem(DEVICE_INTENT_KEY);
+	}
+	catch (e) {
+		return null;
+	}
+	if (!raw)
+		return null;
+	let rec = null;
+	try { rec = JSON.parse(raw); } catch (e) { return null; }
+	if (!rec || typeof rec !== 'object')
+		return null;
+	if (rec.kind !== 'add' && rec.kind !== 'edit')
+		return null;
+	const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+	const createdAt = Number(rec.createdAt);
+	if (!Number.isFinite(createdAt) || createdAt > now + 5000 || (now - createdAt) > DEVICE_INTENT_TTL_MS)
+		return null;
+	return {
+		kind: rec.kind,
+		mac: String(rec.mac || '').trim().toLowerCase(),
+		hostname: String(rec.hostname || '').trim(),
+		sid: rec.sid ? String(rec.sid).trim() : '',
+		target: rec.target ? String(rec.target).trim().toLowerCase() : '',
+		createdAt
+	};
+}
+
+function resolveDeviceIntent(intent, acls) {
+	if (!intent || typeof intent !== 'object')
+		return { action: 'none' };
+	const list = Array.isArray(acls) ? acls : [];
+	if (intent.kind === 'edit') {
+		const sid = String(intent.sid || '').trim();
+		const target = String(intent.target || '').trim().toLowerCase();
+		if (!sid || !target)
+			return { action: 'none' };
+		const sec = list.find((a) => a && (a['.name'] || a.id) === sid);
+		if (!sec || (sec['.type'] && sec['.type'] !== 'acl'))
+			return { action: 'none' };
+		const mt = sec.match_type || 'ip';
+		const secTarget = String(sec.target || '').trim().toLowerCase();
+		if ((mt !== 'mac' && mt !== 'ip') || secTarget.includes('/') || secTarget !== target)
+			return { action: 'none' };
+		return { action: 'edit', sid };
+	}
+	if (intent.kind === 'add') {
+		const mac = String(intent.mac || '').trim().toLowerCase();
+		if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac))
+			return { action: 'none' };
+		const existing = list.find((a) =>
+			a && (!a['.type'] || a['.type'] === 'acl') &&
+			a.match_type === 'mac' &&
+			String(a.target || '').trim().toLowerCase() === mac
+		);
+		if (existing)
+			return { action: 'edit', sid: existing['.name'] || existing.id };
+		return {
+			action: 'add',
+			prefill: {
+				match_type: 'mac',
+				target: mac,
+				name: String(intent.hostname || '').trim()
+			}
+		};
+	}
+	return { action: 'none' };
+}
+
+function formatActiveDeviceAge(ageSec) {
+	const n = _parseNonNeg(ageSec);
+	if (n === null)
+		return '';
+	const s = Math.floor(n);
+	if (s < 15)
+		return _('Just now');
+	if (s < 60)
+		return _('%d s ago').format(s);
+	return _('%d min ago').format(Math.floor(s / 60));
+}
+
+function formatSnapshotTime(tsMs) {
+	const d = (tsMs && typeof tsMs.getHours === 'function')
+		? tsMs
+		: new Date(Number.isFinite(tsMs) ? tsMs : Date.now());
+	const pad = (n) => String(n).padStart(2, '0');
+	return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+}
+
+function activeDeviceIdentity(dev) {
+	const mac = String(dev?.mac || '').trim().toLowerCase();
+	const hostname = String(dev?.hostname || '').trim();
+	const seen = new Set();
+	const v4 = [];
+	const v6 = [];
+	const allAddrs = [];
+	for (const raw of (Array.isArray(dev?.ipv4) ? dev.ipv4 : [])) {
+		const a = String(raw || '').trim();
+		const k = a.toLowerCase();
+		if (a && !seen.has(k)) { seen.add(k); v4.push(a); allAddrs.push(a); }
+	}
+	for (const raw of (Array.isArray(dev?.ipv6) ? dev.ipv6 : [])) {
+		const a = String(raw || '').trim();
+		const k = a.toLowerCase();
+		if (a && !seen.has(k)) { seen.add(k); v6.push(a); allAddrs.push(a); }
+	}
+	const r = (dev?.rule && typeof dev.rule === 'object') ? dev.rule : null;
+	const exactRuleName = (r && (r.match_type === 'mac' || r.match_type === 'ip'))
+		? String(r.name || '').trim()
+		: '';
+
+	let title = '';
+	if (hostname) title = hostname;
+	else if (exactRuleName) title = exactRuleName;
+	else if (v4.length) title = v4[0];
+	else if (v6.length) title = v6[0];
+	else title = mac;
+
+	const titleLower = title.toLowerCase();
+	const titleIsMac = Boolean(mac && titleLower === mac);
+	const displayAddrs = allAddrs.filter((a) => a.toLowerCase() !== titleLower);
+	const showMacLine = Boolean(mac && !titleIsMac);
+	return { title, titleIsMac, mac, displayAddrs, showMacLine };
+}
+
+function activeDeviceRulePresentation(dev, rulesKnown, canEdit, identity) {
+	const editable = (typeof canEdit === 'boolean')
+		? canEdit
+		: ((typeof L !== 'undefined' && typeof L.hasViewPermission === 'function') ? (L.hasViewPermission() !== false) : true);
+	const idObj = identity || activeDeviceIdentity(dev);
+	const title = idObj.title || '';
+	const viewAction = () => ({
+		kind: 'view',
+		label: _('View rules'),
+		ariaLabel: title ? _('View rules: %s').format(title) : ''
+	});
+
+	if (!rulesKnown)
+		return { badge: null, statusLabel: '', details: [], action: viewAction() };
+	if (dev?.mixed)
+		return {
+			badge: { label: _('Rules vary by address'), tone: 'warn' },
+			statusLabel: '',
+			details: [],
+			action: viewAction()
+		};
+	const rule = (dev?.rule && typeof dev.rule === 'object') ? dev.rule : null;
+	if (!rule) {
+		const hasKnownIp = (Array.isArray(dev?.ipv4) && dev.ipv4.some((a) => String(a || '').trim() !== ''))
+			|| (Array.isArray(dev?.ipv6) && dev.ipv6.some((a) => String(a || '').trim() !== ''));
+		return {
+			badge: null,
+			statusLabel: hasKnownIp ? _('Profile rules') : '',
+			details: [],
+			action: editable ? {
+				kind: 'add',
+				label: _('Add rule'),
+				ariaLabel: title ? _('Add rule for %s').format(title) : ''
+			} : null
+		};
+	}
+
+	const isBlocked = Boolean(rule.fail_closed || rule.action === 'block');
+	const actLabel = isBlocked ? _('Blocked') : (rule.action === 'proxy' ? _('Proxy') : _('Direct'));
+	const tone = isBlocked ? 'bad' : (rule.action === 'proxy' ? 'ok' : 'neutral');
+	const rTarget = String(rule.target || '').trim();
+	const details = [];
+
+	if (rule.match_type === 'cidr') {
+		if (rTarget)
+			details.push(rTarget);
+		if (rule.limited_ports && !isBlocked && rule.action === 'proxy')
+			details.push(_('Selected ports'));
+		return {
+			badge: { label: actLabel, tone },
+			statusLabel: '',
+			details,
+			action: viewAction()
+		};
+	}
+
+	if (rule.limited_ports && !isBlocked && rule.action === 'proxy')
+		details.push(_('Selected ports'));
+
+	let action = null;
+	if (editable) {
+		if (rule.id) {
+			action = {
+				kind: 'edit',
+				label: _('Edit rule'),
+				ariaLabel: title ? _('Edit rule for %s').format(title) : '',
+				sid: String(rule.id),
+				target: rTarget.toLowerCase(),
+				match_type: rule.match_type
+			};
+		}
+		else {
+			action = viewAction();
+		}
+	}
+	return {
+		badge: { label: actLabel, tone },
+		statusLabel: '',
+		details,
+		action
+	};
+}
+
+function renderActiveDeviceRow(dev, opts) {
+	opts = opts || {};
+	const identity = activeDeviceIdentity(dev);
+	const pres = activeDeviceRulePresentation(dev, opts.rulesKnown !== false, opts.canEdit, identity);
+	const expanded = Boolean(opts.expanded);
+	const shownAddrs = expanded ? identity.displayAddrs : identity.displayAddrs.slice(0, 2);
+
+	const mainKids = [
+		E('div', { 'class': identity.titleIsMac ? 'bf-item-title bf-mono' : 'bf-item-title' }, [ text(identity.title) ])
+	];
+	for (const addr of shownAddrs)
+		mainKids.push(E('div', { 'class': 'bf-item-sub bf-mono' }, [ text(addr) ]));
+	if (identity.displayAddrs.length > 2)
+		mainKids.push(renderMoreButton(expanded, identity.displayAddrs.length - 2, opts.onToggleAddrs || (() => {})));
+	if (identity.showMacLine)
+		mainKids.push(E('div', { 'class': 'bf-item-sub bf-mono' }, [ text(identity.mac) ]));
+
+	const midKids = [];
+	if (pres.badge)
+		midKids.push(E('div', {}, [ pill(pres.badge.label, pres.badge.tone) ]));
+	else if (pres.statusLabel)
+		midKids.push(E('div', {}, [ text(pres.statusLabel) ]));
+	const subParts = (pres.details || []).slice();
+	const ageText = formatActiveDeviceAge(dev?.age_s);
+	if (ageText)
+		subParts.push(ageText);
+	if (subParts.length)
+		midKids.push(E('div', { 'class': 'bf-item-sub' }, [ text(subParts.join(' · ')) ]));
+
+	const actKids = [];
+	if (pres.action) {
+		if (pres.action.kind === 'view') {
+			const attrs = {
+				'class': 'btn bf-btn-sm',
+				'href': link('rules', 'devices')
+			};
+			if (pres.action.ariaLabel) attrs['aria-label'] = pres.action.ariaLabel;
+			actKids.push(E('a', attrs, [ text(pres.action.label) ]));
+		}
+		else {
+			const attrs = {
+				'type': 'button',
+				'class': 'btn bf-btn-sm',
+				'click': () => {
+					if (typeof opts.onAction === 'function')
+						opts.onAction(pres.action, dev);
+				}
+			};
+			if (pres.action.ariaLabel) attrs['aria-label'] = pres.action.ariaLabel;
+			actKids.push(E('button', attrs, [ text(pres.action.label) ]));
+		}
+	}
+
+	return E('div', { 'class': 'bf-item-wrap' }, [
+		E('div', { 'class': 'bf-item bf-item-no-check' }, [
+			E('div', { 'class': 'bf-item-main' }, [
+				E('div', {}, mainKids)
+			]),
+			E('div', { 'class': 'bf-item-mid' }, midKids),
+			E('div', { 'class': 'bf-item-actions' }, actKids)
+		])
+	]);
 }
 
 function fmtRelative(tsMs) {
@@ -2795,13 +3102,15 @@ return baseclass.extend({
 	callJobStart, callJobStatus, callJobCancel, runBgJob, pollBgJob,
 	callPackagesStatus, callPackagesRefresh, callPackagesApply, callPackagesApplyAll,
 	callGeodataStatus, callGeodataUpdate, callGeoviewLookup,
-	callLanDevices, callValidateNode, callValidateServer, callServerShareInfo,
+	callLanDevices, callActiveDevices, callValidateNode, callValidateServer, callServerShareInfo,
 	callDnsDetect, callDnsSetup, callDnsRollback, callDnsApplyResolvers,
 	callSystemInterfaces, callUpdateRuleList, callInspectRuleList, callTestNode, callTestBalancer,
 	commitUci, stageUci, revertUci, createPendingBar, createRollbackBar, waitActionDone, describeApplyResult, allNodes, setNodeLatency, setNodeLatencies, pollVisible, getNodeLatency, formatProfileName,
 	BALANCER_STRATEGY_LABELS, formatDestinationLabel, formatNodeSpec, formatNodeProtocolParts, buildDestinationSelect,
 	loadCss, text, dot, pill, renderMoreButton, renderBalancerMembers, svgIcon, help, section, card, kv, table, feedback, link, killSwitchDocsUrl, uninstallDocsUrl, feedDocsUrl,
 	copyText, countryName, countryFlag, fmtCountryWithFlag, coreDisplayName, fmtShort, fmtRelative, fmtBytes, fmtRate, fmtCount, fmtExactCount, countTitle, fmtUptime, formatSubUserinfo, formatSubLivenessMethod, buildSubFilterPayload, formatSubLivenessSummary, formatSubJobProgress,
+	DEVICE_INTENT_KEY, DEVICE_INTENT_TTL_MS, writeDeviceIntent, consumeDeviceIntent, resolveDeviceIntent,
+	formatActiveDeviceAge, formatSnapshotTime, activeDeviceIdentity, activeDeviceRulePresentation, renderActiveDeviceRow,
 	computeUsedNodes, computeHealth, warningText, filterOverviewWarnings, renderRegionStack, renderRegionPanel,
 	renderGeoviewLookup, buildJsonConfigSection, openDnsSetupModal, openDnsRollbackModal
 });

@@ -5843,3 +5843,54 @@ msgstr "Заблокировано правилом DNS"
 
 msgid "Local DNS lookup failed"
 msgstr "Ошибка локального DNS-запроса"
+
+msgid "Devices that sent traffic through the proxy core in the last 5 minutes. Devices behind another router appear as one."
+msgstr "Устройства, которые отправляли трафик через ядро прокси за последние 5 минут. Устройства за другим роутером отображаются как одно."
+
+msgid "No active devices in the last 5 minutes."
+msgstr "За последние 5 минут активных устройств не было."
+
+msgid "Could not load devices. Try again."
+msgstr "Не удалось загрузить устройства. Попробуйте ещё раз."
+
+msgid "Could not refresh the list. Showing the previous results."
+msgstr "Не удалось обновить список. Показаны предыдущие данные."
+
+msgid "Updated at %s"
+msgstr "Обновлено в %s"
+
+msgid "Just now"
+msgstr "Только что"
+
+msgid "%d s ago"
+msgstr "%d с назад"
+
+msgid "%d min ago"
+msgstr "%d мин назад"
+
+msgid "View active devices"
+msgstr "Открыть активные устройства"
+
+msgid "View rules"
+msgstr "К правилам"
+
+msgid "Rules vary by address"
+msgstr "Для разных адресов действуют разные правила"
+
+msgid "Profile rules"
+msgstr "По правилам профиля"
+
+msgid "Selected ports"
+msgstr "Выбранные порты"
+
+msgid "Add rule for %s"
+msgstr "Добавить правило для %s"
+
+msgid "Edit rule for %s"
+msgstr "Редактировать правило для %s"
+
+msgid "View rules: %s"
+msgstr "К правилам: %s"
+
+msgid "Device rules unavailable"
+msgstr "Правила устройств недоступны"

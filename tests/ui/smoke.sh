@@ -130,6 +130,263 @@ assert_eval "Overview shows six numbers, without a raw Zapret2 packet count" '
 })()
 '
 
+assert_eval "Overview: Active devices count button is enabled with blue chevron and dialog semantics" '
+(() => {
+	const btn = document.querySelector(".bf-stats button.bf-stat-val.bf-stat-btn");
+	if (!btn) return "missing_stat_btn";
+	if (btn.getAttribute("aria-haspopup") !== "dialog") return "missing_aria_haspopup";
+	if (btn.disabled) return "button_disabled";
+	const aria = btn.getAttribute("aria-label") || "";
+	if (!/^(View active devices|Открыть активные устройства)$/.test(aria)) return "bad_aria_label:" + aria;
+	const chev = btn.querySelector(".bf-stat-chevron");
+	if (!chev || chev.hidden || chev.getAttribute("aria-hidden") !== "true") return "bad_chevron";
+	return "OK";
+})()
+'
+
+ab eval 'document.querySelector(".bf-stats button.bf-stat-val.bf-stat-btn")?.click(); "OK"' >/dev/null
+ab wait '.modal.bf-dialog .bf-active-devices button[aria-disabled="false"]' >/dev/null
+assert_eval "Overview: Active devices modal renders without overflow, focuses dialog, and isolates Close in .right" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	const body = dlg?.querySelector(".bf-active-devices");
+	if (!dlg || !body) return "missing_modal";
+	if (dlg.scrollWidth > dlg.clientWidth + 1) return "modal_overflow:" + dlg.scrollWidth + ">" + dlg.clientWidth;
+	const rightBtns = Array.from(dlg.querySelectorAll(".right button"));
+	if (rightBtns.length !== 1 || !/Close|Закрыть/.test(rightBtns[0].textContent)) return "bad_right_container:" + rightBtns.length;
+	const hasRefresh = Array.from(body.querySelectorAll("button")).some((b) => /Refresh|Обновить/.test(b.textContent));
+	if (!hasRefresh) return "missing_refresh";
+	const focusedInside = dlg === document.activeElement || dlg.contains(document.activeElement);
+	if (!focusedInside) return "focus_not_in_modal";
+	return "OK";
+})()
+'
+
+# Mobile viewport check inside Active devices modal
+ab set viewport 375 812 >/dev/null
+ab wait 150 >/dev/null
+assert_eval "Overview: Active devices modal has zero horizontal overflow at 375px mobile width" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	if (!dlg) return "missing_modal";
+	return (dlg.scrollWidth <= dlg.clientWidth + 1 && document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)
+		? "OK"
+		: ("overflow:dlg=" + dlg.scrollWidth + "/" + dlg.clientWidth + ",doc=" + document.documentElement.scrollWidth + "/" + document.documentElement.clientWidth);
+})()
+'
+ab set viewport 1280 860 >/dev/null
+ab wait 150 >/dev/null
+
+# Refresh inside Active devices modal must stay focusable while loading and keep focus inside modal so Escape still works
+assert_eval "Overview: Refresh keeps focus on button via aria-disabled while loading" '
+(() => {
+	const btn = Array.from(document.querySelectorAll(".modal.bf-dialog .bf-active-devices button"))
+		.find((b) => /Refresh|Обновить/.test(b.textContent));
+	if (!btn) return "missing_refresh";
+	btn.focus();
+	btn.click();
+	if (btn.disabled) return "refresh_natively_disabled";
+	if (btn.getAttribute("aria-disabled") !== "true") return "missing_aria_disabled";
+	if (document.activeElement !== btn) return "focus_lost_while_loading:" + (document.activeElement?.tagName || "none");
+	return "OK";
+})()
+'
+ab wait '.modal.bf-dialog .bf-active-devices button[aria-disabled="false"]' >/dev/null
+assert_eval "Overview: Refresh keeps focus inside Active devices modal after response" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	if (!dlg || !document.body.classList.contains("modal-overlay-active")) return "modal_not_open";
+	return (dlg === document.activeElement || dlg.contains(document.activeElement))
+		? "OK"
+		: ("focus_escaped=" + (document.activeElement?.tagName || "none"));
+})()
+'
+
+# Escape after Refresh closes Active devices modal and restores focus to the Active devices count button
+ab press Escape >/dev/null
+ab wait 250 >/dev/null
+assert_eval "Overview: Escape after Refresh dismisses Active devices modal and restores focus to the count button" '
+(() => {
+	if (document.body.classList.contains("modal-overlay-active")) return "modal_still_open";
+	const btn = document.querySelector(".bf-stats button.bf-stat-val.bf-stat-btn");
+	return document.activeElement === btn ? "OK" : ("focus=" + (document.activeElement?.tagName || "none"));
+})()
+'
+
+# Show more with >50 devices (mixed rule types): verify desktop column alignment, responsive widths (320/375/768/1280), focus & Escape
+ab eval '
+(() => {
+	window.__bfOrigRequest = L.Request.request;
+	const devs = Array.from({ length: 55 }, (_, i) => {
+		const h = (i + 1).toString(16).padStart(2, "0");
+		const mac = "02:00:5e:00:00:" + h;
+		if (i === 0) return { mac, hostname: "MacBook-Pro", ipv4: ["192.168.1.101"], ipv6: ["2001:db8::101"], age_s: 39, rule: null, mixed: false };
+		if (i === 1) return { mac, hostname: "Work-Laptop", ipv4: ["192.168.1.102"], ipv6: [], age_s: 5, rule: { id: "acl_1", name: "Work", match_type: "mac", target: mac, action: "proxy", limited_ports: true, fail_closed: false }, mixed: false };
+		if (i === 2) return { mac, hostname: "Guest-Phone", ipv4: ["192.168.1.140"], ipv6: [], age_s: 65, rule: { id: "acl_2", name: "Guest", match_type: "cidr", target: "192.168.1.128/25", action: "direct", limited_ports: false, fail_closed: false }, mixed: false };
+		if (i === 3) return { mac, hostname: "Dual-Host", ipv4: ["192.168.1.141"], ipv6: ["2001:db8::141"], age_s: 120, rule: null, mixed: true };
+		return {
+			mac,
+			hostname: "smoke-dev-" + (i + 1),
+			ipv4: ["192.168.1." + (100 + i)],
+			ipv6: [],
+			age_s: i + 1,
+			rule: null,
+			mixed: false
+		};
+	});
+	L.Request.request = function(target, options) {
+		const raw = options && options.content;
+		let parsed = raw;
+		if (typeof raw === "string") {
+			try { parsed = JSON.parse(raw); } catch (e) { parsed = null; }
+		}
+		const reqs = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
+		const ids = new Set(reqs
+			.filter((r) => Array.isArray(r?.params) && r.params[1] === "luci.breakfree" && r.params[2] === "active_devices")
+			.map((r) => r.id));
+		return window.__bfOrigRequest.call(this, target, options).then((res) => {
+			if (!ids.size) return res;
+			const origJson = res.json.bind(res);
+			const patch = (item) => (item && ids.has(item.id))
+				? Object.assign({}, item, { result: [0, { ok: true, rules_known: true, devices: devs }] })
+				: item;
+			const apply = (body) => Array.isArray(body) ? body.map(patch) : patch(body);
+			res.json = () => {
+				const body = origJson();
+				return (body && typeof body.then === "function") ? body.then(apply) : apply(body);
+			};
+			return res;
+		});
+	};
+	document.querySelector(".bf-stats button.bf-stat-val.bf-stat-btn")?.click();
+	return "OK";
+})()
+' >/dev/null
+ab wait '.modal.bf-dialog .bf-active-devices .bf-pagination button' >/dev/null
+assert_eval "Overview: Active devices desktop columns align cleanly with natural right-aligned buttons and concise copy" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	if (!dlg) return "missing_modal";
+	if (dlg.scrollWidth > dlg.clientWidth + 1) return "desktop_overflow:" + dlg.scrollWidth + ">" + dlg.clientWidth;
+	const rows = Array.from(dlg.querySelectorAll(".bf-active-devices .bf-item")).slice(0, 4);
+	if (rows.length < 4) return "too_few_rows:" + rows.length;
+	const midLefts = rows.map((r) => Math.round(r.querySelector(".bf-item-mid").getBoundingClientRect().left));
+	if (Math.max(...midLefts) - Math.min(...midLefts) > 1) return "misaligned_mid:" + midLefts.join(",");
+	const btnRects = rows.map((r) => r.querySelector(".bf-item-actions .btn").getBoundingClientRect());
+	const cellRects = rows.map((r) => r.querySelector(".bf-item-actions").getBoundingClientRect());
+	const btnRights = btnRects.map((b) => Math.round(b.right));
+	if (Math.max(...btnRights) - Math.min(...btnRights) > 1) return "misaligned_btn_right:" + btnRights.join(",");
+	for (let i = 0; i < btnRects.length; i++) {
+		if (btnRects[i].left < cellRects[i].left - 1 || btnRects[i].right > cellRects[i].right + 1)
+			return "btn_overflow_track:" + i + ":" + Math.round(btnRects[i].width) + ">" + Math.round(cellRects[i].width);
+	}
+	const btnWidths = btnRects.map((b) => Math.round(b.width));
+	if (Math.min(...btnWidths) >= 120)
+		return "buttons_stretched:" + btnWidths.join(",");
+	const btnHeights = btnRects.map((b) => Math.round(b.height));
+	if (Math.max(...btnHeights) > 34) return "wrapped_btn:" + btnHeights.join(",");
+	const r0Mid = rows[0].querySelector(".bf-item-mid").textContent;
+	const r0Btn = rows[0].querySelector(".bf-item-actions .btn").textContent.trim();
+	if (!/Profile rules|По правилам профиля/.test(r0Mid)) return "missing_profile_rules:" + r0Mid;
+	if (!/^(Add rule|Добавить правило)$/.test(r0Btn)) return "bad_add_btn:" + r0Btn;
+	const r1Mid = rows[1].querySelector(".bf-item-mid").textContent;
+	const r1Btn = rows[1].querySelector(".bf-item-actions .btn").textContent.trim();
+	if (!/Selected ports|Выбранные порты/.test(r1Mid)) return "missing_selected_ports:" + r1Mid;
+	if (!/^(Edit rule|Редактировать правило)$/.test(r1Btn)) return "bad_edit_btn:" + r1Btn;
+	const r2Pill = rows[2].querySelector(".bf-item-mid .bf-pill")?.textContent.trim() || "";
+	const r2Sub = rows[2].querySelector(".bf-item-mid .bf-item-sub")?.textContent || "";
+	const r2Btn = rows[2].querySelector(".bf-item-actions .btn").textContent.trim();
+	if (r2Pill.includes("/25") || !/^(Direct|Напрямую)$/.test(r2Pill)) return "bad_subnet_pill:" + r2Pill;
+	if (!r2Sub.includes("192.168.1.128/25")) return "missing_subnet_sub:" + r2Sub;
+	if (!/^(View rules|К правилам)$/.test(r2Btn)) return "bad_view_btn:" + r2Btn;
+	return "OK";
+})()
+'
+for vw in 768 375 320; do
+	ab set viewport "$vw" 812 >/dev/null
+	ab wait 120 >/dev/null
+	assert_eval "Overview: Active devices populated modal stacks cleanly with zero overflow at ${vw}px" '
+	(() => {
+		const dlg = document.querySelector(".modal.bf-dialog");
+		if (!dlg) return "missing_modal";
+		if (dlg.scrollWidth > dlg.clientWidth + 1 || document.documentElement.scrollWidth > document.documentElement.clientWidth + 1)
+			return "overflow:dlg=" + dlg.scrollWidth + "/" + dlg.clientWidth + ",doc=" + document.documentElement.scrollWidth + "/" + document.documentElement.clientWidth;
+		const row = dlg.querySelector(".bf-active-devices .bf-item");
+		const mainR = row.querySelector(".bf-item-main").getBoundingClientRect();
+		const midR = row.querySelector(".bf-item-mid").getBoundingClientRect();
+		const btnR = row.querySelector(".bf-item-actions .btn").getBoundingClientRect();
+		const rowR = row.getBoundingClientRect();
+		if (midR.top < mainR.bottom - 2) return "not_stacked_mid";
+		if (btnR.width > rowR.width * 0.8) return "mobile_btn_stretched:" + Math.round(btnR.width) + "/" + Math.round(rowR.width);
+		return "OK";
+	})()
+	'
+done
+ab set viewport 1280 860 >/dev/null
+ab wait 150 >/dev/null
+assert_eval "Overview: Show more keeps focus inside modal across rebuild and removal" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	const btn1 = dlg?.querySelector(".bf-active-devices .bf-pagination button");
+	if (!dlg || !btn1) return "missing_show_more_1";
+	if (dlg.querySelectorAll(".bf-active-devices .bf-item-wrap").length !== 25) return "bad_initial_count";
+	btn1.focus();
+	btn1.click();
+	const btn2 = dlg.querySelector(".bf-active-devices .bf-pagination button");
+	if (!btn2 || btn2 === btn1) return "missing_show_more_2";
+	if (dlg.querySelectorAll(".bf-active-devices .bf-item-wrap").length !== 50) return "bad_second_count";
+	if (document.activeElement !== btn2) return "focus_lost_after_first_show_more:" + (document.activeElement?.tagName || "none");
+	btn2.click();
+	if (dlg.querySelector(".bf-active-devices .bf-pagination button")) return "show_more_not_removed";
+	if (dlg.querySelectorAll(".bf-active-devices .bf-item-wrap").length !== 55) return "bad_final_count";
+	if (document.activeElement !== dlg && !dlg.contains(document.activeElement))
+		return "focus_lost_after_final_show_more:" + (document.activeElement?.tagName || "none");
+	return "OK";
+})()
+'
+ab eval 'if (window.__bfOrigRequest) { L.Request.request = window.__bfOrigRequest; delete window.__bfOrigRequest; } "OK"' >/dev/null
+ab press Escape >/dev/null
+ab wait 250 >/dev/null
+assert_eval "Overview: Escape after Show more dismisses modal and restores focus to the count button" '
+(() => {
+	if (document.body.classList.contains("modal-overlay-active")) return "modal_still_open";
+	const btn = document.querySelector(".bf-stats button.bf-stat-val.bf-stat-btn");
+	return document.activeElement === btn ? "OK" : ("focus=" + (document.activeElement?.tagName || "none"));
+})()
+'
+
+# Routing handoff via #devices/open consumes sessionStorage intent, strips /open, and prefills Add device
+ab eval '
+(() => {
+	window.sessionStorage.setItem("breakfree.deviceIntent.v1", JSON.stringify({
+		kind: "add",
+		mac: "02:00:5e:aa:bb:cc",
+		hostname: "smoke-device",
+		sid: "",
+		target: "02:00:5e:aa:bb:cc",
+		createdAt: Date.now()
+	}));
+	return "OK";
+})()
+' >/dev/null
+ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/rules#devices/open" >/dev/null
+ab wait --load networkidle >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+ab wait 400 >/dev/null
+assert_eval "Routing: #devices/open consumes intent, replaces hash with #devices, and prefills Add device modal" '
+(() => {
+	if (window.location.hash !== "#devices") return "bad_hash:" + window.location.hash;
+	if (window.sessionStorage.getItem("breakfree.deviceIntent.v1") !== null) return "intent_not_consumed";
+	const m = document.querySelector(".modal.bf-dialog");
+	if (!m) return "no_device_modal";
+	const vals = Array.from(m.querySelectorAll("input[type=text]")).map((i) => i.value);
+	if (!vals.includes("smoke-device") || !vals.includes("02:00:5e:aa:bb:cc"))
+		return "missing_prefill:" + JSON.stringify(vals);
+	return "OK";
+})()
+'
+close_modal
+
 ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/rules" >/dev/null
 ab wait --load networkidle >/dev/null
 ab wait ".bf-subtabs" >/dev/null

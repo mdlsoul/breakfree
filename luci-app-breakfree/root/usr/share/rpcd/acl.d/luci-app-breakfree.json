@@ -19,6 +19,7 @@
 					"geodata_status",
 					"geoview_lookup",
 					"lan_devices",
+					"active_devices",
 					"validate_node",
 					"validate_server",
 					"server_share_info",

@@ -187,6 +187,13 @@ telemetry() { # core
 	[ $q -ge 128 ] && [ $q -lt 2500 ] || bad "udp requests $q"
 	[ $r -ge 29 ] && [ $r -lt 2500 ] || bad "udp answers $r"
 	[ "$(v counters.active_devices)" = 1 ] || bad "$(v counters.active_devices) devices instead of 1 with two addresses"
+	ad_rc=0
+	ucode -e '
+		let st = loadfile("/usr/share/breakfree/load.uc")()("status");
+		let r = st.active_devices();
+		if (!r?.ok || length(r.devices) != 1 || r.devices[0].age_s == null || r.devices[0].age_s > 60) exit(1);
+	' || ad_rc=1
+	[ "$ad_rc" = 0 ] || bad "active_devices detail mismatch"
 	[ "$(v memory.rss_kb)" -gt 10000 ] && [ "$(v memory.available_kb)" -gt 10000 ] && [ "$(v memory.total_kb)" -gt "$(v memory.available_kb)" ] || bad "memory $(v memory)"
 	report "$1: traffic is counted in both directions, one device, memory" $ok "$why down=$d up=$u tcp=$t udp=$q/$r"
 }

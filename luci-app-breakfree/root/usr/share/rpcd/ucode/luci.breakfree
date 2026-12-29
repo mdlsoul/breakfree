@@ -609,6 +609,13 @@ return {
 			}
 		},
 
+		active_devices: {
+			call: function() {
+				let st = load_status();
+				return st.active_devices();
+			}
+		},
+
 		validate_node: {
 			args: { node: {} },
 			call: function(req) {

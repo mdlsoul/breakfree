@@ -84,7 +84,7 @@ Reopen the site on home Wi-Fi. [More options](choose.md#more-options)
 ![Connection status and destinations in use](images/en/ui-status.png)
 
 - **Captured traffic** and **Current rate** count everything that passes through the proxy core, including sites it opens directly. ↓ is to your devices, ↑ is from them.
-- **Active devices** sent traffic through the core in the last 5 minutes. Devices behind another router count as one.
+- **Active devices** sent traffic through the core in the last 5 minutes. Devices behind another router count as one. Click the **Active devices** count to see their names, addresses and device rules.
 - **Memory** is used by breakfree itself. Below it is the memory the router still has available.
 - **Destinations in use** lists the rules of each server in the order they are checked.
 

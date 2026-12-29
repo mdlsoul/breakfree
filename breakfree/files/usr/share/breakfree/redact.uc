@@ -151,6 +151,15 @@ function redact_json(obj, parent_key) {
 	return out;
 }
 
+function redact_macs(text) {
+	if (type(text) != 'string' || index(text, ':') < 0)
+		return text;
+	return replace(text, /[0-9a-zA-Z]*(:[0-9a-zA-Z]*){5,}/g, (tok) => {
+		let m = match(tok, /^([0-9a-zA-Z]*[g-zG-Z][0-9a-zA-Z]*:)?(([0-9a-f]{2}:){5}[0-9a-f]{2})(:?)$/i);
+		return m ? `${m[1] || ''}[MAC]${m[4] || ''}` : tok;
+	});
+}
+
 function redact_text(text, literals) {
 	if (type(text) != 'string')
 		return '';
@@ -171,7 +180,7 @@ function redact_text(text, literals) {
 	sort(lits, (a, b) => length(b) - length(a));
 	for (let s in lits)
 		out = replace(out, s, REDACTED);
-	return out;
+	return redact_macs(out);
 }
 
 // Logs may still hold credentials that are no longer in the config, so the literal scrub misses them.
@@ -388,4 +397,4 @@ function collect_config_secrets(cfg, bridge_secret_path, extra_literals) {
 	return list;
 }
 
-return { REDACTED, SECRET_KEYS, redact_json, redact_uci_text, redact_log_text, redact_text, collect_json_secrets, collect_item_secrets, collect_config_secrets };
+return { REDACTED, SECRET_KEYS, redact_json, redact_uci_text, redact_log_text, redact_text, redact_macs, collect_json_secrets, collect_item_secrets, collect_config_secrets };

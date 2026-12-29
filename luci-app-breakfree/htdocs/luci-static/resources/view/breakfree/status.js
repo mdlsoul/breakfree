@@ -152,7 +152,16 @@ return view.extend({
 		const statRateSubEl = E('div', { 'class': 'bf-stat-sub' });
 		const statConnEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
 		const statConnSubEl = E('div', { 'class': 'bf-stat-sub' });
-		const statDevEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
+		const statDevCountEl = E('span', { 'class': 'bf-stat-count' }, [ bf.text('-') ]);
+		const statDevChevEl = E('span', { 'class': 'bf-stat-chevron', 'aria-hidden': 'true', 'hidden': 'hidden' }, [ bf.text('›') ]);
+		const statDevBtn = E('button', {
+			'type': 'button',
+			'class': 'bf-stat-val bf-stat-btn',
+			'aria-haspopup': 'dialog',
+			'aria-label': _('View active devices'),
+			'disabled': 'disabled',
+			'click': () => openActiveDevicesModal(statDevBtn)
+		}, [ statDevCountEl, statDevChevEl ]);
 		const statMemEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
 		const statMemSubEl = E('div', { 'class': 'bf-stat-sub' });
 		const statBlockedEl = E('div', { 'class': 'bf-stat-val' }, [ bf.text('-') ]);
@@ -175,7 +184,7 @@ return view.extend({
 			]),
 			E('div', { 'class': 'bf-stat' }, [
 				E('div', { 'class': 'bf-meta' }, [ bf.text(_('Active devices')) ]),
-				statDevEl,
+				statDevBtn,
 				E('div', { 'class': 'bf-stat-sub' }, [ bf.text(_('in the last 5 minutes')) ])
 			]),
 			E('div', { 'class': 'bf-stat' }, [
@@ -187,6 +196,224 @@ return view.extend({
 			E('div', { 'class': 'bf-stat' }, [ E('div', { 'class': 'bf-meta' }, [ bf.text(_('Core uptime')) ]), statUptimeEl ])
 		]));
 		summaryBox.appendChild(summaryFeedback);
+
+		const openActiveDevicesModal = (triggerEl) => {
+			if (triggerEl && triggerEl.disabled)
+				return;
+			let dismissed = false;
+			let reqSeq = 0;
+			let loading = false;
+			let snapshot = null;
+			let staleError = null;
+			let fatalState = null;
+			let visibleCount = 25;
+			const expandedAddrs = {};
+			const canEdit = L.hasViewPermission() !== false;
+
+			const updatedEl = E('span', { 'class': 'bf-meta', 'role': 'status', 'aria-live': 'polite' });
+			const refreshBtn = E('button', {
+				'type': 'button',
+				'class': 'btn bf-btn-sm',
+				'click': () => fetchDevices()
+			}, [ bf.text(_('Refresh')) ]);
+			const noticeSlot = E('div', { 'class': 'bf-stack', 'style': 'gap:8px;' });
+			const bodySlot = E('div');
+			const moreSlot = E('div');
+
+			const dismiss = () => {
+				dismissed = true;
+				ui.hideModal();
+				if (triggerEl && triggerEl.isConnected && !triggerEl.disabled)
+					triggerEl.focus();
+			};
+
+			const closeBtn = E('button', {
+				'type': 'button',
+				'class': 'btn',
+				'click': dismiss
+			}, [ bf.text(_('Close')) ]);
+
+			const modalRoot = E('div', { 'class': 'bf bf-modal-form bf-active-devices' }, [
+				E('p', { 'class': 'bf-meta', 'style': 'margin:0;' }, [
+					bf.text(_('Devices that sent traffic through the proxy core in the last 5 minutes. Devices behind another router appear as one.'))
+				]),
+				E('div', { 'class': 'bf-row bf-between' }, [ updatedEl, refreshBtn ]),
+				noticeSlot,
+				bodySlot,
+				moreSlot,
+				E('div', { 'class': 'right' }, [ closeBtn ])
+			]);
+
+			const handleDeviceAction = (action, dev) => {
+				const ok = bf.writeDeviceIntent({
+					kind: action.kind,
+					mac: dev?.mac || '',
+					hostname: dev?.hostname || '',
+					sid: action.kind === 'edit' ? (action.sid || '') : '',
+					target: action.kind === 'edit' ? (action.target || '') : (dev?.mac || '')
+				});
+				dismissed = true;
+				ui.hideModal();
+				window.location.href = bf.link('rules', ok ? 'devices/open' : 'devices');
+			};
+
+			let targetDlg = null;
+
+			const isModalOpen = () => !dismissed && modalRoot.isConnected && document.body.classList.contains('modal-overlay-active');
+
+			const ensureModalFocus = () => {
+				if (targetDlg && document.activeElement !== targetDlg && !targetDlg.contains(document.activeElement))
+					targetDlg.focus({ preventScroll: true });
+			};
+
+			const renderModalBody = () => {
+				if (!isModalOpen())
+					return;
+				const focusInMore = moreSlot.contains(document.activeElement);
+				refreshBtn.setAttribute('aria-disabled', loading ? 'true' : 'false');
+
+				if (!snapshot) {
+					updatedEl.textContent = '';
+					dom.content(moreSlot, []);
+					if (loading) {
+						noticeSlot.style.display = 'none';
+						dom.content(noticeSlot, []);
+						dom.content(bodySlot, [
+							E('div', { 'class': 'bf-meta', 'style': 'padding:12px 0;' }, [ bf.text(_('Loading...')) ])
+						]);
+					}
+					else if (fatalState === 'stopped') {
+						noticeSlot.style.display = '';
+						dom.content(noticeSlot, [
+							E('div', { 'class': 'bf-notice', 'data-tone': 'warn' }, [ bf.text(_('Proxy stopped')) ])
+						]);
+						dom.content(bodySlot, []);
+					}
+					else {
+						noticeSlot.style.display = '';
+						dom.content(noticeSlot, [
+							E('div', { 'class': 'bf-notice', 'data-tone': 'bad' }, [ bf.text(_('Could not load devices. Try again.')) ])
+						]);
+						dom.content(bodySlot, []);
+					}
+					ensureModalFocus();
+					return;
+				}
+
+				updatedEl.textContent = _('Updated at %s').format(bf.formatSnapshotTime(snapshot.updatedAt));
+				const notices = [];
+				if (staleError)
+					notices.push(E('div', { 'class': 'bf-notice', 'data-tone': 'warn' }, [ bf.text(staleError) ]));
+				if (!snapshot.rulesKnown && snapshot.devices.length > 0)
+					notices.push(E('div', { 'class': 'bf-notice', 'data-tone': 'warn' }, [ bf.text(_('Device rules unavailable')) ]));
+				noticeSlot.style.display = notices.length ? '' : 'none';
+				dom.content(noticeSlot, notices);
+
+				if (!snapshot.devices.length) {
+					dom.content(bodySlot, [
+						E('div', { 'class': 'bf-meta', 'style': 'padding:12px 0;' }, [
+							bf.text(_('No active devices in the last 5 minutes.'))
+						])
+					]);
+					dom.content(moreSlot, []);
+					ensureModalFocus();
+					return;
+				}
+
+				const shown = snapshot.devices.slice(0, visibleCount);
+				dom.content(bodySlot, [
+					E('div', { 'class': 'bf-list' }, shown.map((dev) => bf.renderActiveDeviceRow(dev, {
+						rulesKnown: snapshot.rulesKnown,
+						canEdit,
+						expanded: Boolean(expandedAddrs[dev.mac]),
+						onToggleAddrs: () => {
+							expandedAddrs[dev.mac] = !expandedAddrs[dev.mac];
+							renderModalBody();
+						},
+						onAction: handleDeviceAction
+					})))
+				]);
+
+				if (snapshot.devices.length > visibleCount) {
+					const showMoreBtn = E('button', {
+						'type': 'button',
+						'class': 'btn bf-btn-sm',
+						'click': () => {
+							visibleCount += 25;
+							renderModalBody();
+						}
+					}, [ bf.text(_('Show more')) ]);
+					dom.content(moreSlot, [
+						E('div', { 'class': 'bf-pagination' }, [ showMoreBtn ])
+					]);
+					if (focusInMore)
+						showMoreBtn.focus({ preventScroll: true });
+					else
+						ensureModalFocus();
+				}
+				else {
+					dom.content(moreSlot, []);
+					if (focusInMore && targetDlg)
+						targetDlg.focus({ preventScroll: true });
+					else
+						ensureModalFocus();
+				}
+			};
+
+			const fetchDevices = () => {
+				if (loading || dismissed)
+					return;
+				const seq = ++reqSeq;
+				loading = true;
+				renderModalBody();
+
+				bf.callActiveDevices().then((res) => {
+					if (!isModalOpen() || seq !== reqSeq)
+						return;
+					loading = false;
+					if (res && res.ok === true && Array.isArray(res.devices)) {
+						snapshot = {
+							devices: res.devices,
+							rulesKnown: res.rules_known !== false,
+							updatedAt: new Date()
+						};
+						staleError = null;
+						fatalState = null;
+						visibleCount = 25;
+					}
+					else if (res && res.error === 'stopped') {
+						snapshot = null;
+						staleError = null;
+						fatalState = 'stopped';
+					}
+					else if (snapshot) {
+						staleError = _('Could not refresh the list. Showing the previous results.');
+					}
+					else {
+						fatalState = 'error';
+					}
+					renderModalBody();
+				}).catch(() => {
+					if (!isModalOpen() || seq !== reqSeq)
+						return;
+					loading = false;
+					if (snapshot)
+						staleError = _('Could not refresh the list. Showing the previous results.');
+					else
+						fatalState = 'error';
+					renderModalBody();
+				});
+			};
+
+			const dlg = ui.showModal(_('Active devices'), [ modalRoot ], 'bf-dialog');
+			targetDlg = (dlg && typeof dlg.focus === 'function') ? dlg : modalRoot.closest?.('.modal');
+			if (targetDlg) {
+				if (!targetDlg.hasAttribute('tabindex'))
+					targetDlg.setAttribute('tabindex', '-1');
+				targetDlg.focus({ preventScroll: true });
+			}
+			fetchDevices();
+		};
 
 		const runAction = (name, label) => {
 			closeMenus();
@@ -1225,12 +1452,16 @@ return view.extend({
 
 			if (proxyUp && ctr.ok && ctr.active_devices != null) {
 				const devN = Number(ctr.active_devices || 0);
-				statDevEl.textContent = bf.fmtCount(devN);
-				statDevEl.title = bf.countTitle(devN);
+				statDevCountEl.textContent = bf.fmtCount(devN);
+				statDevBtn.title = bf.countTitle(devN);
+				statDevChevEl.hidden = false;
+				statDevBtn.disabled = false;
 			}
 			else {
-				statDevEl.textContent = '-';
-				statDevEl.title = '';
+				statDevCountEl.textContent = '-';
+				statDevBtn.title = '';
+				statDevChevEl.hidden = true;
+				statDevBtn.disabled = true;
 			}
 
 			const mem = live.memory || {};
