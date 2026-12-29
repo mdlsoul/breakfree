@@ -1389,7 +1389,7 @@ function activeDeviceRulePresentation(dev, rulesKnown, canEdit, identity) {
 	const viewAction = () => ({
 		kind: 'view',
 		label: _('View rules'),
-		ariaLabel: title ? _('View device rules for %s').format(title) : ''
+		ariaLabel: title ? _('View rules: %s').format(title) : ''
 	});
 
 	if (!rulesKnown)
@@ -1402,10 +1402,12 @@ function activeDeviceRulePresentation(dev, rulesKnown, canEdit, identity) {
 			action: viewAction()
 		};
 	const rule = (dev?.rule && typeof dev.rule === 'object') ? dev.rule : null;
-	if (!rule)
+	if (!rule) {
+		const hasKnownIp = (Array.isArray(dev?.ipv4) && dev.ipv4.some((a) => String(a || '').trim() !== ''))
+			|| (Array.isArray(dev?.ipv6) && dev.ipv6.some((a) => String(a || '').trim() !== ''));
 		return {
 			badge: null,
-			statusLabel: _('Profile rules'),
+			statusLabel: hasKnownIp ? _('Profile rules') : '',
 			details: [],
 			action: editable ? {
 				kind: 'add',
@@ -1413,6 +1415,7 @@ function activeDeviceRulePresentation(dev, rulesKnown, canEdit, identity) {
 				ariaLabel: title ? _('Add rule for %s').format(title) : ''
 			} : null
 		};
+	}
 
 	const isBlocked = Boolean(rule.fail_closed || rule.action === 'block');
 	const actLabel = isBlocked ? _('Blocked') : (rule.action === 'proxy' ? _('Proxy') : _('Direct'));

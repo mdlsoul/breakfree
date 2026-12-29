@@ -5890,8 +5890,8 @@ msgstr "Добавить правило для %s"
 msgid "Edit rule for %s"
 msgstr "Изменить правило для %s"
 
-msgid "View device rules for %s"
-msgstr "Открыть правила устройств для %s"
+msgid "View rules: %s"
+msgstr "К правилам: %s"
 
 msgid "Device rules unavailable"
 msgstr "Правила устройств недоступны"

@@ -255,7 +255,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	const lessBtn = collectNodes(rowExp, (n) => n.attrs?.class?.includes('bf-bal-more'))[0];
 	assert.ok(textOf(lessBtn).includes('Show less'));
 
-	// MAC-only fallback row renders MAC once inside bf-item-title bf-mono; calm "Profile rules" shown when rulesKnown
+	// MAC-only fallback row renders MAC once inside bf-item-title bf-mono; omits "Profile rules" because IP/CIDR rules could not be checked
 	const macOnlyRow = bf.renderActiveDeviceRow({
 		mac: '02:00:00:00:00:99',
 		hostname: '',
@@ -270,14 +270,41 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	const macTitle = collectNodes(macOnlyRow, (n) => n.attrs?.class === 'bf-item-title bf-mono')[0];
 	assert.ok(macTitle, 'MAC title uses bf-mono');
 	const midEl = collectNodes(macOnlyRow, (n) => n.attrs?.class === 'bf-item-mid')[0];
-	assert.strictEqual(midEl.children.length, 1, 'no-rule device shows calm Profile rules label even when age is unknown');
-	assert.strictEqual(textOf(midEl.children[0]), 'Profile rules');
+	assert.strictEqual(midEl.children.length, 0, 'MAC-only device with unknown age omits Profile rules and leaves mid empty');
+
+	// Unmatched device WITH a known IPv4 or IPv6 address shows calm "Profile rules" label
+	const ipv4OnlyUnmatched = bf.renderActiveDeviceRow({
+		mac: '02:00:00:00:00:95',
+		hostname: 'laptop-v4',
+		ipv4: [ '192.168.1.50' ],
+		ipv6: [],
+		age_s: 39,
+		rule: null,
+		mixed: false
+	}, { rulesKnown: true, canEdit: true });
+	const v4Mid = collectNodes(ipv4OnlyUnmatched, (n) => n.attrs?.class === 'bf-item-mid')[0];
+	assert.strictEqual(v4Mid.children.length, 2, 'IPv4 unmatched device renders Profile rules + age');
+	assert.strictEqual(textOf(v4Mid.children[0]), 'Profile rules');
+	assert.strictEqual(textOf(v4Mid.children[1]), '39 s ago');
+
+	const ipv6OnlyUnmatched = bf.renderActiveDeviceRow({
+		mac: '02:00:00:00:00:94',
+		hostname: '',
+		ipv4: [],
+		ipv6: [ '2001:db8::50' ],
+		age_s: null,
+		rule: null,
+		mixed: false
+	}, { rulesKnown: true, canEdit: true });
+	const v6Mid = collectNodes(ipv6OnlyUnmatched, (n) => n.attrs?.class === 'bf-item-mid')[0];
+	assert.strictEqual(v6Mid.children.length, 1, 'IPv6 unmatched device renders Profile rules even when age is unknown');
+	assert.strictEqual(textOf(v6Mid.children[0]), 'Profile rules');
 
 	// Rules unavailable + unknown age leaves mid empty (must NOT show Profile rules)
 	const unkRow = bf.renderActiveDeviceRow({
 		mac: '02:00:00:00:00:98',
 		hostname: '',
-		ipv4: [],
+		ipv4: [ '192.168.1.98' ],
 		ipv6: [],
 		age_s: null,
 		rule: null,
@@ -328,14 +355,22 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 
 // 4. Rule badges, details & action selection across all 5 states
 {
-	// None -> calm Profile rules status label, no pill badge, Add rule
+	// None with known IP -> calm Profile rules status label, no pill badge, Add rule
 	const pNone = bf.activeDeviceRulePresentation({
-		mac: '02:00:00:00:00:01', hostname: 'MacBook-Pro', rule: null, mixed: false
+		mac: '02:00:00:00:00:01', hostname: 'MacBook-Pro', ipv4: [ '192.168.1.21' ], ipv6: [], rule: null, mixed: false
 	}, true, true);
 	assert.strictEqual(pNone.badge, null);
 	assert.strictEqual(pNone.statusLabel, 'Profile rules');
 	assertDeep(pNone.details, []);
 	assertDeep(pNone.action, { kind: 'add', label: 'Add rule', ariaLabel: 'Add rule for MacBook-Pro' });
+
+	// None without any discovered IP (MAC-only) -> empty statusLabel (IP/CIDR rules could not be checked), Add rule
+	const pMacOnly = bf.activeDeviceRulePresentation({
+		mac: '02:00:00:00:00:01', hostname: 'Unknown-Host', ipv4: [], ipv6: [], rule: null, mixed: false
+	}, true, true);
+	assert.strictEqual(pMacOnly.badge, null);
+	assert.strictEqual(pMacOnly.statusLabel, '');
+	assertDeep(pMacOnly.action, { kind: 'add', label: 'Add rule', ariaLabel: 'Add rule for Unknown-Host' });
 
 	// Exact MAC proxy with restricted ports -> short Proxy pill, Selected ports detail (rule name omitted), Edit
 	const pExact = bf.activeDeviceRulePresentation({
@@ -397,7 +432,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	assertDeep(pSubnet.badge, { label: 'Proxy', tone: 'ok' });
 	assert.strictEqual(pSubnet.statusLabel, '');
 	assertDeep(pSubnet.details, [ '192.168.2.0/24', 'Selected ports' ]);
-	assertDeep(pSubnet.action, { kind: 'view', label: 'View rules', ariaLabel: 'View device rules for phone' });
+	assertDeep(pSubnet.action, { kind: 'view', label: 'View rules', ariaLabel: 'View rules: phone' });
 
 	// Different rules across addresses -> Rules vary by address, View rules
 	const pMixed = bf.activeDeviceRulePresentation({
@@ -408,7 +443,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	}, true, true);
 	assertDeep(pMixed.badge, { label: 'Rules vary by address', tone: 'warn' });
 	assert.strictEqual(pMixed.statusLabel, '');
-	assertDeep(pMixed.action, { kind: 'view', label: 'View rules', ariaLabel: 'View device rules for dual' });
+	assertDeep(pMixed.action, { kind: 'view', label: 'View rules', ariaLabel: 'View rules: dual' });
 
 	// Applied rules unavailable -> no badge, no Profile rules, View rules
 	const pUnk = bf.activeDeviceRulePresentation({
@@ -419,7 +454,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 	}, false, true);
 	assert.strictEqual(pUnk.badge, null);
 	assert.strictEqual(pUnk.statusLabel, '');
-	assertDeep(pUnk.action, { kind: 'view', label: 'View rules', ariaLabel: 'View device rules for laptop' });
+	assertDeep(pUnk.action, { kind: 'view', label: 'View rules', ariaLabel: 'View rules: laptop' });
 }
 
 // 5. Read-only access (L.hasViewPermission() === false) omits Add/Edit actions, keeps View rules
@@ -440,7 +475,7 @@ assert.strictEqual(bf.formatSnapshotTime(new Date(2026, 0, 2, 23, 59, 58)), '23:
 		rule: { id: 'acl_sub', name: 'Sub', match_type: 'cidr', target: '192.168.1.0/24', action: 'proxy' },
 		mixed: false
 	}, true);
-	assertDeep(roView.action, { kind: 'view', label: 'View rules', ariaLabel: 'View device rules for 02:00:00:00:00:01' }, 'read-only keeps View rules');
+	assertDeep(roView.action, { kind: 'view', label: 'View rules', ariaLabel: 'View rules: 02:00:00:00:00:01' }, 'read-only keeps View rules');
 
 	const roRow = bf.renderActiveDeviceRow({ mac: '02:00:00:00:00:01', hostname: 'ro', ipv4: [], ipv6: [], rule: null, mixed: false }, { rulesKnown: true });
 	const actEl = collectNodes(roRow, (n) => n.attrs?.class === 'bf-item-actions')[0];
