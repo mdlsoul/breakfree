@@ -478,6 +478,73 @@ func TestWarp(t *testing.T) {
 	}
 }
 
+func TestWarpCustomParams(t *testing.T) {
+	priv, _ := keys(t)
+	tun, err := parseConf(conf(priv, warpKey, "", ""))
+	if err != nil || !tun.Warp {
+		t.Fatal(err, tun)
+	}
+	tun.Port = 2408
+
+	for name, custom := range map[string]string{
+		"client-only":   "Jc = 4\nJmin = 40\nJmax = 70\nI1 = <b 0xce00><r 16>\nContentPaddingAddition = 10-50\n",
+		"warp-defaults": "Jc = 4\nJmin = 40\nJmax = 70\nS1 = 0\nS2 = 0\nH1 = 1\nH2 = 2\nH3 = 3\nH4 = 4\nI1 = <b 0xce00><r 16>\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &runConfig{Tunnel: *tun, Mask: "custom", ClientMask: true}
+			c.Params = custom
+			c.expand()
+			if err := c.check(); err != nil {
+				t.Fatalf("check failed: %v", err)
+			}
+			if err := c.deviceCheck(); err != nil {
+				t.Fatalf("deviceCheck failed: %v", err)
+			}
+			l := newLink(c, &fakeDevice{})
+			wantPorts := []int{2408, 500, 4500, 1701, 854}
+			if len(l.variants) != len(wantPorts) {
+				t.Fatalf("got %d variants, want %d", len(l.variants), len(wantPorts))
+			}
+			for i, v := range l.variants {
+				if v.Mask != "custom" || v.Port != wantPorts[i] || v.params != custom {
+					t.Fatalf("variant %d = %+v, want mask=custom port=%d with custom params", i, v, wantPorts[i])
+				}
+				uapi, err := l.uapi(v, netip.MustParseAddr("192.0.2.1"))
+				if err != nil {
+					t.Fatalf("uapi variant %d: %v", i, err)
+				}
+				for _, want := range []string{"jc=4\n", "jmin=40\n", "jmax=70\n", "i1=<b 0xce00><r 16>\n"} {
+					if !strings.Contains(uapi, want) {
+						t.Fatalf("variant %d uapi missing %q:\n%s", i, want, uapi)
+					}
+				}
+			}
+		})
+	}
+
+	for name, bad := range map[string]string{
+		"unknown":     "NotAParam = secretvalue123\n",
+		"junk order":  "Jc = 4\nJmin = 80\nJmax = 40\n",
+		"packet tag":  "I1 = <bad>\n",
+		"duplicate":   "Jc = 4\nJc = 5\n",
+		"negative":    "Jc = -1\n",
+		"header key":  "HeaderProtectionKey = " + priv + "\n",
+		"header span": "H1 = 10-20\nH2 = 15\n",
+	} {
+		c := &runConfig{Tunnel: *tun, Mask: "custom", ClientMask: true}
+		c.Params = bad
+		c.expand()
+		err := c.check()
+		if err == nil {
+			t.Errorf("%s: invalid custom WARP params accepted", name)
+			continue
+		}
+		if strings.Contains(err.Error(), "secretvalue123") || strings.Contains(err.Error(), priv) {
+			t.Errorf("%s: error leaked value: %v", name, err)
+		}
+	}
+}
+
 func TestNonWarpMasks(t *testing.T) {
 	priv, pub := keys(t)
 	tun, err := parseConf(conf(priv, pub, "", ""))

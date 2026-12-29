@@ -248,7 +248,8 @@ w ip addr add 1.1.1.1/32 dev lo; w uhttpd -f -h /tmp/www -p 1.1.1.1:80 >/dev/nul
 peer_up warp; ms 500
 export BREAKFREE_WARP_API=http://10.77.0.2:8090/v0
 warp_job() {
-	echo "{ \"id\": \"j_1_t\", \"kind\": \"warp_add\", \"started\": $(date +%s), \"params\": { \"accept_terms\": $1, \"mask\": \"auto\" } }" > $RUN/job-j_1_t.req.json
+	local accept="$1" mask="${2:-auto}" extra="${3:-}"
+	printf '{"id":"j_1_t","kind":"warp_add","started":%s,"params":{"accept_terms":%s,"mask":"%s"%s}}\n' "$(date +%s)" "$accept" "$mask" "$extra" > "$RUN/job-j_1_t.req.json"
 	rm -f $RUN/job-j_1_t.json
 	ucode $LIB/probe.uc run-job j_1_t
 	cat $RUN/job-j_1_t.json
@@ -259,6 +260,14 @@ r=$(warp_job true)
 DETAIL=$r; check "WARP: registered and connected on the port that works" test "$(field "$r" result.connected)$(field "$r" result.port)" = true500
 check "WARP: the private key was not sent" sh -c "! grep -q '$(field "$r" result.node.wg_private_key)' /tmp/warp.log"
 check "WARP: one registration" test "$(grep -c ^POST /tmp/warp.log)" = 1
+r=$(warp_job true custom ', "params": "  \n# comment\n"')
+DETAIL=$r; check "WARP custom: empty params rejected before registration" test "$(field "$r" status)$(field "$r" result.code)$(grep -c ^POST /tmp/warp.log)" = failedmissing_params1
+r=$(warp_job true custom ', "params": "Jc = 4\nJmin = 80\nJmax = 40"')
+DETAIL=$r; check "WARP custom: invalid params rejected before registration" test "$(field "$r" status)$(field "$r" result.code)$(grep -c ^POST /tmp/warp.log)" = failedinvalid_params1
+r=$(warp_job true custom ', "params": "Jc = 4\nJmin = 40\nJmax = 70\nI1 = <b 0xce00><r 16>"')
+DETAIL=$r; check "WARP custom: registered and connected with custom params" test "$(field "$r" result.connected)$(field "$r" result.port)$(field "$r" result.node.awg_mask)" = true500custom
+DETAIL=$r; check "WARP custom: custom params preserved on node" sh -c 'printf "%s" "$1" | grep -qF "I1 = <b 0xce00><r 16>"' _ "$(field "$r" result.node.awg_params)"
+check "WARP custom: two registrations total" test "$(grep -c ^POST /tmp/warp.log)" = 2
 check "nothing is left behind" sh -c "! ls $RUN/awg /tmp/.breakfree-* 2>/dev/null | grep -E 'test-|breakfree-'"
 kill "$(cat /tmp/warp.pid)"; ms 300
 r=$(warp_job true)

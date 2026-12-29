@@ -39,9 +39,9 @@ Check a domain under **Overview > Where will this connection go?** Look for WARP
 
 ## Own settings
 
-If you have a WARP config file, [import it](amneziawg.md) instead of registering again. To change only the packet options, click the pencil beside WARP in **Nodes**.
+If you have a WARP config file, [import it](amneziawg.md) instead of registering again. If you have your own AmneziaWG parameters, select **Own parameters** under **Packet options** right in **Nodes > Add WARP**, or change them later by clicking the pencil beside WARP in **Nodes**.
 
 ![Custom packet options for an existing WARP node](images/en/ui-warp-options.png)
 
 1. Under **Packet options**, select **Own parameters**.
-2. Paste your AmneziaWG parameters, one per line. Click **Save**, then **Apply**.
+2. Paste your AmneziaWG parameters, one per line. Click **Save** (or **Add** when creating WARP), then **Apply**.

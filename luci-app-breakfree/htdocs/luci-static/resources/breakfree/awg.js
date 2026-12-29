@@ -112,12 +112,32 @@ function installNotice(onDone) {
 	return E('div', { 'class': 'bf-notice', 'data-tone': 'warn' }, [ text, ' ', btn ]);
 }
 
+function hasParams(text) {
+	return String(text || '').split(/\r?\n/).some((l) => {
+		const s = l.trim();
+		return s !== '' && !s.startsWith('#') && !s.startsWith(';');
+	});
+}
+
 function openWarpDialog(stData, onNode) {
 	let installed = installedIn(stData);
 	let jobId = null;
 	let closed = false;
+	let busy = false;
+	let readyToSave = false;
 	const accept = E('input', { 'type': 'checkbox' });
-	const maskSel = E('select', {}, masks(true).filter(([ v ]) => v !== 'custom').map(([ v, l ]) => E('option', { 'value': v }, [ bf.text(l) ])));
+	const maskSel = E('select', {}, masks(true).map(([ v, l ]) => E('option', { 'value': v }, [ bf.text(l) ])));
+	const paramsInp = E('textarea', {
+		'rows': 5,
+		'spellcheck': 'false',
+		'class': 'bf-mono',
+		'placeholder': 'Jc = 4\nJmin = 40\nJmax = 70'
+	});
+	const paramsWrap = E('div', { 'class': 'bf-field', 'style': 'display:none;' }, [
+		E('label', {}, [ bf.text(_('AmneziaWG parameters')) ]),
+		paramsInp,
+		bf.help(_('One per line, e.g. Jc, Jmin, Jmax, I1-I5. Only client-side parameters work with WARP.'))
+	]);
 	const progress = E('div', { 'class': 'bf-meta', 'aria-live': 'polite' });
 	const addBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button-action', 'disabled': 'disabled' }, [ bf.text(_('Add')) ]);
 	const close = () => {
@@ -125,9 +145,22 @@ function openWarpDialog(stData, onNode) {
 		if (jobId) bf.callJobCancel(jobId).catch(() => null);
 		ui.hideModal();
 	};
-	const setBusy = (busy) => {
-		accept.disabled = maskSel.disabled = busy;
-		addBtn.disabled = busy || !accept.checked;
+	const syncForm = () => {
+		const isCustom = maskSel.value === 'custom';
+		paramsWrap.style.display = isCustom ? '' : 'none';
+		const locked = busy || readyToSave;
+		accept.disabled = maskSel.disabled = paramsInp.disabled = locked;
+		addBtn.disabled = readyToSave ? false : (busy || !accept.checked || (isCustom && !hasParams(paramsInp.value)));
+	};
+	const setBusy = (next) => {
+		busy = next;
+		syncForm();
+	};
+	const clearError = () => {
+		if (!busy && !readyToSave && progress.style.color) {
+			progress.style.color = '';
+			progress.textContent = '';
+		}
 	};
 	const fail = (e) => {
 		progress.style.color = 'var(--bf-bad)';
@@ -141,8 +174,8 @@ function openWarpDialog(stData, onNode) {
 		const save = () => { ui.hideModal(); onNode({ name: 'WARP', ...r.node }); };
 		if (r.connected) return save();
 		// The registration exists, so keep it: another provider or another time may work
+		readyToSave = true;
 		fail(new Error(_('The config is ready, but Cloudflare did not answer on any port.')));
-		addBtn.disabled = false;
 		addBtn.textContent = _('Add anyway');
 		addBtn.onclick = save;
 	};
@@ -157,19 +190,30 @@ function openWarpDialog(stData, onNode) {
 		return finish(st.result);
 	});
 	addBtn.onclick = () => {
+		const isCustom = maskSel.value === 'custom';
+		const customParams = isCustom ? paramsInp.value.trim() : '';
+		if (isCustom && !hasParams(customParams)) {
+			fail(new Error(_('Enter AmneziaWG parameters.')));
+			return;
+		}
 		setBusy(true);
 		const ready = installed ? Promise.resolve() : install(say).then(() => { installed = true; });
 		ready.then(() => {
 			if (closed) return null;
 			say(_('Getting a config from Cloudflare...'));
-			return bf.callJobStart('warp_add', { accept_terms: true, mask: maskSel.value }).then((job) => {
+			const payload = { accept_terms: true, mask: maskSel.value };
+			if (isCustom) payload.params = customParams;
+			return bf.callJobStart('warp_add', payload).then((job) => {
 				if (!job?.id) throw new Error(job?.error || _('Failed to start background task.'));
 				jobId = job.id;
 				return watch();
 			});
 		}).catch(fail);
 	};
-	accept.addEventListener('change', () => setBusy(false));
+	accept.addEventListener('change', syncForm);
+	maskSel.addEventListener('change', () => { clearError(); syncForm(); });
+	paramsInp.addEventListener('input', () => { clearError(); syncForm(); });
+	syncForm();
 
 	ui.showModal(_('Add WARP'), [
 		E('div', { 'class': 'bf bf-modal-form' }, [
@@ -180,6 +224,7 @@ function openWarpDialog(stData, onNode) {
 				bf.text(_('Instead of your address, sites see a Cloudflare address from the same country.'))
 			]),
 			maskField(maskSel),
+			paramsWrap,
 			E('label', { 'class': 'bf-check-label' }, [
 				accept,
 				E('span', {}, [
@@ -202,6 +247,8 @@ function errorText(r) {
 	switch (r?.code) {
 	case 'warp_unreachable': return _('Cloudflare cannot be reached from the router, so no config was created. You can import a config file made on another device instead.');
 	case 'warp_busy': return _('Cloudflare gives out no new configs right now. Try again later.');
+	case 'missing_params': return _('Enter AmneziaWG parameters.');
+	case 'invalid_params': return r.error ? _('Invalid AmneziaWG parameters: %s').format(r.error) : _('Invalid AmneziaWG parameters.');
 	default: return r?.error || '';
 	}
 }
