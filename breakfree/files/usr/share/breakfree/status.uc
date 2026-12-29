@@ -654,6 +654,137 @@ function proxy_connections(core_pid) {
 	return { total: tcp + udp, tcp, udp };
 }
 
+const ACTIVE_DEVICE_TIMEOUT_MS = 300000;
+
+function find_brace_block(txt, open_idx) {
+	if (type(txt) != 'string' || open_idx < 0 || substr(txt, open_idx, 1) != '{')
+		return null;
+	let depth = 1;
+	let pos = open_idx + 1;
+	while (depth > 0) {
+		let tail = substr(txt, pos);
+		let no = index(tail, '{');
+		let nc = index(tail, '}');
+		if (nc < 0)
+			return null;
+		if (no >= 0 && no < nc) {
+			depth++;
+			pos += no + 1;
+		}
+		else {
+			depth--;
+			if (depth == 0)
+				return { open: open_idx, close: pos + nc, body: substr(txt, open_idx + 1, pos + nc - open_idx - 1) };
+			pos += nc + 1;
+		}
+	}
+	return null;
+}
+
+function parse_nft_duration_ms(tok) {
+	if (type(tok) != 'string' || tok == '')
+		return null;
+	let rest = tok;
+	let total = 0;
+	let any = false;
+	let seen = {};
+	while (rest != '') {
+		let m = match(rest, /^([0-9]+)(ms|h|m|s)/);
+		if (!m)
+			return null;
+		let n = +m[1];
+		let u = m[2];
+		if (seen[u])
+			return null;
+		seen[u] = true;
+		if (u == 'h') total += n * 3600000;
+		else if (u == 'm') total += n * 60000;
+		else if (u == 's') total += n * 1000;
+		else if (u == 'ms') total += n;
+		any = true;
+		rest = substr(rest, length(m[0]));
+	}
+	return any ? total : null;
+}
+
+// Parse `nft list set inet breakfree active_devices`.
+// Returns null if missing/truncated/invalid, integer count when count_only is true,
+// or array of { mac, age_s } objects otherwise.
+function parse_active_devices_set(txt, count_only) {
+	if (type(txt) != 'string' || txt == '')
+		return null;
+	let tm = match(txt, /table[ \t]+inet[ \t]+breakfree[ \t]*\{/);
+	if (!tm)
+		return null;
+	let t_open = index(txt, tm[0]) + length(tm[0]) - 1;
+	let tbl = find_brace_block(txt, t_open);
+	if (!tbl)
+		return null;
+
+	let sm = match(tbl.body, /set[ \t]+active_devices[ \t]*\{/);
+	if (!sm)
+		return null;
+	let s_open = index(tbl.body, sm[0]) + length(sm[0]) - 1;
+	let set_blk = find_brace_block(tbl.body, s_open);
+	if (!set_blk || !match(set_blk.body, /(^|[\r\n \t;])type[ \t]+ether_addr([\r\n \t;]|$)/))
+		return null;
+
+	let em = match(set_blk.body, /elements[ \t]*=[ \t]*\{/);
+	if (!em) {
+		if (match(set_blk.body, /(^|[\r\n \t;])elements[ \t]*=/))
+			return null;
+		return count_only ? 0 : [];
+	}
+	let e_open = index(set_blk.body, em[0]) + length(em[0]) - 1;
+	let elem_blk = find_brace_block(set_blk.body, e_open);
+	if (!elem_blk)
+		return null;
+
+	let by_mac = {};
+	let out = [];
+	let count = 0;
+
+	for (let raw_entry in split(elem_blk.body, ',')) {
+		let entry = trim(raw_entry);
+		if (entry == '')
+			continue;
+		let parts = split(entry, /[ \t\r\n]+/);
+		let mac = lc(parts[0] || '');
+		if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+			continue;
+		if (count_only) {
+			if (!by_mac[mac]) {
+				by_mac[mac] = true;
+				count++;
+			}
+			continue;
+		}
+		let age_s = null;
+		for (let i = 1; i < length(parts); i++) {
+			if (parts[i] == 'expires' && i + 1 < length(parts)) {
+				let rem_ms = parse_nft_duration_ms(parts[i + 1]);
+				if (rem_ms != null) {
+					let elapsed_ms = ACTIVE_DEVICE_TIMEOUT_MS - rem_ms;
+					if (elapsed_ms < 0) elapsed_ms = 0;
+					if (elapsed_ms > ACTIVE_DEVICE_TIMEOUT_MS) elapsed_ms = ACTIVE_DEVICE_TIMEOUT_MS;
+					age_s = int(elapsed_ms / 1000);
+				}
+				break;
+			}
+		}
+		if (by_mac[mac] == null) {
+			by_mac[mac] = length(out);
+			push(out, { mac, age_s });
+		}
+		else if (age_s != null) {
+			let cur = out[by_mac[mac]];
+			if (cur.age_s == null || age_s < cur.age_s)
+				cur.age_s = age_s;
+		}
+	}
+	return count_only ? count : out;
+}
+
 // The four named counters of inet breakfree_stats, or null if one of them or its rule is missing:
 // a part of the traffic must not look like all of it.
 function parse_traffic_stats(txt) {
@@ -740,8 +871,7 @@ function parse_nft_counters_from(sections, core) {
 	// Another value means that the traffic totals started again: a new core resets them, which keeps the
 	// table, and clearing all firewall rules makes a new table, which keeps the core
 	out.table = (st && core) ? `${st.handle}-${core.pid}-${core.start}` : null;
-	out.active_devices = (index(sections.devices || '', 'set active_devices') < 0) ? null
-		: length(match(sections.devices, /([0-9a-f]{2}:){5}[0-9a-f]{2}/g) || []);
+	out.active_devices = parse_active_devices_set(sections.devices || '', true);
 	out.zapret_packets = out.zapret_tcp.packets + out.zapret_udp.packets;
 	out.zapret_tcp_packets = out.zapret_tcp.packets;
 	out.zapret_udp_packets = out.zapret_udp.packets;
@@ -856,6 +986,290 @@ function lan_devices() {
 		return ka < kb ? -1 : (ka > kb ? 1 : 0);
 	});
 	return list;
+}
+
+function parse_ip_cidr(raw) {
+	let s = lc(trim(raw || ''));
+	if (s == '') return null;
+	let slash = index(s, '/');
+	let ip_str = (slash >= 0) ? substr(s, 0, slash) : s;
+	let pfx_str = (slash >= 0) ? substr(s, slash + 1) : null;
+	if (ip_str == '' || index(ip_str, '/') >= 0) return null;
+	let bytes = iptoarr(ip_str);
+	if (type(bytes) != 'array' || (length(bytes) != 4 && length(bytes) != 16))
+		return null;
+	let max_bits = length(bytes) * 8;
+	let pfx = max_bits;
+	if (pfx_str != null) {
+		if (!match(pfx_str, /^[0-9]{1,3}$/))
+			return null;
+		pfx = +pfx_str;
+		if (pfx < 0 || pfx > max_bits)
+			return null;
+	}
+	return { bytes, family: length(bytes) == 4 ? 'v4' : 'v6', prefix: pfx, has_prefix: slash >= 0 };
+}
+
+function ip_matches_cidr(addr_bytes, cidr) {
+	if (type(addr_bytes) != 'array' || !cidr || length(addr_bytes) != length(cidr.bytes))
+		return false;
+	let pfx = cidr.prefix;
+	let full = int(pfx / 8);
+	for (let i = 0; i < full; i++)
+		if (addr_bytes[i] != cidr.bytes[i])
+			return false;
+	let rem = pfx % 8;
+	if (rem > 0) {
+		let mask = (0xff << (8 - rem)) & 0xff;
+		if ((addr_bytes[full] & mask) != (cidr.bytes[full] & mask))
+			return false;
+	}
+	return true;
+}
+
+function load_accepted_acls(accepted_path, saved_guard_path) {
+	let accepted = read_json(accepted_path || base.ACCEPTED);
+	let saved = read_json(saved_guard_path || base.SAVED_GUARD);
+	if (type(accepted) != 'object' || accepted == null || type(saved) != 'object' || saved == null)
+		return { known: false, acls: [], fail_closed: {} };
+	if (type(accepted.config) != 'string' || accepted.config == '' || accepted.config != saved.config)
+		return { known: false, acls: [], fail_closed: {} };
+	if (type(saved.cfg) != 'object' || saved.cfg == null || type(saved.cfg.acls) != 'array')
+		return { known: false, acls: [], fail_closed: {} };
+	let fc = (type(saved.fail_closed) == 'object' && saved.fail_closed != null) ? saved.fail_closed : {};
+	return { known: true, acls: saved.cfg.acls, fail_closed: fc };
+}
+
+function compile_acls(raw_acls, fail_closed, valid_port_spec) {
+	let ordered = [];
+	for (let i = 0; i < length(raw_acls || []); i++) {
+		let a = raw_acls[i];
+		if (type(a) == 'object' && a != null && a.enabled == '1')
+			push(ordered, { acl: a, pos: i });
+	}
+	sort(ordered, (a, b) => (+(a.acl.order ?? 100)) - (+(b.acl.order ?? 100)) || a.pos - b.pos);
+
+	let out = [];
+	for (let item in ordered) {
+		let a = item.acl;
+		let act = a.action || '';
+		if (!(act in [ 'direct', 'proxy', 'block' ]))
+			continue;
+		let mt = a.match_type || 'ip';
+		let tgt = lc(trim(a.target || ''));
+		if (tgt == '')
+			continue;
+
+		let id = a.id || a['.name'] || '';
+		let fc = !!(fail_closed && fail_closed[id]);
+		let limited = false;
+		if (act == 'proxy' && !fc) {
+			let tcp_s = valid_port_spec ? valid_port_spec(a.tcp_ports || '') : null;
+			let udp_s = valid_port_spec ? valid_port_spec(a.udp_ports || '') : null;
+			limited = (tcp_s != null && tcp_s != '1-65535') || (udp_s != null && udp_s != '1-65535');
+		}
+
+		if (mt == 'mac') {
+			if (!match(tgt, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+				continue;
+			push(out, {
+				match_type: 'mac',
+				target: tgt,
+				cidr: null,
+				summary: {
+					id,
+					name: trim(a.name || ''),
+					match_type: 'mac',
+					target: tgt,
+					action: act,
+					limited_ports: limited,
+					fail_closed: fc
+				}
+			});
+			continue;
+		}
+
+		if (mt != 'ip' && mt != 'cidr')
+			continue;
+		let cidr = parse_ip_cidr(tgt);
+		if (!cidr)
+			continue;
+		let eff_mt = (mt == 'cidr' || cidr.has_prefix) ? 'cidr' : 'ip';
+		push(out, {
+			match_type: eff_mt,
+			target: tgt,
+			cidr,
+			summary: {
+				id,
+				name: trim(a.name || ''),
+				match_type: eff_mt,
+				target: tgt,
+				action: act,
+				limited_ports: limited,
+				fail_closed: fc
+			}
+		});
+	}
+	return out;
+}
+
+function first_matching_acl(mac, addr_bytes, compiled_acls) {
+	for (let c in compiled_acls) {
+		if (c.match_type == 'mac') {
+			if (c.target == mac)
+				return c.summary;
+		}
+		else if (addr_bytes != null && ip_matches_cidr(addr_bytes, c.cidr)) {
+			return c.summary;
+		}
+	}
+	return null;
+}
+
+function active_device_display_name(d) {
+	if (d.hostname && d.hostname != '') return d.hostname;
+	if (d.rule && (d.rule.match_type == 'mac' || d.rule.match_type == 'ip') && d.rule.name && d.rule.name != '')
+		return d.rule.name;
+	if (length(d.ipv4) > 0) return d.ipv4[0];
+	if (length(d.ipv6) > 0) return d.ipv6[0];
+	return d.mac;
+}
+
+function join_active_devices(entries, discovered, raw_acls, fail_closed) {
+	let by_mac = {};
+	for (let d in (discovered || [])) {
+		if (type(d) != 'object' || d == null)
+			continue;
+		let m = lc(trim(d.mac || ''));
+		if (!match(m, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+			continue;
+		if (!by_mac[m])
+			by_mac[m] = { hostname: '', ipv4: [], ipv6: [], seen_ip: {} };
+		let rec = by_mac[m];
+		let hn = trim(d.hostname || '');
+		if (hn != '' && hn != '*' && rec.hostname == '')
+			rec.hostname = hn;
+		let add_ip = (raw_ip, force_v6) => {
+			let ip = trim(raw_ip || '');
+			let key = lc(ip);
+			if (ip == '' || rec.seen_ip[key])
+				return;
+			rec.seen_ip[key] = true;
+			if (force_v6 === true || (force_v6 == null && index(ip, ':') >= 0))
+				push(rec.ipv6, ip);
+			else
+				push(rec.ipv4, ip);
+		};
+		for (let ip in (d.ipv4 || [])) add_ip(ip, false);
+		for (let ip in (d.ipv6 || [])) add_ip(ip, true);
+		for (let ip in (d.ips || [])) add_ip(ip, null);
+	}
+
+	let compiled = null;
+	if (raw_acls != null)
+		compiled = compile_acls(raw_acls, fail_closed, load('nft').valid_port_spec);
+
+	let devices = [];
+	for (let e in (entries || [])) {
+		let mac = lc(trim(e.mac || ''));
+		if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+			continue;
+		let info = by_mac[mac];
+		let hostname = info ? info.hostname : '';
+		let ipv4 = info ? [ ...info.ipv4 ] : [];
+		let ipv6 = info ? [ ...info.ipv6 ] : [];
+		let rule = null;
+		let mixed = false;
+
+		if (compiled != null) {
+			let parsed_ips = [];
+			for (let ip in [ ...ipv4, ...ipv6 ]) {
+				let b = iptoarr(ip);
+				if (type(b) == 'array' && (length(b) == 4 || length(b) == 16))
+					push(parsed_ips, b);
+			}
+			if (!length(parsed_ips)) {
+				rule = first_matching_acl(mac, null, compiled);
+			}
+			else {
+				let first_rule = first_matching_acl(mac, parsed_ips[0], compiled);
+				let first_id = first_rule ? first_rule.id : null;
+				for (let i = 1; i < length(parsed_ips); i++) {
+					let next_rule = first_matching_acl(mac, parsed_ips[i], compiled);
+					let next_id = next_rule ? next_rule.id : null;
+					if (next_id != first_id) {
+						mixed = true;
+						break;
+					}
+				}
+				rule = mixed ? null : first_rule;
+			}
+		}
+
+		push(devices, {
+			mac,
+			hostname,
+			ipv4,
+			ipv6,
+			age_s: (e.age_s == null) ? null : +e.age_s,
+			rule,
+			mixed
+		});
+	}
+
+	sort(devices, (a, b) => {
+		let aa = (a.age_s == null) ? 1000000000 : a.age_s;
+		let bb = (b.age_s == null) ? 1000000000 : b.age_s;
+		if (aa != bb)
+			return aa - bb;
+		let na = lc(active_device_display_name(a));
+		let nb = lc(active_device_display_name(b));
+		if (na != nb)
+			return na < nb ? -1 : 1;
+		return a.mac < b.mac ? -1 : (a.mac > b.mac ? 1 : 0);
+	});
+	return devices;
+}
+
+function active_devices(opts) {
+	opts ??= {};
+	if (!opts.skip_core_check && !base.engine_pid(`${RUN}/core.json`))
+		return { ok: false, error: 'stopped', devices: [] };
+
+	let raw = opts.nft_out;
+	let rc = 0;
+	if (raw == null) {
+		let p = fs.popen('nft list set inet breakfree active_devices 2>/dev/null', 'r');
+		if (!p)
+			return { ok: false, error: 'unavailable', devices: [] };
+		raw = p.read('all') ?? '';
+		rc = p.close();
+	}
+	if (rc != 0) {
+		if (!opts.skip_core_check && !base.engine_pid(`${RUN}/core.json`))
+			return { ok: false, error: 'stopped', devices: [] };
+		return { ok: false, error: 'unavailable', devices: [] };
+	}
+
+	let entries = parse_active_devices_set(raw, false);
+	if (entries == null) {
+		if (!opts.skip_core_check && !base.engine_pid(`${RUN}/core.json`))
+			return { ok: false, error: 'stopped', devices: [] };
+		return { ok: false, error: 'unavailable', devices: [] };
+	}
+
+	let acc = (opts.accepted_acls != null)
+		? opts.accepted_acls
+		: load_accepted_acls(opts.accepted_path, opts.saved_guard_path);
+	let rules_known = !!acc.known;
+	let discovered = (opts.discovered != null) ? opts.discovered : (length(entries) ? lan_devices() : []);
+	let devices = join_active_devices(entries, discovered, rules_known ? acc.acls : null, rules_known ? acc.fail_closed : null);
+
+	return {
+		ok: true,
+		rules_known,
+		devices
+	};
 }
 
 // Resolve each ACL entry to its active IP/CIDR list for core source-IP matching.
@@ -1170,5 +1584,6 @@ return {
 	is_on, shell_quote, read_json, files_stamp, forget_subscription, cached_subscriptions, count_lines, load_config,
 	fw4_zone_ifaces, processes, has_nft_table,
 	lan_devices, resolve_acl_ips, system_interfaces, read_rule_list_entries,
+	parse_nft_duration_ms, parse_active_devices_set, parse_ip_cidr, ip_matches_cidr, load_accepted_acls, join_active_devices, active_devices,
 	clock, dnscrypt_query, live, dns: dns_mod, match: match_mod, toml: toml_mod, core: core_mod, zapret: zapret_mod, awg: awg_mod, subfilter: subfilter_mod, rollback: rollback_mod
 };

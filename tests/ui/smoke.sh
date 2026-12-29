@@ -130,6 +130,95 @@ assert_eval "Overview shows six numbers, without a raw Zapret2 packet count" '
 })()
 '
 
+assert_eval "Overview: Active devices tile is a dialog button with chevron" '
+(() => {
+	const btn = document.querySelector(".bf-stats button.bf-stat.bf-stat-action");
+	if (!btn) return "missing_stat_action_button";
+	if (btn.getAttribute("aria-haspopup") !== "dialog") return "missing_aria_haspopup";
+	if (btn.disabled) return "button_disabled";
+	const chev = btn.querySelector(".bf-stat-chevron");
+	if (!chev || chev.hidden || chev.getAttribute("aria-hidden") !== "true") return "bad_chevron";
+	return "OK";
+})()
+'
+
+ab eval 'document.querySelector(".bf-stats button.bf-stat.bf-stat-action")?.click(); "OK"' >/dev/null
+ab wait ".modal.bf-dialog .bf-active-devices" >/dev/null
+ab wait 500 >/dev/null
+assert_eval "Overview: Active devices modal renders without overflow, focuses dialog, and isolates Close in .right" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	const body = dlg?.querySelector(".bf-active-devices");
+	if (!dlg || !body) return "missing_modal";
+	if (dlg.scrollWidth > dlg.clientWidth + 1) return "modal_overflow:" + dlg.scrollWidth + ">" + dlg.clientWidth;
+	const rightBtns = Array.from(dlg.querySelectorAll(".right button"));
+	if (rightBtns.length !== 1 || !/Close|Закрыть/.test(rightBtns[0].textContent)) return "bad_right_container:" + rightBtns.length;
+	const hasRefresh = Array.from(body.querySelectorAll("button")).some((b) => /Refresh|Обновить/.test(b.textContent));
+	if (!hasRefresh) return "missing_refresh";
+	const focusedInside = dlg === document.activeElement || dlg.contains(document.activeElement);
+	if (!focusedInside) return "focus_not_in_modal";
+	return "OK";
+})()
+'
+
+# Mobile viewport check inside Active devices modal
+ab set viewport 375 812 >/dev/null
+ab wait 150 >/dev/null
+assert_eval "Overview: Active devices modal has zero horizontal overflow at 375px mobile width" '
+(() => {
+	const dlg = document.querySelector(".modal.bf-dialog");
+	if (!dlg) return "missing_modal";
+	return (dlg.scrollWidth <= dlg.clientWidth + 1 && document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)
+		? "OK"
+		: ("overflow:dlg=" + dlg.scrollWidth + "/" + dlg.clientWidth + ",doc=" + document.documentElement.scrollWidth + "/" + document.documentElement.clientWidth);
+})()
+'
+ab set viewport 1280 860 >/dev/null
+ab wait 150 >/dev/null
+
+# Escape closes Active devices modal and restores focus to the Active devices tile
+ab press Escape >/dev/null
+ab wait 250 >/dev/null
+assert_eval "Overview: Escape dismisses Active devices modal and restores focus to the tile" '
+(() => {
+	if (document.body.classList.contains("modal-overlay-active")) return "modal_still_open";
+	const tile = document.querySelector(".bf-stats button.bf-stat.bf-stat-action");
+	return document.activeElement === tile ? "OK" : ("focus=" + (document.activeElement?.tagName || "none"));
+})()
+'
+
+# Routing handoff via #devices/open consumes sessionStorage intent, strips /open, and prefills Add device
+ab eval '
+(() => {
+	window.sessionStorage.setItem("breakfree.deviceIntent.v1", JSON.stringify({
+		kind: "add",
+		mac: "02:00:5e:aa:bb:cc",
+		hostname: "smoke-device",
+		sid: "",
+		target: "02:00:5e:aa:bb:cc",
+		createdAt: Date.now()
+	}));
+	return "OK";
+})()
+' >/dev/null
+ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/rules#devices/open" >/dev/null
+ab wait --load networkidle >/dev/null
+ab wait ".modal.bf-dialog" >/dev/null
+ab wait 400 >/dev/null
+assert_eval "Routing: #devices/open consumes intent, replaces hash with #devices, and prefills Add device modal" '
+(() => {
+	if (window.location.hash !== "#devices") return "bad_hash:" + window.location.hash;
+	if (window.sessionStorage.getItem("breakfree.deviceIntent.v1") !== null) return "intent_not_consumed";
+	const m = document.querySelector(".modal.bf-dialog");
+	if (!m) return "no_device_modal";
+	const vals = Array.from(m.querySelectorAll("input[type=text]")).map((i) => i.value);
+	if (!vals.includes("smoke-device") || !vals.includes("02:00:5e:aa:bb:cc"))
+		return "missing_prefill:" + JSON.stringify(vals);
+	return "OK";
+})()
+'
+close_modal
+
 ab open "${BASE_URL}/cgi-bin/luci/admin/services/breakfree/rules" >/dev/null
 ab wait --load networkidle >/dev/null
 ab wait ".bf-subtabs" >/dev/null
